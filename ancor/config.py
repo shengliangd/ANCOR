@@ -161,7 +161,7 @@ def _default_backends() -> dict[str, BackendConfig]:
             name='hermes',
             adapter='hermes',
             command='hermes',
-            default_args=['-p', 'ancor-exec'],
+            default_args=[],
         ),
         'codex': BackendConfig(
             name='codex',
@@ -397,46 +397,57 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
 def default_config_yaml(store_path: str | Path | None = None) -> str:
     sp = str(Path(store_path).expanduser().resolve()) if store_path else '~/.ancor/requests.db'
     return f'''# ANCOR standalone configuration
+# Tip: Run `ancor doctor` to inspect available CLI backends on this machine, or ask your
+# AI coding agent to configure `backends`, `categories`, and `notifiers` below for you.
+
 store_path: {sp}
 poll_interval: 15
 event_batch_size: 12
 max_judge_rejects: 3
+max_compactions_per_session: 2
+max_shifts_per_goal: 20
 
-default_backend: hermes
+# Choose which backend to use when a goal omits `category` (must exist in `backends` below).
+# default_backend: codex
 
-backends:
-  hermes:
-    adapter: hermes
-    command: hermes
-    default_args: ["-p", "ancor-exec"]
-  codex:
-    adapter: codex
-    command: codex
-    default_args: []
+# Register the CLI backends you want ANCOR to schedule (hermes | codex | agy | dsh).
+# backends:
+#   codex:
+#     adapter: codex
+#     command: codex
+#     default_args: []
+#   hermes:
+#     adapter: hermes
+#     command: hermes
+#     default_args: []
+#   agy:
+#     adapter: agy
+#     command: agy
+#     default_args: []
+#   dsh:
+#     adapter: dsh
+#     command: dsh
+#     default_args: []
 
-categories:
-  root:
-    backend: hermes
-    args: ["-m", "root"]
-  judge:
-    backend: codex
-    args: []
-    fallbacks:
-      - backend: hermes
-        args: ["-m", "judge"]
-  coding:
-    backend: codex
-    args: []
-    fallbacks:
-      - backend: hermes
-        args: ["-m", "coding"]
-  research:
-    backend: hermes
-    args: ["-m", "research"]
+# Map semantic categories (and roles: root / judge) to backend + raw CLI args + fallbacks.
+# categories:
+#   root:
+#     backend: codex
+#     args: []
+#   judge:
+#     backend: agy
+#     args: []
+#     fallbacks:
+#       - backend: codex
+#         args: []
+#   coding:
+#     backend: codex
+#     args: []
 
 role_policy:
   require_readonly_fence_for: ["root", "judge"]
   allow_soft_fence_backends: []
 
+# Optional notification sinks (command + args or webhook; multiple sinks fan out independently).
 notifiers: []
 '''

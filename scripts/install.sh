@@ -130,10 +130,14 @@ esac
 
 cat <<EOF
 
+ANCOR binary is installed in an isolated venv ($VENV_DIR).
+Nothing was auto-configured and no external tool directories were modified.
+
 Next steps:
-  ancor init                  # Create starter ~/.ancor/config.yaml
-  ancor doctor                # Verify backends (hermes / codex / ...) and environment
-  ancor install <target>      # Optional: install Interactor skill for hermes | codex | agy | dsh
-  ancor daemon start          # Start standalone scheduling daemon
-  ancor serve                 # Start Web viewer
+  1. Run \`ancor doctor\` to inspect detected CLI backends (hermes / codex / agy / dsh).
+  2. Configure ~/.ancor/config.yaml explicitly (or ask your AI coding agent to set it up
+     for you based on \`ancor doctor\` output; you can also generate a commented template
+     with \`ancor init\`).
+  3. Optional: install the Interactor skill into a CLI via \`ancor install <hermes|codex|agy|dsh>\`.
+  4. Start services when ready: \`ancor daemon start\` and \`ancor serve\`.
 EOF

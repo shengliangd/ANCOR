@@ -22,7 +22,7 @@ class HermesBackend(ExecutionBackend):
         for idx, arg in enumerate(args):
             if arg in {'-p', '--profile'} and idx + 1 < len(args):
                 return args[idx + 1]
-        return str(self.extra.get('profile') or 'ancor-exec')
+        return str(self.extra.get('profile') or 'default')
 
     def build_command(self, spec: LaunchSpec) -> tuple[list[str], dict[str, str], list[Path]]:
         env = self._base_env(spec)
