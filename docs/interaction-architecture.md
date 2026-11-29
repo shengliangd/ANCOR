@@ -24,6 +24,10 @@ Every entry calls the same versioned change logic. A notification answer is a bu
 
 Backend subprocesses receive the configured environment directly, without placing credential environment values in command arguments. The runtime owns temporary launch files and cleans them after exit/cancellation. ANCOR persists backend session identifiers for resume; Codex manages the underlying session storage.
 
+Execution effects belong to the daemon. Entry APIs persist confirmed request lifecycle targets; each daemon scan converges the Goal tree and finalizes the request after execution stops are confirmed. `request_advance` only reads convergence status. Goal pause and stop APIs immediately fence new execution and persist stop intents, while the daemon terminates processes and, for preemptive stops, cancels external jobs. A paused or cancelled Goal record alone does not confirm process exit: inspect `execution_control.stop_confirmed` and `pending_stops`. Failed stops retain their execution handles and are retried after daemon restart; in-flight launches must also finish before a stop is confirmed.
+
+Notification queries are read-only. Explicit reply writes may emit their response event immediately; daemon scans recover missing `notification.response` events from persisted answers using an idempotent source key. Reading an overview or request is never required to recover or dispatch a reply.
+
 ## Notifications and conversation state
 
 A notification sink targets a configured entry and destination, independently of the execution backend. `notifiers[].entry_point` is routing metadata, not a backend selector or a guarantee that an arbitrary webhook supports replies.

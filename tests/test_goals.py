@@ -208,17 +208,18 @@ def test_deterministic_tree_cascade_pause_resume_stop(tmp_path):
     })
     killed = []
     cancelled_jobs = []
-    goals.pause_goal('l2_self_paused', mode='drain', caller_goal_id='l1',
-                     process_killer=lambda p: killed.append(p) or True)
+    goals.pause_goal('l2_self_paused', mode='drain', caller_goal_id='l1')
+    goals.settle_stops(process_killer=lambda p: killed.append(p) or True)
 
     res_drain = goals.pause_goal(
         'l1', mode='drain', caller_goal_id='root',
-        process_killer=lambda p: killed.append(p) or True,
-        job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True,
     )
+    assert res_drain['outcome'] == 'queued'
+    settled = goals.settle_stops(process_killer=lambda p: killed.append(p) or True,
+                                  job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True)
     assert set(res_drain['paused_goals']) == {'l1', 'l2_active', 'l3_under_active'}
-    assert set(res_drain['killed_pids']) == {1001, 1002, 1003}
-    assert res_drain['cancelled_jobs'] == []
+    assert set(settled['killed_pids']) == {1001, 1002, 1003}
+    assert settled['cancelled_jobs'] == []
     assert goals.get_goal('l2_active')['paused_by_ancestor'] == 'l1'
     assert goals.get_goal('l2_self_paused')['paused_by_ancestor'] is None
     assert goals.get_goal('l2_done')['status'] == 'completed'
@@ -233,15 +234,14 @@ def test_deterministic_tree_cascade_pause_resume_stop(tmp_path):
 
     res_preempt = goals.pause_goal(
         'l1', mode='preempt', caller_goal_id='root',
-        process_killer=lambda p: True,
-        job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True,
     )
-    assert res_preempt['cancelled_jobs'] == ['job_a']
+    assert not res_preempt['stop_confirmed']
+    settled = goals.settle_stops(process_killer=lambda p: True,
+                                  job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True)
+    assert settled['cancelled_jobs'] == ['job_a']
 
     res_stop = goals.stop_goal(
         'l1', reason='cancelled by user', caller_goal_id='root',
-        process_killer=lambda p: True,
-        job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True,
     )
     assert set(res_stop['cancelled_goals']) == {'l1', 'l2_active', 'l2_self_paused', 'l3_under_active'}
     assert goals.get_goal('l2_done')['status'] == 'completed'
@@ -324,7 +324,9 @@ def test_pause_confirms_sigterm_ignoring_process_exit(tmp_path):
     try:
         assert proc.stdout.readline().strip() == 'ready'
         goals.set_process('stubborn', proc.pid)
-        result = goals.pause_goal('stubborn')
+        queued = goals.pause_goal('stubborn')
+        assert not queued['stop_confirmed'] and proc.poll() is None
+        result = goals.settle_stops()
         assert result['stop_confirmed']
         assert result['killed_pids'] == [proc.pid]
         assert proc.wait(timeout=2) != 0
@@ -343,8 +345,9 @@ def test_failed_stop_retains_handles_and_retries_after_restart(tmp_path):
     goals.spawn_goal(_repair_spec(req, 'pending_stop'))
     goals.set_process('pending_stop', 12345)
     goals.register_resource_usage('pending_stop', handle_id='external', usage={'gpu': 1})
-    result = goals.pause_goal('pending_stop', mode='preempt', process_killer=lambda _: False,
-                              job_canceller=lambda _: False)
+    queued = goals.pause_goal('pending_stop', mode='preempt')
+    assert queued['outcome'] == 'queued'
+    result = goals.settle_stops(process_killer=lambda _: False, job_canceller=lambda _: False)
     assert not result['stop_confirmed']
     current = goals.get_goal('pending_stop')
     assert current['status'] == 'paused' and current['pid'] == 12345
@@ -365,7 +368,8 @@ def test_native_stop_failure_remains_pending_after_cli_exit(tmp_path):
     goals = GoalStore(store)
     goals.spawn_goal(_repair_spec(req, 'native'))
     goals.bind_session('native', 'actual-native-session')
-    result = goals.pause_goal('native', session_stopper=lambda _: False)
+    goals.pause_goal('native')
+    result = goals.settle_stops(session_stopper=lambda _: False)
     assert not result['stop_confirmed']
     assert goals.get_goal('native')['session_id'] == 'actual-native-session'
     with pytest.raises(RuntimeError, match='unconfirmed'):

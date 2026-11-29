@@ -21,7 +21,6 @@ from .memory import MemoryStore
 from .notification import COMPLETION_MAX_CHARS, NotificationOutbox
 from .quota_guard import QuotaGuard
 from .store import Store
-from .transitions import advance_request
 from .views import (
     TRANSITION_LIMIT,
     actionable_notifications,
@@ -122,11 +121,7 @@ class AncorCore:
         path = self.config.notifications_path
         if not path.exists():
             return []
-        rows = NotificationOutbox.read_existing(path)
-        for row in rows:
-            if row['answer'] is not None:
-                self._record_response_event(row)
-        return rows
+        return NotificationOutbox.read_existing(path)
 
     def _record_response_event(self, row: dict) -> dict:
         from .responses import record_response_event
@@ -460,12 +455,11 @@ class AncorCore:
         return res
 
     def request_advance(self, request_id: str) -> dict:
-        return advance_request(
-            self.store,
-            self.goal_store,
-            request_id,
-            job_canceller=lambda h: self.cluster_backend.cancel_handle(h['handle_id'], h.get('tags')),
-        )
+        # The committed target_status is already the durable execution intent.
+        request = self.store.get_request(request_id)
+        return {'request_id': request_id, 'status': request['status'],
+                'target_status': request.get('target_status'),
+                'outcome': 'queued' if request.get('target_status') else 'completed'}
 
     # --- Signals ---
 
@@ -620,9 +614,6 @@ class AncorCore:
 
     # --- Goals & Resources ---
 
-    def _job_canceller(self, handle: dict) -> bool:
-        return self.cluster_backend.cancel_handle(handle['handle_id'], handle.get('tags'))
-
     def goal_list(
         self,
         *,
@@ -646,6 +637,7 @@ class AncorCore:
             'goal': goal,
             'children': collection(children),
             'subtree_active_usage': self.goal_store.subtree_active_usage(goal_id),
+            'execution_control': self.goal_store.execution_stop_status(goal_id),
         }
 
     def goal_spawn(self, spec: dict | str, *, caller_goal_id: str = 'root') -> dict:
@@ -669,14 +661,14 @@ class AncorCore:
 
     def goal_pause(self, goal_id: str, *, mode: str = 'drain', caller_goal_id: str = 'root') -> dict:
         return self.goal_store.pause_goal(
-            goal_id, mode=mode, caller_goal_id=caller_goal_id, job_canceller=self._job_canceller)
+            goal_id, mode=mode, caller_goal_id=caller_goal_id)
 
     def goal_resume(self, goal_id: str, *, caller_goal_id: str = 'root') -> dict:
         return self.goal_store.resume_goal(goal_id, caller_goal_id=caller_goal_id)
 
     def goal_stop(self, goal_id: str, *, reason: str = 'stopped', caller_goal_id: str = 'root') -> dict:
         return self.goal_store.stop_goal(
-            goal_id, reason=reason, caller_goal_id=caller_goal_id, job_canceller=self._job_canceller)
+            goal_id, reason=reason, caller_goal_id=caller_goal_id)
 
     def goal_wait(
         self,

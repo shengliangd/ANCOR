@@ -1,4 +1,4 @@
-"""Goal-tree convergence before a request transition becomes durable."""
+"""Daemon-owned Goal-tree convergence before a request transition becomes durable."""
 from __future__ import annotations
 
 from .goals import (ACTIVE_GOAL_STATUSES, GoalStore, default_process_killer)
@@ -27,14 +27,14 @@ def _blocked(store, request_id, blockers):
         'status': request['status'],
         'target_status': request['target_status'],
         'blockers': blockers,
-        'next_step': 'Resolve the reported blockers, then call advance again.',
+        'next_step': 'Resolve the reported blockers; the daemon retries convergence automatically.',
     }
 
 
 def advance_request(store, goal_store: GoalStore, request_id: str, *,
                     pause_mode: str = 'drain',
                     process_killer=default_process_killer,
-                    job_canceller=None):
+                    job_canceller=None, execution_pending=None):
     """Cascade lifecycle down the request's L1 goal subtrees, then commit request status."""
     request = store.get_request(request_id)
     target = request.get('target_status')
@@ -47,7 +47,7 @@ def advance_request(store, goal_store: GoalStore, request_id: str, *,
     def settle():
         ids = [g['goal_id'] for g in goal_store.list_goals(request_id=request_id, include_terminal=True)]
         result = goal_store.settle_stops(goal_ids=ids, process_killer=process_killer,
-                                        job_canceller=job_canceller)
+                                        job_canceller=job_canceller, execution_pending=execution_pending)
         if not result['stop_confirmed']:
             return _blocked(store, request_id, [{'goal_id': gid, 'reason': 'execution_stop_unconfirmed'}
                                                for gid in result['pending_stops']])
@@ -84,8 +84,7 @@ def advance_request(store, goal_store: GoalStore, request_id: str, *,
         for goal in l1_goals:
             if goal['status'] in ACTIVE_GOAL_STATUSES and goal['status'] != 'paused':
                 paused.append(goal_store.pause_goal(
-                    goal['goal_id'], mode=pause_mode, caller_goal_id='root',
-                    process_killer=process_killer, job_canceller=job_canceller))
+                    goal['goal_id'], mode=pause_mode, caller_goal_id='root'))
         blocked = settle()
         if blocked:
             return blocked
@@ -97,8 +96,7 @@ def advance_request(store, goal_store: GoalStore, request_id: str, *,
         stopped = []
         for goal in l1_goals:
             stopped.append(goal_store.stop_goal(
-                goal['goal_id'], reason=reason, caller_goal_id='root',
-                process_killer=process_killer, job_canceller=job_canceller))
+                goal['goal_id'], reason=reason, caller_goal_id='root'))
         blocked = settle()
         if blocked:
             return blocked

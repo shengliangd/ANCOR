@@ -26,7 +26,7 @@ import time
 
 from .backends import BackendRegistry, BackendRouter, LaunchSpec
 from .config import AncorConfig, load_config
-from .goals import GoalStore, is_pid_alive
+from .goals import GoalStore, is_pid_alive, default_process_killer
 from .host import STALLED_COOLDOWN_SECONDS, find_stalled_active_requests, goal_summary
 from .judge import JudgeGate
 from .memory import MemoryStore
@@ -35,6 +35,8 @@ from .prompt_loader import load_execution_prompt
 from .notifiers import MultiNotificationDispatcher, build_notifiers
 from .runtime import Coordinator, ProcessLaunch
 from .store import Store
+from .transitions import advance_request
+from .responses import record_response_event
 from .views import (
     actionable_notifications,
     collection,
@@ -72,9 +74,11 @@ class AncorDaemon:
         cluster_backend=None,
         registry: BackendRegistry | None = None,
         clock=time.time,
+        process_killer=default_process_killer,
     ):
         self.config = config or load_config()
         self.clock = clock
+        self.process_killer = process_killer
         self.store = store or Store(self.config.store_path)
         self.cluster = cluster_backend or FileClusterBackend(self.config.cluster_state_path, clock=clock)
         self.registry = registry or BackendRegistry.from_config(self.config)
@@ -113,6 +117,7 @@ class AncorDaemon:
         self.last_scan_at: float | None = None
         self.last_reconcile: dict | None = None
         self.last_watch: dict | None = None
+        self.last_transitions: list[dict] = []
         self.last_stalled: list[str] = []
         self.last_config_error: str | None = None
         self._config_mtime_ns: int | None = self._stat_config_mtime()
@@ -275,13 +280,31 @@ class AncorDaemon:
 
     def _scan(self) -> None:
         self.last_reconcile = self.reconciler.reconcile(managed_goal_ids=tuple(self.runner.tasks))
-        self.goals.settle_stops(job_canceller=lambda h: self.cluster.cancel_handle(h['handle_id'], h.get('tags')))
+        self.last_transitions = []
+        for request in self.store.snapshot()['requests']:
+            if request.get('target_status'):
+                self.last_transitions.append(advance_request(
+                    self.store, self.goals, request['id'], process_killer=self.process_killer,
+                    job_canceller=self._cancel_job, execution_pending=self._execution_pending,
+                ))
+        self.goals.settle_stops(process_killer=self.process_killer,
+                                job_canceller=self._cancel_job, execution_pending=self._execution_pending)
         self.last_watch = self.watcher.poll()
         snapshot = self.store.snapshot()
         self.close_stale_notifications(snapshot)
+        for notification in NotificationOutbox.read_existing(self.config.notifications_path):
+            if notification.get('answer') is not None:
+                record_response_event(self.store, notification)
         self.last_stalled = self._reconcile_stalled_requests(snapshot)
         self.last_scan_at = float(self.clock())
         self._write_status()
+
+    def _cancel_job(self, handle):
+        return self.cluster.cancel_handle(handle['handle_id'], handle.get('tags'))
+
+    def _execution_pending(self, goal_id: str) -> bool:
+        task = self.runner.tasks.get(goal_id)
+        return task is not None and not task.done()
 
     def _reconcile_stalled_requests(self, snapshot: dict) -> list[str]:
         stalled = find_stalled_active_requests(self.store, self.goals, snapshot=snapshot)
@@ -549,6 +572,7 @@ class AncorDaemon:
             'last_scan_at': self.last_scan_at,
             'last_config_error': self.last_config_error,
             'active_goal_tasks': sorted(self.runner.tasks.keys()),
+            'request_transitions': self.last_transitions,
             'coordinator': {
                 'failures': self.coordinator.failures,
                 'last_error': self.coordinator.last_error,

@@ -40,7 +40,8 @@ def test_watcher_zero_llm_poll_and_drain_pause_semantics(tmp_path):
     watcher = GoalWatcher(goals, backend, clock=lambda: now[0])
     assert watcher.poll() == {'transitions': [], 'timeouts': [], 'woken_goals': []}
 
-    goals.pause_goal('g_watch', mode='drain', process_killer=lambda _: True)
+    goals.pause_goal('g_watch', mode='drain')
+    goals.settle_stops(process_killer=lambda _: True)
     backend.set_status('dlc_1', 'succeeded', detail='val_sr=0.74')
     poll2 = watcher.poll()
     assert len(poll2['transitions']) == 1

@@ -83,7 +83,7 @@ def test_generic_quota_guard_enforces_arbitrary_limits_and_allows_unconstrained(
     assert goals.subtree_active_usage('l1')['api_usd'] == 9
 
     # Pause l1 -> any further acquisition in subtree rejected
-    goals.pause_goal('l1', mode='drain', process_killer=lambda _: True)
+    goals.pause_goal('l1', mode='drain')
     with pytest.raises(QuotaExceededError, match='paused'):
         guard.acquire(usage={'cpu_cores': 1}, handle_id='h_paused')
 

@@ -1317,9 +1317,8 @@ class GoalStore:
                     (json.dumps(signals, ensure_ascii=False), needs_wake, new_status, now, parent_id))
         return self._get(db, goal_id)
 
-    def pause_goal(self, goal_id: str, *, mode: str = 'drain', caller_goal_id: str = 'root',
-                   process_killer=default_process_killer, job_canceller=None, session_stopper=None) -> dict:
-        """Deterministically pause target and cascade down the entire subtree."""
+    def pause_goal(self, goal_id: str, *, mode: str = 'drain', caller_goal_id: str = 'root') -> dict:
+        """Fence the subtree and persist stop intents; only the daemon stops execution."""
         if mode not in {'drain', 'preempt'}:
             raise ValueError('pause mode must be "drain" or "preempt"')
         now = float(self.clock())
@@ -1353,15 +1352,9 @@ class GoalStore:
                         (goal_id, now, nid))
                     paused_ids.append(nid)
 
-        settled = self.settle_stops(goal_ids=[n['goal_id'] for n in nodes],
-                                    process_killer=process_killer, job_canceller=job_canceller,
-                                    session_stopper=session_stopper)
-
         return {
-            'goal_id': goal_id,
-            'mode': mode,
-            'paused_goals': paused_ids,
-            **settled,
+            'goal_id': goal_id, 'mode': mode, 'paused_goals': paused_ids,
+            'outcome': 'queued', **self.execution_stop_status(goal_id),
         }
 
     def resume_goal(self, goal_id: str, *, caller_goal_id: str = 'root') -> dict:
@@ -1417,8 +1410,7 @@ class GoalStore:
                 resumed_ids.append(nid)
         return {'goal_id': goal_id, 'resumed_goals': resumed_ids}
 
-    def stop_goal(self, goal_id: str, *, reason: str = 'stopped', caller_goal_id: str = 'root',
-                  process_killer=default_process_killer, job_canceller=None, session_stopper=None) -> dict:
+    def stop_goal(self, goal_id: str, *, reason: str = 'stopped', caller_goal_id: str = 'root') -> dict:
         """Fence the subtree immediately; retain execution handles until confirmed stopped."""
         now = float(self.clock())
         cancelled_ids = []
@@ -1427,6 +1419,10 @@ class GoalStore:
             nodes = [self._get(db, goal_id), *self._descendants(db, goal_id)]
             for node in nodes:
                 nid = node['goal_id']
+                if (node['status'] in TERMINAL_GOAL_STATUSES and node['status'] != 'blocked'
+                        and not node.get('pid') and not any(h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
+                                                           for h in node['external_job_ids'])):
+                    continue
                 db.execute('INSERT OR REPLACE INTO goal_stop_intents(goal_id, mode) VALUES (?, ?)', (nid, 'preempt'))
                 db.execute('DELETE FROM goal_waits WHERE goal_id=?', (nid,))
                 if node['status'] in TERMINAL_GOAL_STATUSES and node['status'] != 'blocked':
@@ -1437,14 +1433,20 @@ class GoalStore:
                            'needs_wake=0, result_json=?, updated_at=? WHERE goal_id=?',
                            (json.dumps(cancel_result, ensure_ascii=False), now, nid))
                 cancelled_ids.append(nid)
-        settled = self.settle_stops(goal_ids=[n['goal_id'] for n in nodes],
-                                    process_killer=process_killer, job_canceller=job_canceller,
-                                    session_stopper=session_stopper)
-        return {'goal_id': goal_id, 'cancelled_goals': cancelled_ids, **settled}
+        status = self.execution_stop_status(goal_id)
+        return {'goal_id': goal_id, 'cancelled_goals': cancelled_ids,
+                'outcome': 'completed' if status['stop_confirmed'] else 'queued', **status}
+
+    def execution_stop_status(self, goal_id: str) -> dict:
+        with self.store._transaction() as db:
+            ids = {goal_id, *(node['goal_id'] for node in self._descendants(db, goal_id))}
+            pending = [row['goal_id'] for row in db.execute(
+                'SELECT goal_id FROM goal_stop_intents ORDER BY goal_id') if row['goal_id'] in ids]
+        return {'stop_confirmed': not pending, 'pending_stops': pending}
 
     def settle_stops(self, *, goal_ids=None, process_killer=default_process_killer, job_canceller=None,
-                     session_stopper=None):
-        """Retry persisted stop intents; failed confirmations never erase handles."""
+                     session_stopper=None, execution_pending=None):
+        """Daemon-only: retry persisted stop intents; failed confirmations never erase handles."""
         with self.store._transaction() as db:
             intents = [dict(r) for r in db.execute('SELECT * FROM goal_stop_intents')]
         killed, cancelled, pending = [], [], []
@@ -1491,12 +1493,20 @@ class GoalStore:
                         cancelled.append(handle['handle_id'])
             with self.store._transaction() as db:
                 current = self._get(db, gid)
-                live = not session_confirmed or current.get('pid') or (intent['mode'] == 'preempt' and any(
-                    h.get('status', 'running') in ACTIVE_HANDLE_STATUSES for h in current['external_job_ids']))
+                live = (bool(execution_pending and execution_pending(gid))
+                        or not session_confirmed or current.get('pid') or (intent['mode'] == 'preempt' and any(
+                    h.get('status', 'running') in ACTIVE_HANDLE_STATUSES for h in current['external_job_ids'])))
                 if live:
                     pending.append(gid)
                 else:
-                    db.execute('DELETE FROM goal_stop_intents WHERE goal_id=?', (gid,))
+                    cleared = db.execute('DELETE FROM goal_stop_intents WHERE goal_id=? AND mode=?', (gid, intent['mode']))
+                    if not cleared.rowcount:
+                        pending.append(gid)
+                        continue
+                    self.store._add_event(db, 'goal.execution_stopped', {
+                        'goal_id': gid, 'request_id': current['request_id'],
+                        'mode': intent['mode'], 'status': current['status'], 'stop_confirmed': True,
+                    })
         return {'killed_pids': killed, 'cancelled_jobs': cancelled, 'pending_stops': pending,
                 'stop_confirmed': not pending}
 

@@ -184,7 +184,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         )
         add(
             'ancor_goal_pause',
-            'Deterministically pause a descendant goal subtree (drain keeps external jobs, preempt cancels them).',
+            'Record a pause intent and fence a descendant subtree. The daemon stops execution; drain keeps external jobs, preempt requests their cancellation. Check stop_confirmed before resuming.',
             {'goal_id': TEXT, 'mode': {'type': 'string', 'enum': ['drain', 'preempt']}},
             ['goal_id'],
             methods['goal_pause'],
@@ -197,7 +197,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         )
         add(
             'ancor_goal_stop',
-            'Deterministically cancel a descendant goal subtree, killing local processes and external handles.',
+            'Record a cancellation intent and fence a descendant subtree. The daemon terminates local processes and external handles asynchronously.',
             {'goal_id': TEXT, 'reason': OPTIONAL_TEXT}, ['goal_id'],
             methods['goal_stop'],
         )
@@ -445,7 +445,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
          'reason': OPTIONAL_TEXT}, ['event_ids'], methods['ack_events'],
     )
     add(
-        'ancor_request_advance', 'Cascade lifecycle down L1 goal subtrees and commit a requested request transition.',
+        'ancor_request_advance', 'Read the convergence status of an already requested transition. The daemon automatically applies its Goal-tree lifecycle; this tool never controls processes.',
         {'request_id': TEXT}, ['request_id'], delegate('request', {'action': 'advance'}),
     )
     add(
@@ -496,7 +496,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
     )
     add(
         'ancor_goal_pause',
-        'Deterministically pause a goal subtree (drain keeps external jobs running; preempt cancels them).',
+        'Persist a pause intent and fence the goal subtree; the daemon handles execution stops (drain keeps external jobs; preempt requests cancellation).',
         {'goal_id': TEXT, 'mode': {'type': 'string', 'enum': ['drain', 'preempt']}},
         ['goal_id'],
         methods['goal_pause'],
@@ -509,7 +509,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
     )
     add(
         'ancor_goal_stop',
-        'Deterministically cancel a goal subtree, terminating local PIDs and cancelling external handles.',
+        'Persist a cancellation intent and fence the goal subtree; the daemon terminates local PIDs and cancels external handles. Check stop_confirmed for completion.',
         {'goal_id': TEXT, 'reason': OPTIONAL_TEXT}, ['goal_id'],
         methods['goal_stop'],
     )
