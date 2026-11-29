@@ -333,3 +333,49 @@ def test_dsh_backend_command_patch_and_readonly_capability():
 
     ev = be.parse_output_line(json.dumps({'session_id': 'dsh-42'}))
     assert ev is not None and ev.kind == 'session' and ev.session_id == 'dsh-42'
+
+
+def test_daemon_hot_reloads_valid_config_and_survives_invalid_config(tmp_path):
+    import os
+    from ancor.daemon import AncorDaemon
+
+    cfg_path = _write_config(tmp_path)
+    cfg = load_config(cfg_path)
+    daemon = AncorDaemon(cfg)
+    assert daemon.router.resolve(role='goal', category='coding').backend.name == 'codex'
+    assert daemon.runner.rotation_policy.max_compactions_per_session == 2
+    assert daemon.reload_config_if_changed() is False
+
+    # Write invalid YAML -> reload returns False, records error, keeps old router
+    cfg_path.write_text('categories: [broken', encoding='utf-8')
+    os.utime(cfg_path, ns=(cfg_path.stat().st_atime_ns, cfg_path.stat().st_mtime_ns + 1_000_000_000))
+    assert daemon.reload_config_if_changed() is False
+    assert daemon.last_config_error is not None
+    assert daemon.router.resolve(role='goal', category='coding').backend.name == 'codex'
+
+    # Write updated valid config (coding -> hermes, max_compactions_per_session -> 4)
+    cfg_path.write_text(
+        f'''
+store_path: {tmp_path / 'requests.db'}
+default_backend: hermes
+max_compactions_per_session: 4
+backends:
+  hermes:
+    adapter: hermes
+    command: hermes
+  codex:
+    adapter: codex
+    command: codex
+categories:
+  coding:
+    backend: hermes
+    args: ["-m", "coding-v2"]
+''',
+        encoding='utf-8',
+    )
+    os.utime(cfg_path, ns=(cfg_path.stat().st_atime_ns, cfg_path.stat().st_mtime_ns + 2_000_000_000))
+    assert daemon.reload_config_if_changed() is True
+    assert daemon.last_config_error is None
+    route = daemon.router.resolve(role='goal', category='coding')
+    assert route.backend.name == 'hermes' and route.args == ['-m', 'coding-v2']
+    assert daemon.runner.rotation_policy.max_compactions_per_session == 4

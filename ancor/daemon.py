@@ -124,6 +124,9 @@ class AncorDaemon:
         self.last_reconcile: dict | None = None
         self.last_watch: dict | None = None
         self.last_stalled: list[str] = []
+        self.last_config_error: str | None = None
+        self._config_mtime_ns: int | None = self._stat_config_mtime()
+        self._notifiers_signature: tuple = tuple(self.config.notifiers)
         self._running = False
 
         self.coordinator = Coordinator(
@@ -135,6 +138,72 @@ class AncorDaemon:
             retry_base=15,
             command=self._root_command,
         )
+
+    def _stat_config_mtime(self) -> int | None:
+        p = self.config.config_path
+        if p is None:
+            return None
+        try:
+            return p.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_config_if_changed(self) -> bool:
+        """Hot-reload config.yaml when its mtime changes; keep previous config on error."""
+        p = self.config.config_path
+        if p is None:
+            return False
+        mtime = self._stat_config_mtime()
+        if mtime is None or mtime == self._config_mtime_ns:
+            return False
+        self._config_mtime_ns = mtime
+        try:
+            new_cfg = load_config(p)
+            new_registry = BackendRegistry.from_config(new_cfg)
+        except Exception as exc:
+            self.last_config_error = str(exc)
+            log.error('ANCOR daemon config reload failed (%s); keeping previous config: %s', p, exc)
+            self._write_status()
+            return False
+
+        if new_cfg.store_path != self.config.store_path:
+            log.warning(
+                'ANCOR config store_path changed (%s -> %s); restart `ancor daemon` to switch databases',
+                self.config.store_path, new_cfg.store_path,
+            )
+            from dataclasses import replace
+            new_cfg = replace(new_cfg, store_path=self.config.store_path)
+
+        old_cooldowns = dict(getattr(self.router, '_cooldowns', {}))
+        new_router = BackendRouter(new_cfg, new_registry)
+        new_router._cooldowns.update(old_cooldowns)
+
+        self.config = new_cfg
+        self.registry = new_registry
+        self.router = new_router
+        self.goals.category_router = new_router
+        if new_cfg.global_limits:
+            from .goals import _parse_budget
+            self.goals.global_limits = _parse_budget({'limits': new_cfg.global_limits})['limits']
+            with self.store._transaction() as db:
+                db.execute(
+                    'INSERT OR REPLACE INTO goal_runtime_settings(name, value) VALUES (?, ?)',
+                    ('global_limits', json.dumps(self.goals.global_limits)),
+                )
+        self.memory = MemoryStore(new_cfg.effective_memory_dir(), stale_days=new_cfg.memory_stale_days)
+        self.runner.backend_router = new_router
+        self.runner.category_router = new_router
+        self.runner.system_prompt = self._role_system_prompt('goal')
+        self.runner.rotation_policy = SessionRotationPolicy(
+            max_compactions_per_session=new_cfg.max_compactions_per_session,
+            max_shifts_per_goal=new_cfg.max_shifts_per_goal,
+        )
+        self.judge.max_rejects = new_cfg.max_judge_rejects
+        self.coordinator.batch_size = new_cfg.event_batch_size
+        self.last_config_error = None
+        log.info('ANCOR daemon hot-reloaded config from %s', p)
+        self._write_status()
+        return True
 
     def _role_system_prompt(self, role: str) -> str:
         mem_ctx = self.memory.build_prompt_context(role=role)
@@ -491,6 +560,7 @@ class AncorDaemon:
             'store_path': str(self.config.store_path),
             'config_path': str(self.config.config_path) if self.config.config_path else None,
             'last_scan_at': self.last_scan_at,
+            'last_config_error': self.last_config_error,
             'active_goal_tasks': sorted(self.runner.tasks.keys()),
             'backends': self.registry.names(),
             'notifiers': [n.name for n in self.config.notifiers],
@@ -500,6 +570,7 @@ class AncorDaemon:
         tmp.replace(status_path)
 
     async def run_once(self) -> None:
+        await asyncio.to_thread(self.reload_config_if_changed)
         await asyncio.to_thread(self.scan)
         await self.runner.dispatch_ready()
         await self.dispatch_judges()
@@ -524,9 +595,12 @@ class AncorDaemon:
             except NotImplementedError:
                 pass
 
-        sinks = build_notifiers(self.config.notifiers)
         delivery_task: asyncio.Task | None = None
-        if sinks:
+
+        def _start_notifiers_task() -> asyncio.Task | None:
+            sinks = build_notifiers(self.config.notifiers)
+            if not sinks:
+                return None
             dispatcher = MultiNotificationDispatcher(
                 self.notification_outbox(),
                 sinks,
@@ -534,11 +608,20 @@ class AncorDaemon:
                 retry_seconds=max(10.0, self.config.poll_interval),
                 clock=self.clock,
             )
-            delivery_task = asyncio.create_task(dispatcher.run(lambda: self._running), name='ancor:notifiers')
+            return asyncio.create_task(dispatcher.run(lambda: self._running), name='ancor:notifiers')
+
+        delivery_task = _start_notifiers_task()
 
         control_tasks: dict[str, asyncio.Task] = {}
         try:
             while self._running:
+                reloaded = await asyncio.to_thread(self.reload_config_if_changed)
+                if reloaded and tuple(self.config.notifiers) != self._notifiers_signature:
+                    self._notifiers_signature = tuple(self.config.notifiers)
+                    if delivery_task is not None:
+                        delivery_task.cancel()
+                        await asyncio.gather(delivery_task, return_exceptions=True)
+                    delivery_task = _start_notifiers_task()
                 await asyncio.to_thread(self.scan)
                 await self.runner.dispatch_ready()
                 for name, op in (('judges', self.dispatch_judges), ('root', self.coordinator.tick)):

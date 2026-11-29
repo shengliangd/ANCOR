@@ -178,7 +178,7 @@ def test_direct_authoritative_db_read_and_generation_propagation(tmp_path):
 def test_deterministic_tree_cascade_pause_resume_stop(tmp_path):
     store = Store(tmp_path / 'requests.db')
     req = _make_request(store)
-    goals = GoalStore(store)
+    goals = GoalStore(store, clock=lambda: 1_000_000.0)
 
     def mk(gid, parent, gpus=1):
         return goals.spawn_goal({
