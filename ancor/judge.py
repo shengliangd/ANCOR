@@ -91,6 +91,7 @@ class JudgeGate:
                 item['feedback'] = json.loads(item['feedback'])
                 item['artifacts'] = json.loads(item['artifacts'])
                 item['evidence'] = json.loads(item['evidence']) if item['evidence'] else None
+                item['runtime'] = json.loads(item.get('runtime') or '[]')
                 result.append(item)
             return result
 

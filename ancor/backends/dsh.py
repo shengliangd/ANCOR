@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from .base import BackendCapabilities, ExecutionBackend, LaunchSpec, OutputEvent
+from .base import BackendCapabilities, ChatStreamEvent, ExecutionBackend, LaunchSpec, OutputEvent
 
 
 class DshBackend(ExecutionBackend):
@@ -56,7 +56,7 @@ class DshBackend(ExecutionBackend):
         env.setdefault('DSH_TELEMETRY_DISABLED', '1')
         temp_files: list[Path] = []
 
-        if spec.role in {'root', 'judge'} and self.extra.get('readonly_profile'):
+        if spec.role in {'root', 'judge', 'interactor'} and self.extra.get('readonly_profile'):
             profile = str(self.extra['readonly_profile'])
         else:
             profile = str(self.extra.get('profile') or 'headless')
@@ -115,3 +115,66 @@ class DshBackend(ExecutionBackend):
             if msg:
                 return OutputEvent(kind='error', error=str(msg))
         return None
+
+    def parse_chat_event(self, line: str, *, is_stderr: bool = False) -> list[ChatStreamEvent]:
+        text = line.strip()
+        if not text:
+            return []
+        if is_stderr:
+            if text.startswith('Session: '):
+                sid = text.removeprefix('Session: ').strip()
+                if sid:
+                    return [ChatStreamEvent(kind='session', session_id=sid)]
+            return []
+        if not text.startswith('{'):
+            return [ChatStreamEvent(kind='delta', text=line)]
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return [ChatStreamEvent(kind='delta', text=line)]
+        if not isinstance(event, dict):
+            return []
+
+        events: list[ChatStreamEvent] = []
+        for key in ('session_id', 'thread_id'):
+            val = event.get(key)
+            if isinstance(val, str) and val.strip():
+                events.append(ChatStreamEvent(kind='session', session_id=val.strip()))
+                break
+        model = event.get('model') or event.get('response_model')
+        if isinstance(model, str) and model.strip():
+            provider = event.get('provider') or 'deepseek'
+            events.append(ChatStreamEvent(kind='model', model=model.strip(), provider=str(provider)))
+
+        ev_type = str(event.get('type') or event.get('event') or '').lower()
+        if ev_type in {'delta', 'text_delta', 'content_delta'}:
+            chunk = event.get('delta') or event.get('text') or event.get('content')
+            if isinstance(chunk, str) and chunk:
+                events.append(ChatStreamEvent(kind='delta', text=chunk))
+        elif ev_type in {'tool_call', 'tool_use', 'tool_start'}:
+            name = event.get('name') or event.get('tool')
+            if isinstance(name, str) and name:
+                events.append(ChatStreamEvent(
+                    kind='tool_start',
+                    tool_name=name,
+                    tool_id=str(event.get('id') or ''),
+                    tool_args=event.get('arguments') or event.get('input'),
+                ))
+        elif ev_type in {'tool_result', 'tool_end'}:
+            events.append(ChatStreamEvent(
+                kind='tool_end',
+                tool_name=str(event.get('name') or event.get('tool') or ''),
+                tool_id=str(event.get('id') or event.get('tool_call_id') or ''),
+                tool_result=event.get('output') or event.get('content'),
+            ))
+        elif ev_type in {'assistant', 'message', 'result'}:
+            body = event.get('text') or event.get('content') or event.get('result')
+            if isinstance(body, str) and body:
+                events.append(ChatStreamEvent(kind='message', text=body))
+            if ev_type == 'result':
+                events.append(ChatStreamEvent(kind='done'))
+        elif ev_type == 'error' or event.get('error'):
+            msg = event.get('message') or event.get('error')
+            if msg:
+                events.append(ChatStreamEvent(kind='error', error=str(msg)))
+        return events

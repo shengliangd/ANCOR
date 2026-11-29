@@ -199,8 +199,11 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     assert ov.json()['requests']['count'] == 1
     page = client.get('/')
     assert page.status_code == 200
-    assert 'data:image/svg+xml;base64,' in page.text
-    assert 'brand-logo-dark' in page.text
+    assert 'ANCOR' in page.text
+    snap = client.get('/snapshot')
+    assert snap.status_code == 200
+    assert 'data:image/svg+xml;base64,' in snap.text
+    assert 'brand-logo-dark' in snap.text
 
     # Installer across hermes / codex / agy / dsh in isolated fake home
     fake_home = tmp_path / 'home'

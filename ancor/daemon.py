@@ -71,12 +71,8 @@ def _load_exec_system_prompt() -> str:
     )
 
 
-DEFAULT_WEB_HOST = '127.0.0.1'
-DEFAULT_WEB_PORT = 9090
-
-
 class AncorDaemon:
-    """Standalone deterministic scheduling loop + multi-backend launcher + multi-notifier + Web viewer."""
+    """Standalone deterministic scheduling loop + multi-backend launcher + multi-notifier."""
 
     def __init__(
         self,
@@ -85,15 +81,9 @@ class AncorDaemon:
         store: Store | None = None,
         cluster_backend=None,
         registry: BackendRegistry | None = None,
-        web_enabled: bool = True,
-        web_host: str = DEFAULT_WEB_HOST,
-        web_port: int = DEFAULT_WEB_PORT,
         clock=time.time,
     ):
         self.config = config or load_config()
-        self.web_enabled = bool(web_enabled)
-        self.web_host = str(web_host or DEFAULT_WEB_HOST).strip()
-        self.web_port = int(web_port)
         self.clock = clock
         self.store = store or Store(self.config.store_path)
         self.cluster = cluster_backend or FileClusterBackend(self.config.cluster_state_path, clock=clock)
@@ -148,6 +138,7 @@ class AncorDaemon:
             batch_size=self.config.event_batch_size,
             retry_base=15,
             command=self._root_command,
+            output_path=self.config.runtime_dir / 'ancor-root.log',
         )
 
     def _stat_config_mtime(self) -> int | None:
@@ -231,14 +222,14 @@ class AncorDaemon:
             extra_args=route.args,
             mcp_command=_default_mcp_command(self.config, 'root'),
             env={'ANCOR_STORE_PATH': str(self.config.store_path)},
+            mcp_auto_approve=True,
         )
         cmd, env, _tmp = route.backend.build_command(spec)
         # Coordinator runs subprocess with inherited env; prefix env overrides cleanly.
-        env_prefix = ['env']
+        env_prefix = ['env', '-u', 'GOAL_ID', '-u', 'ANCOR_GOAL_ID']
         for key in ('ANCOR_ROLE', 'ANCOR_STORE_PATH', 'HERMES_EPHEMERAL_SYSTEM_PROMPT'):
             if key in env:
                 env_prefix.append(f'{key}={env[key]}')
-        env_prefix.extend(['-u', 'GOAL_ID', '-u', 'ANCOR_GOAL_ID'])
         return [*env_prefix, *cmd]
 
     async def _launch_judge_process(self, packet: dict) -> int:
@@ -256,6 +247,7 @@ class AncorDaemon:
             extra_args=route.args,
             mcp_command=_default_mcp_command(self.config, 'judge'),
             env={'ANCOR_STORE_PATH': str(self.config.store_path)},
+            mcp_auto_approve=True,
         )
         cmd, env, temp_files = route.backend.build_command(spec)
         proc = await asyncio.create_subprocess_exec(
@@ -566,15 +558,17 @@ class AncorDaemon:
     def _write_status(self) -> None:
         status_path = self.config.effective_daemon_state_path()
         status_path.parent.mkdir(parents=True, exist_ok=True)
-        web_url = f'http://{self.web_host}:{self.web_port}' if self.web_enabled else None
         payload = {
             'pid': os.getpid(),
             'store_path': str(self.config.store_path),
             'config_path': str(self.config.config_path) if self.config.config_path else None,
-            'web_url': web_url,
             'last_scan_at': self.last_scan_at,
             'last_config_error': self.last_config_error,
             'active_goal_tasks': sorted(self.runner.tasks.keys()),
+            'coordinator': {
+                'failures': self.coordinator.failures,
+                'last_error': self.coordinator.last_error,
+            },
             'backends': self.registry.names(),
             'notifiers': [n.name for n in self.config.notifiers],
         }
@@ -616,8 +610,6 @@ class AncorDaemon:
                 pass
 
         delivery_task: asyncio.Task | None = None
-        web_server = None
-        web_task: asyncio.Task | None = None
 
         def _start_notifiers_task() -> asyncio.Task | None:
             sinks = build_notifiers(self.config.notifiers)
@@ -632,42 +624,7 @@ class AncorDaemon:
             )
             return asyncio.create_task(dispatcher.run(lambda: self._running), name='ancor:notifiers')
 
-        def _start_web_task():
-            if not self.web_enabled:
-                return None, None
-            try:
-                import uvicorn
-                from .serve_app import create_serve_app
-            except Exception as exc:
-                log.warning('ANCOR daemon web viewer unavailable: %s', exc)
-                return None, None
-            app = create_serve_app(self.config)
-            uv_cfg = uvicorn.Config(
-                app,
-                host=self.web_host,
-                port=self.web_port,
-                log_level='warning',
-                access_log=False,
-            )
-            server = uvicorn.Server(uv_cfg)
-            server.install_signal_handlers = lambda: None  # daemon owns SIGINT/SIGTERM
-            task = asyncio.create_task(server.serve(), name='ancor:web')
-            return server, task
-
-        async def _stop_web_task(server, task) -> None:
-            if server is not None:
-                server.should_exit = True
-            if task is not None:
-                try:
-                    await asyncio.wait_for(task, timeout=5.0)
-                except asyncio.TimeoutError:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                except Exception:
-                    pass
-
         delivery_task = _start_notifiers_task()
-        web_server, web_task = _start_web_task()
 
         control_tasks: dict[str, asyncio.Task] = {}
         try:
@@ -697,7 +654,6 @@ class AncorDaemon:
                     continue
         finally:
             self._running = False
-            await _stop_web_task(web_server, web_task)
             for task in control_tasks.values():
                 task.cancel()
             await asyncio.gather(*control_tasks.values(), return_exceptions=True)
@@ -744,14 +700,7 @@ def daemon_status(config: AncorConfig) -> dict:
     }
 
 
-def start_daemon_background(
-    config: AncorConfig,
-    *,
-    web_enabled: bool = True,
-    web_host: str = DEFAULT_WEB_HOST,
-    web_port: int = DEFAULT_WEB_PORT,
-    startup_wait: float = 2.0,
-) -> dict:
+def start_daemon_background(config: AncorConfig, *, startup_wait: float = 2.0) -> dict:
     st = daemon_status(config)
     if st['running']:
         return {'started': False, 'already_running': True, **st}
@@ -763,10 +712,6 @@ def start_daemon_background(
     else:
         cmd.extend(['--db', str(config.store_path)])
     cmd.extend(['daemon', 'run'])
-    if not web_enabled:
-        cmd.append('--no-web')
-    else:
-        cmd.extend(['--host', str(web_host), '--port', str(int(web_port))])
     with log_path.open('a', encoding='utf-8') as log_file:
         proc = subprocess.Popen(
             cmd,
@@ -800,7 +745,6 @@ def start_daemon_background(
                     return {
                         'started': True,
                         'pid': proc.pid,
-                        'web_url': f'http://{web_host}:{int(web_port)}' if web_enabled else None,
                         'log_path': str(log_path),
                         'store_path': str(config.store_path),
                     }
@@ -810,7 +754,6 @@ def start_daemon_background(
     return {
         'started': proc.poll() is None,
         'pid': proc.pid,
-        'web_url': f'http://{web_host}:{int(web_port)}' if web_enabled else None,
         'log_path': str(log_path),
         'store_path': str(config.store_path),
     }

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .base import BackendCapabilities, ExecutionBackend, LaunchSpec, OutputEvent
+from .base import BackendCapabilities, ChatStreamEvent, ExecutionBackend, LaunchSpec, OutputEvent
 
 
 def _toml_str(value: str) -> str:
@@ -26,6 +26,14 @@ class CodexBackend(ExecutionBackend):
     )
 
     def _mcp_config_args(self, spec: LaunchSpec) -> list[str]:
+        # Web Interactor mutations are proposals guarded by the Web confirmation
+        # card. Headless clients cannot answer a second MCP approval prompt.
+        approval_args = (
+            ['-c', 'mcp_servers.ancor.default_tools_approval_mode="approve"']
+            if spec.mcp_auto_approve else []
+        )
+        if spec.mcp_url:
+            return ['-c', f'mcp_servers.ancor.url={_toml_str(spec.mcp_url)}', *approval_args]
         if not spec.mcp_command:
             return []
         exe = spec.mcp_command[0]
@@ -42,7 +50,7 @@ class CodexBackend(ExecutionBackend):
         if mcp_env:
             pairs = ', '.join(f'{k} = {_toml_str(v)}' for k, v in sorted(mcp_env.items()))
             out.extend(['-c', f'mcp_servers.ancor.env={{{pairs}}}'])
-        return out
+        return [*out, *approval_args]
 
     def build_command(self, spec: LaunchSpec) -> tuple[list[str], dict[str, str], list[Path]]:
         env = self._base_env(spec)
@@ -73,7 +81,7 @@ class CodexBackend(ExecutionBackend):
             '--json',
             '--skip-git-repo-check',
         ]
-        if spec.role in {'root', 'judge'}:
+        if spec.role in {'root', 'judge', 'interactor'}:
             cmd.extend(['-s', 'read-only'])
         elif self.extra.get('sandbox'):
             cmd.extend(['-s', str(self.extra['sandbox'])])
@@ -119,3 +127,65 @@ class CodexBackend(ExecutionBackend):
             if msg:
                 return OutputEvent(kind='error', error=str(msg))
         return None
+
+    def parse_chat_event(self, line: str, *, is_stderr: bool = False) -> list[ChatStreamEvent]:
+        if is_stderr:
+            return []
+        text = line.strip()
+        if not text:
+            return []
+        if not text.startswith('{'):
+            return [ChatStreamEvent(kind='delta', text=line)]
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return []
+        if not isinstance(event, dict):
+            return []
+
+        events: list[ChatStreamEvent] = []
+        ev_type = str(event.get('type') or '').lower()
+        if ev_type == 'thread.started':
+            tid = event.get('thread_id')
+            if isinstance(tid, str) and tid.strip():
+                events.append(ChatStreamEvent(kind='session', session_id=tid.strip()))
+        elif ev_type in {'item.started', 'item.updated', 'item.completed'}:
+            item = event.get('item')
+            if isinstance(item, dict):
+                item_type = str(item.get('type') or '').lower()
+                if item_type == 'agent_message':
+                    msg_text = item.get('text')
+                    if isinstance(msg_text, str) and msg_text:
+                        events.append(ChatStreamEvent(kind='message', text=msg_text))
+                elif item_type == 'reasoning':
+                    r_text = item.get('text')
+                    if isinstance(r_text, str) and r_text:
+                        events.append(ChatStreamEvent(kind='thinking', text=r_text))
+                elif item_type in {'mcp_tool_call', 'command_execution', 'tool_call'}:
+                    t_name = str(item.get('tool') or item.get('name') or item.get('command') or item_type)
+                    t_id = str(item.get('id') or '')
+                    if ev_type == 'item.started':
+                        events.append(ChatStreamEvent(
+                            kind='tool_start',
+                            tool_name=t_name,
+                            tool_id=t_id,
+                            tool_args=item.get('arguments') or item.get('command'),
+                        ))
+                    elif ev_type == 'item.completed':
+                        events.append(ChatStreamEvent(
+                            kind='tool_end',
+                            tool_name=t_name,
+                            tool_id=t_id,
+                            tool_result=item.get('result') or item.get('aggregated_output') or item.get('error'),
+                        ))
+        elif ev_type in {'turn.completed', 'response.completed'}:
+            model = event.get('model')
+            if isinstance(model, str) and model.strip():
+                events.append(ChatStreamEvent(kind='model', model=model.strip(), provider='openai'))
+            events.append(ChatStreamEvent(kind='done'))
+        elif ev_type in {'turn.failed', 'error'}:
+            err_obj = event.get('error')
+            msg = (err_obj.get('message') if isinstance(err_obj, dict) else err_obj) or event.get('message')
+            if msg:
+                events.append(ChatStreamEvent(kind='error', error=str(msg)))
+        return events

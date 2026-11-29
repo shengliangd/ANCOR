@@ -604,6 +604,7 @@ class GoalRunner:
             extra_args=route.args,
             mcp_command=mcp_cmd,
             env={'ANCOR_STORE_PATH': self.goal_store.store.path},
+            mcp_auto_approve=True,
         )
         cmd, env, temp_files = route.backend.build_command(spec)
         return route.backend, cmd, env, temp_files, shift

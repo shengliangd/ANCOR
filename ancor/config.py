@@ -106,6 +106,20 @@ class NotifierConfig:
 
 
 @dataclass(frozen=True)
+class WebChatPreset:
+    id: str
+    label: str
+    backend: str
+    args: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class WebConfig:
+    chat_presets: list[WebChatPreset] = field(default_factory=list)
+    active_preset: str | None = None
+
+
+@dataclass(frozen=True)
 class AncorConfig:
     config_path: Path | None
     store_path: Path
@@ -119,6 +133,7 @@ class AncorConfig:
     categories: dict[str, CategoryConfig] = field(default_factory=dict)
     role_policy: RolePolicyConfig = field(default_factory=RolePolicyConfig)
     notifiers: list[NotifierConfig] = field(default_factory=list)
+    web: WebConfig = field(default_factory=WebConfig)
     memory_dir: Path | None = None
     memory_stale_days: int = 30
     max_compactions_per_session: int = 2
@@ -326,6 +341,71 @@ def _parse_notifiers(raw: Any) -> list[NotifierConfig]:
     return out
 
 
+def _parse_web(raw: Any, backends: dict[str, BackendConfig]) -> WebConfig:
+    if not raw:
+        return WebConfig()
+    if not isinstance(raw, dict):
+        raise ValueError('web must be a mapping')
+    raw_presets = raw.get('chat_presets') or []
+    if not isinstance(raw_presets, list):
+        raise ValueError('web.chat_presets must be a list')
+    presets: list[WebChatPreset] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(raw_presets):
+        if not isinstance(entry, dict):
+            raise ValueError(f'web.chat_presets[{idx}] must be a mapping')
+        backend = str(entry.get('backend') or '').strip().lower()
+        if not backend or backend not in backends:
+            raise ValueError(
+                f'web.chat_presets[{idx}].backend {backend!r} is not defined in backends'
+            )
+        pid = str(entry.get('id') or f'{backend}-{idx + 1}').strip()
+        if not pid or pid in seen:
+            raise ValueError(f'duplicate or empty web.chat_presets id {pid!r}')
+        seen.add(pid)
+        label = str(entry.get('label') or pid).strip()
+        args = _str_list(entry.get('args'), f'web.chat_presets[{pid!r}].args')
+        presets.append(WebChatPreset(id=pid, label=label, backend=backend, args=args))
+    active_raw = raw.get('active_preset')
+    active_preset = str(active_raw).strip() if isinstance(active_raw, str) and active_raw.strip() else None
+    return WebConfig(chat_presets=presets, active_preset=active_preset)
+
+
+def save_web_active_preset(config_path: Path, preset_id: str) -> None:
+    """Persist web.active_preset atomically into ANCOR config.yaml."""
+    raw_text = config_path.read_text(encoding='utf-8') if config_path.exists() else ''
+    try:
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]
+        from io import StringIO
+        y = YAML()
+        y.preserve_quotes = True
+        data = y.load(raw_text) if raw_text.strip() else {}
+        if data is None:
+            data = {}
+        web_sec = data.get('web')
+        if not isinstance(web_sec, dict):
+            web_sec = {}
+            data['web'] = web_sec
+        web_sec['active_preset'] = preset_id
+        buf = StringIO()
+        y.dump(data, buf)
+        rendered = buf.getvalue()
+    except Exception:
+        import yaml
+        data = _load_yaml(raw_text) if raw_text.strip() else {}
+        web_sec = data.get('web')
+        if not isinstance(web_sec, dict):
+            web_sec = {}
+            data['web'] = web_sec
+        web_sec['active_preset'] = preset_id
+        rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_suffix(config_path.suffix + '.tmp')
+    tmp.write_text(rendered, encoding='utf-8')
+    tmp.replace(config_path)
+
+
 def load_config(path: str | Path | None = None, *, store_path_override: str | Path | None = None) -> AncorConfig:
     resolved = resolve_config_path(path)
     raw: dict[str, Any] = {}
@@ -387,6 +467,7 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
         categories=categories,
         role_policy=_parse_role_policy(raw.get('role_policy')),
         notifiers=_parse_notifiers(raw.get('notifiers')),
+        web=_parse_web(raw.get('web'), backends),
         memory_dir=memory_dir,
         memory_stale_days=memory_stale_days,
         max_compactions_per_session=max_compactions_per_session,

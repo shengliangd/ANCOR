@@ -26,7 +26,7 @@ class Service:
     def store(self):
         if self._store is None:
             from .store import Store
-            path = self.ctx.get_config('store_path')
+            path = os.environ.get('ANCOR_STORE_PATH') or self.ctx.get_config('store_path')
             if not path:
                 raise ValueError('configure shared absolute store_path for ANCOR')
             if not Path(path).is_absolute():

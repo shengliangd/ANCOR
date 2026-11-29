@@ -1,0 +1,255 @@
+export type UiMode = 'simple' | 'advanced';
+export type ThemeMode = 'dark' | 'light';
+export type NavTab = 'inbox' | 'requests' | 'ai' | 'runtime';
+export type FieldKey = 'outcome' | 'constraint' | 'advice' | 'context';
+
+export interface HarnessOption {
+  id: string;
+  label: string;
+  backend: string;
+  adapter: string;
+  args: string[];
+  is_default: boolean;
+  available: boolean;
+  detail: string;
+  capabilities: {
+    supports_mcp: boolean;
+    supports_resume: boolean;
+    supports_readonly_fence: boolean;
+    supports_model_telemetry: boolean;
+  };
+}
+
+export interface PointVersion {
+  version_id: string;
+  point_id: string;
+  field: FieldKey;
+  body: string;
+  revision: number;
+  created_at: number;
+}
+
+export interface GrantItem {
+  id: string;
+  action: string;
+  target: string;
+  scope: string;
+}
+
+export interface QuestionReply {
+  id: string;
+  question_id: string;
+  body: string;
+  created_at: number;
+}
+
+export interface QuestionItem {
+  id: string;
+  request_id: string;
+  request_title?: string;
+  body: string;
+  reason: string;
+  state: 'open' | 'resolved' | 'withdrawn';
+  revision: number;
+  created_at: number;
+  replies: QuestionReply[];
+}
+
+export interface GoalShift {
+  id: number;
+  shift_seq: number;
+  backend?: string;
+  reused_session: boolean;
+  rotation_reason?: string;
+  started_at: number;
+  finished_at?: number;
+  exit_code?: number;
+  outcome?: string;
+  observed_models: Array<{ model?: string; provider?: string }>;
+}
+
+export interface GoalItem {
+  goal_id: string;
+  parent_goal_id: string;
+  request_id: string;
+  status: string;
+  objective: string;
+  done_criteria: string;
+  category?: string;
+  backend?: string;
+  observed_models?: Array<{ model?: string; provider?: string }>;
+  budget: {
+    limits?: Record<string, number>;
+    allowed?: Record<string, string[]>;
+    constraints?: string[];
+  };
+  external_job_ids?: Array<{
+    handle_id?: string;
+    status?: string;
+    usage?: Record<string, number>;
+    detail?: string;
+  }>;
+  wait?: {
+    wake_at?: number | null;
+    watch_path?: string | null;
+    reason?: string;
+  } | null;
+  handoff?: {
+    verified_progress?: string | string[];
+    dead_ends?: string[];
+    next_step?: string;
+    artifact_refs?: string[];
+  } | null;
+  checklist?: Array<{
+    id: string;
+    item: string;
+    status: 'pending' | 'in_progress' | 'done' | 'skipped';
+  }>;
+  shifts?: GoalShift[];
+}
+
+export interface JudgeVerdict {
+  id: number;
+  request_id: string;
+  generation: number;
+  decision: 'accept' | 'reject' | 'escalate';
+  summary: string;
+  feedback: string[];
+  artifacts: Array<{ path: string; desc: string }>;
+  evidence?: {
+    generation?: number;
+    coverage?: Array<{ version_id: string; satisfied: boolean; evidence: string }>;
+    verification?: string[];
+    artifacts?: string[];
+  } | null;
+  runtime?: Array<{ model?: string; provider?: string }>;
+  shared_models?: string[];
+  created_at: number;
+}
+
+export interface ChangeRecord {
+  id: string;
+  request_id: string;
+  actor: string;
+  operations: Array<Record<string, any>>;
+  created_at: number;
+  committed_at?: number;
+  result?: { generation?: number; status?: string };
+}
+
+export interface ProposalItem {
+  id: string;
+  request_id: string | null;
+  request_title: string;
+  kind: string;
+  actor: string;
+  base: Record<string, number>;
+  operations: Array<Record<string, any>>;
+  enriched_operations: Array<Record<string, any>>;
+  created_at?: number;
+  committed_at?: number | null;
+  status: 'pending' | 'committed' | 'discarded';
+}
+
+export interface RequestSummary {
+  id: string;
+  title: string;
+  status: string;
+  target_status?: string | null;
+  generation: number;
+  observed_generation: number;
+  open_questions_count: number;
+  goals_count: number;
+  running_goals_count: number;
+  progress_summary: string;
+}
+
+export interface RequestDetailPayload {
+  artifacts: ArtifactItem[];
+  request: {
+    id: string;
+    title: string;
+    status: string;
+    target_status?: string | null;
+    generation: number;
+    observed_generation: number;
+    title_version: number;
+    control_version: number;
+    content_mode: string;
+    brief?: string;
+  };
+  content_mode: string;
+  fields: Record<FieldKey, PointVersion[]>;
+  field_labels: Record<FieldKey, string>;
+  grants: GrantItem[];
+  goals: GoalItem[];
+  judge_verdicts: JudgeVerdict[];
+  questions: QuestionItem[];
+  notes: Array<{ id: string; body: string; updated_at: number }>;
+  changes: ChangeRecord[];
+  pending_proposals: ProposalItem[];
+  progress_summary: string;
+}
+
+export interface InboxPayload {
+  proposals: ProposalItem[];
+  questions: QuestionItem[];
+  acceptances: Array<{
+    request: RequestDetailPayload['request'];
+    latest_verdict: JudgeVerdict | null;
+    artifacts: ArtifactItem[];
+  }>;
+  notifications: Array<{
+    id: string;
+    kind: string;
+    message: string;
+    request_id?: string;
+    state: string;
+  }>;
+  total: number;
+}
+
+export interface ArtifactItem {
+  path: string;
+  desc: string;
+  available: boolean;
+  previewable: boolean;
+}
+
+export interface ChatThread {
+  id: string;
+  scope_key: string;
+  kind: string;
+  title: string;
+  subtitle: string;
+  request_id?: string | null;
+  question_id?: string | null;
+  harness_preset_id?: string | null;
+  message_count?: number;
+  preview?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatMessage {
+  client_message_id?: string | null;
+  id: number;
+  thread_id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  harness_id?: string | null;
+  backend?: string | null;
+  model?: string | null;
+  tools?: Array<{ id?: string; name: string; status: string }>;
+  proposal_ids?: string[];
+  created_at: number;
+}
+
+export interface StagingOp {
+  id: string;
+  op: 'append' | 'replace' | 'invalidate';
+  field: FieldKey;
+  version_id?: string;
+  old_body?: string;
+  new_body?: string;
+}

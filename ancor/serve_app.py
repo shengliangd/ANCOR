@@ -1,10 +1,12 @@
-"""Standalone ANCOR Web viewer server (``ancor serve``).
+"""Standalone ANCOR Web Workbench server (``ancor web``).
 
-Serves the read-only ANCOR dashboard API and static UI over any SQLite requirements.db,
-with zero Hermes dependency. Designed so interactive mutations can be added later via AncorCore.
+Serves the interactive ANCOR Web UI (``ancor/web/dist/``), REST/SSE APIs,
+in-process Streamable HTTP MCP (``/mcp/web_interactor``), and Warm SessionPool.
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 
@@ -13,22 +15,76 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import AncorConfig, load_config
+from .core_api import AncorCore
 from .dashboard import plugin_api
+from .mcp_server import create_mcp_http_app
 from .visualizer import render_html
+from .web import SessionPool, create_web_router
 
 
-def create_serve_app(config: AncorConfig | None = None, *, store_path: str | Path | None = None) -> FastAPI:
+def create_serve_app(
+    config: AncorConfig | None = None,
+    *,
+    store_path: str | Path | None = None,
+    web_base_url: str | None = None,
+) -> FastAPI:
     cfg = config or load_config(store_path_override=store_path)
     os.environ['ANCOR_STORE_PATH'] = str(cfg.store_path)
     os.environ['ANCOR_NOTIFICATIONS_PATH'] = str(cfg.notifications_path)
 
-    app = FastAPI(title='ANCOR Dashboard', version='3.0.0a1')
+    core = AncorCore(cfg)
+    session_pool = SessionPool()
+    shutdown_event = asyncio.Event()
+    mcp_http_app, mcp_session_manager = create_mcp_http_app(
+        role='web_interactor', config=cfg, core=core,
+    )
+    mcp_url = (
+        f"{web_base_url.rstrip('/')}/mcp/web_interactor/"
+        if (web_base_url and mcp_http_app is not None)
+        else None
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if mcp_session_manager is not None:
+            async with mcp_session_manager.run():
+                try:
+                    yield
+                finally:
+                    shutdown_event.set()
+                    await session_pool.close_all()
+        else:
+            try:
+                yield
+            finally:
+                shutdown_event.set()
+                await session_pool.close_all()
+
+    app = FastAPI(title='ANCOR Web Workbench', version='3.1.0', lifespan=lifespan)
+
+    if mcp_http_app is not None:
+        app.mount('/mcp/web_interactor', mcp_http_app)
+
+    # Interactive Web Workbench API (/api/web/...)
+    app.include_router(
+        create_web_router(
+            cfg,
+            core=core,
+            mcp_url=mcp_url,
+            session_pool=session_pool,
+            shutdown_event=shutdown_event,
+        ),
+        prefix='/api/web',
+    )
+
+    # Preserve legacy read-only dashboard API (/api/overview, /overview, /health, etc.)
     app.include_router(plugin_api.router, prefix='/api')
-    # Also mount at root for clients calling /overview, /health, etc. directly.
     app.include_router(plugin_api.router)
 
     pkg_dir = Path(__file__).resolve().parent
-    dist_dir = pkg_dir / 'dashboard' / 'dist'
+    web_dist_dir = pkg_dir / 'web' / 'dist'
+    web_index = web_dist_dir / 'index.html'
+    legacy_dist_dir = pkg_dir / 'dashboard' / 'dist'
     brand_dir = pkg_dir / 'assets' / 'brand'
     favicon_path = brand_dir / 'ancor-favicon.svg'
 
@@ -39,26 +95,59 @@ def create_serve_app(config: AncorConfig | None = None, *, store_path: str | Pat
             return FileResponse(favicon_path, media_type='image/svg+xml')
         return Response(status_code=404)
 
+    @app.get('/snapshot', response_class=HTMLResponse)
+    def static_snapshot():
+        if cfg.store_path.exists():
+            return HTMLResponse(render_html(str(cfg.store_path)))
+        return HTMLResponse('No store found yet.', status_code=404)
+
     @app.get('/', response_class=HTMLResponse)
     def index():
+        if web_index.is_file():
+            return FileResponse(web_index, media_type='text/html')
         if cfg.store_path.exists():
             return HTMLResponse(render_html(str(cfg.store_path)))
         return HTMLResponse(
             '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             '<title>ANCOR</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">'
             '<style>body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;'
-            'justify-content:center;background:#0b0f14;color:#e6edf6;font-family:system-ui,sans-serif;}'
-            'img{width:280px;max-width:80vw;margin-bottom:16px;}code{background:#18212e;padding:2px 6px;border-radius:4px;}</style>'
+            'justify-content:center;background:#0b121b;color:#f2ede0;font-family:system-ui,sans-serif;}'
+            'img{width:280px;max-width:80vw;margin-bottom:16px;}code{background:#172436;padding:2px 6px;border-radius:4px;}</style>'
             '</head><body><img src="/brand/ancor-logo-dark.svg" alt="ANCOR">'
-            f'<p>No store found yet at <code>{cfg.store_path}</code>.</p></body></html>'
+            '<p>Web UI bundle not built yet. Run <code>npm run build</code> in <code>web/</code>.</p></body></html>'
         )
 
     if brand_dir.exists():
         app.mount('/brand', StaticFiles(directory=str(brand_dir)), name='ancor-brand')
-    if dist_dir.exists():
-        app.mount('/assets', StaticFiles(directory=str(dist_dir)), name='ancor-assets')
+    if (web_dist_dir / 'assets').exists():
+        app.mount('/assets', StaticFiles(directory=str(web_dist_dir / 'assets')), name='ancor-web-assets')
+    elif legacy_dist_dir.exists():
+        app.mount('/assets', StaticFiles(directory=str(legacy_dist_dir)), name='ancor-assets')
 
     return app
+
+
+def _maybe_prompt_start_daemon(cfg: AncorConfig) -> None:
+    import sys
+    from .daemon import daemon_status, start_daemon_background
+
+    st = daemon_status(cfg)
+    if st.get('running'):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("Note: ancor daemon is not running (run 'ancor daemon start' to enable background scheduling).")
+        return
+    try:
+        answer = input('ANCOR daemon 未在运行（不启动则新需求不会被后台调度执行）。是否顺便在后台启动？[Y/n]: ').strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if answer in {'', 'y', 'yes'}:
+        res = start_daemon_background(cfg)
+        if res.get('started') or res.get('already_running'):
+            print(f"✓ ancor daemon 已在后台运行 (PID {res.get('pid')})")
+        else:
+            print(f"⚠ 启动 ancor daemon 失败：{res.get('error') or res}")
 
 
 def run_serve(
@@ -70,5 +159,13 @@ def run_serve(
 ) -> None:
     import uvicorn
     cfg = load_config(config_path, store_path_override=store_path)
-    app = create_serve_app(cfg)
-    uvicorn.run(app, host=host, port=port, log_level='info')
+    _maybe_prompt_start_daemon(cfg)
+    connect_host = '127.0.0.1' if host in {'0.0.0.0', '::', ''} else host
+    app = create_serve_app(cfg, web_base_url=f'http://{connect_host}:{port}')
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level='info',
+        timeout_graceful_shutdown=1,
+    )

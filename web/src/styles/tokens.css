@@ -1,0 +1,110 @@
+/* ANCOR Design System Tokens — Nautical Precision Editorial
+ * Anchored in ANCOR brand identity: Human Signal Orange + AI Ocean Cyan
+ */
+
+:root {
+  --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+}
+
+/* DARK THEME: Deep Sea Slate */
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #0B121B;
+  --bg-surface: #111B29;
+  --bg-elevated: #172436;
+  --bg-hover: #1D2D43;
+  --bg-selected: rgba(65, 194, 203, 0.11);
+  --border-subtle: rgba(148, 179, 214, 0.12);
+  --border-strong: rgba(148, 179, 214, 0.23);
+  --guide: rgba(148, 179, 214, 0.20);
+
+  --fg-primary: #F2EDE0;
+  --fg-secondary: #BAC8DA;
+  --fg-muted: #7C90A8;
+
+  --human: #F2762E;
+  --human-hover: #FF8740;
+  --human-soft: rgba(242, 118, 46, 0.14);
+  --human-border: rgba(242, 118, 46, 0.36);
+
+  --ai: #41C2CB;
+  --ai-soft: rgba(65, 194, 203, 0.13);
+  --ai-border: rgba(65, 194, 203, 0.34);
+
+  --ok: #34D399;
+  --ok-soft: rgba(52, 211, 153, 0.13);
+  --warn: #F59E0B;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --err: #F87171;
+  --err-soft: rgba(248, 113, 113, 0.14);
+  --review: #38BDF8;
+  --review-soft: rgba(56, 189, 248, 0.14);
+
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.48);
+  --backdrop: rgba(5, 10, 18, 0.64);
+}
+
+/* LIGHT THEME: Warm Parchment & Harbor */
+[data-theme="light"] {
+  --bg-canvas: #F7F6F2;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #F2F0EA;
+  --bg-hover: #EAE7DF;
+  --bg-selected: rgba(15, 139, 153, 0.09);
+  --border-subtle: rgba(19, 41, 61, 0.09);
+  --border-strong: rgba(19, 41, 61, 0.19);
+  --guide: rgba(19, 41, 61, 0.16);
+
+  --fg-primary: #13293D;
+  --fg-secondary: #3C536A;
+  --fg-muted: #6F8296;
+
+  --human: #E05A1F;
+  --human-hover: #C94D17;
+  --human-soft: rgba(224, 90, 31, 0.09);
+  --human-border: rgba(224, 90, 31, 0.30);
+
+  --ai: #0F8B99;
+  --ai-soft: rgba(15, 139, 153, 0.09);
+  --ai-border: rgba(15, 139, 153, 0.30);
+
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.10);
+  --warn: #D97706;
+  --warn-soft: rgba(217, 119, 6, 0.11);
+  --err: #DC2626;
+  --err-soft: rgba(220, 38, 38, 0.10);
+  --review: #0284C7;
+  --review-soft: rgba(2, 132, 199, 0.10);
+
+  --shadow-md: 0 8px 24px rgba(19, 41, 61, 0.10);
+  --shadow-lg: 0 16px 40px rgba(19, 41, 61, 0.15);
+  --backdrop: rgba(19, 41, 61, 0.38);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

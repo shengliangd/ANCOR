@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from .views import event_summaries
@@ -13,7 +14,7 @@ from .views import event_summaries
 class Coordinator:
     def __init__(self, lock_path, *, pending, snapshot, scan, batch_size=32,
                  command=None, clock=time.monotonic, retry_base=5, retry_max=300,
-                 started=lambda: None):
+                 started=lambda: None, output_path=None):
         self.started = started
         if retry_base <= 0 or retry_max < retry_base:
             raise ValueError('invalid retry bounds')
@@ -22,6 +23,7 @@ class Coordinator:
         if batch_size < 1:
             raise ValueError('batch_size must be positive')
         self.lock_path = Path(lock_path)
+        self.output_path = Path(output_path) if output_path is not None else None
         self.pending, self.snapshot, self.scan = pending, snapshot, scan
         self.batch_size = batch_size
         self.command = command or (lambda prompt: ['hermes', '-p', 'ancor-coordinator', '--cli', 'chat', '-q', prompt])
@@ -49,7 +51,7 @@ class Coordinator:
 
     async def _tick(self):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open('a') as lock:
+        with self.lock_path.open('a') as lock, ExitStack() as outputs:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -71,7 +73,9 @@ class Coordinator:
                                    separators=(',', ':'), ensure_ascii=False))
             # flock follows the shared open-file description: a surviving coordinator
             # must retain ownership after a host crash. Close, never LOCK_UN, here.
-            spawn = asyncio.create_task(asyncio.create_subprocess_exec(*self.command(prompt), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, close_fds=True, pass_fds=(lock.fileno(),), start_new_session=True))
+            output = (outputs.enter_context(self.output_path.open('ab'))
+                      if self.output_path is not None else asyncio.subprocess.DEVNULL)
+            spawn = asyncio.create_task(asyncio.create_subprocess_exec(*self.command(prompt), stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output, close_fds=True, pass_fds=(lock.fileno(),), start_new_session=True))
             try:
                 proc = await asyncio.shield(spawn)
                 await proc.wait()

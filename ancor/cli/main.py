@@ -35,23 +35,22 @@ def _build_parser() -> argparse.ArgumentParser:
     register_core_parser(sub)
 
     # daemon
-    dm = sub.add_parser('daemon', help='Manage the standalone ANCOR daemon (scheduler + built-in Web viewer)')
+    dm = sub.add_parser('daemon', help='Manage the standalone ANCOR scheduling daemon')
     dm_sub = dm.add_subparsers(dest='daemon_action', required=True)
-    for act_name, act_help in (
-        ('run', 'Run scheduling loop and Web viewer in foreground'),
-        ('start', 'Start daemon in background'),
-        ('restart', 'Restart background daemon'),
-    ):
-        sp = dm_sub.add_parser(act_name, help=act_help)
-        sp.add_argument('--host', default='127.0.0.1', help='Web viewer listen host (default: 127.0.0.1)')
-        sp.add_argument('--port', type=int, default=9090, help='Web viewer listen port (default: 9090)')
-        sp.add_argument('--no-web', action='store_true', help='Disable built-in Web viewer')
-    dm_sub.add_parser('stop', help='Stop background daemon')
+    dm_sub.add_parser('run', help='Run scheduling loop in foreground')
+    dm_sub.add_parser('start', help='Start scheduling daemon in background')
+    dm_sub.add_parser('stop', help='Stop background scheduling daemon')
+    dm_sub.add_parser('restart', help='Restart background scheduling daemon')
     dm_sub.add_parser('status', help='Show daemon status')
+
+    # web
+    wb = sub.add_parser('web', help='Run standalone ANCOR Web Workbench server')
+    wb.add_argument('--host', default='127.0.0.1', help='Listen host (default: 127.0.0.1)')
+    wb.add_argument('--port', type=int, default=8765, help='Listen port (default: 8765)')
 
     # mcp
     mc = sub.add_parser('mcp', help='Run per-role MCP stdio server for execution backends')
-    mc.add_argument('--role', required=True, choices=['root', 'goal', 'judge', 'interactor'])
+    mc.add_argument('--role', required=True, choices=['root', 'goal', 'judge', 'interactor', 'web_interactor'])
     mc.add_argument('--goal-id', default=None)
     mc.add_argument('--config', dest='sub_config', default=None, help=argparse.SUPPRESS)
     mc.add_argument('--db', dest='sub_db', default=None, help=argparse.SUPPRESS)
@@ -81,15 +80,12 @@ def _build_parser() -> argparse.ArgumentParser:
 def _handle_daemon(args: argparse.Namespace) -> int:
     cfg = load_config(args.config, store_path_override=args.db)
     act = args.daemon_action
-    web_enabled = not getattr(args, 'no_web', False)
-    web_host = getattr(args, 'host', '127.0.0.1')
-    web_port = getattr(args, 'port', 9090)
     if act == 'run':
-        daemon = AncorDaemon(cfg, web_enabled=web_enabled, web_host=web_host, web_port=web_port)
+        daemon = AncorDaemon(cfg)
         asyncio.run(daemon.run_forever())
         return 0
     if act == 'start':
-        res = start_daemon_background(cfg, web_enabled=web_enabled, web_host=web_host, web_port=web_port)
+        res = start_daemon_background(cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if (res.get('started') or res.get('already_running')) else 1
     if act == 'stop':
@@ -97,7 +93,7 @@ def _handle_daemon(args: argparse.Namespace) -> int:
         return 0
     if act == 'restart':
         stop_daemon_background(cfg)
-        res = start_daemon_background(cfg, web_enabled=web_enabled, web_host=web_host, web_port=web_port)
+        res = start_daemon_background(cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get('started') else 1
     if act == 'status':
@@ -169,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
         return handle_core(args)
     if cmd == 'daemon':
         return _handle_daemon(args)
+    if cmd == 'web':
+        from ..serve_app import run_serve
+        run_serve(host=args.host, port=args.port, config_path=args.config, store_path=args.db)
+        return 0
     if cmd == 'mcp':
         from ..mcp_server import run_mcp_stdio
         asyncio.run(run_mcp_stdio(

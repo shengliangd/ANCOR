@@ -23,4 +23,4 @@ ancor = "ancor.cli.main:main"
 include = ["ancor*"]
 
 [tool.setuptools.package-data]
-ancor = ["dashboard/dist/*", "dashboard/manifest.json", "plugin.yaml", "assets/brand/*.svg"]
+ancor = ["dashboard/dist/*", "dashboard/manifest.json", "plugin.yaml", "assets/brand/*.svg", "web/dist/*", "web/dist/assets/*"]

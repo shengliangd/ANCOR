@@ -7,9 +7,33 @@ import os
 from pathlib import Path
 import shutil
 import signal
-from typing import Literal
+from typing import Any, Literal
 
-RoleName = Literal['root', 'goal', 'judge']
+RoleName = Literal['root', 'goal', 'judge', 'interactor']
+
+
+@dataclass(frozen=True)
+class ChatStreamEvent:
+    kind: Literal[
+        'session',
+        'model',
+        'delta',
+        'message',
+        'thinking',
+        'tool_start',
+        'tool_end',
+        'error',
+        'done',
+    ]
+    text: str | None = None
+    session_id: str | None = None
+    model: str | None = None
+    provider: str | None = None
+    tool_name: str | None = None
+    tool_id: str | None = None
+    tool_args: Any = None
+    tool_result: Any = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -30,8 +54,10 @@ class LaunchSpec:
     session_title: str | None = None
     extra_args: list[str] = field(default_factory=list)
     mcp_command: list[str] = field(default_factory=list)
+    mcp_url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     cwd: Path | None = None
+    mcp_auto_approve: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +95,23 @@ class ExecutionBackend:
 
     def parse_output_line(self, line: str, *, is_stderr: bool = False) -> OutputEvent | None:
         return None
+
+    def parse_chat_event(self, line: str, *, is_stderr: bool = False) -> list[ChatStreamEvent]:
+        """Parse one stdout/stderr line into normalized interactive chat stream events."""
+        ev = self.parse_output_line(line, is_stderr=is_stderr)
+        if ev is not None:
+            if ev.kind == 'session' and ev.session_id:
+                return [ChatStreamEvent(kind='session', session_id=ev.session_id)]
+            if ev.kind == 'model' and ev.model:
+                return [ChatStreamEvent(kind='model', model=ev.model, provider=ev.provider)]
+            if ev.kind == 'error' and ev.error:
+                return [ChatStreamEvent(kind='error', error=ev.error)]
+            return []
+        if not is_stderr:
+            stripped = line.rstrip('\r\n')
+            if stripped and not stripped.lstrip().startswith('{'):
+                return [ChatStreamEvent(kind='delta', text=stripped + '\n')]
+        return []
 
     async def stop_session(self, pid: int | None, session_id: str | None = None) -> bool:
         """Default graceful stop: SIGTERM then SIGKILL on the process group."""

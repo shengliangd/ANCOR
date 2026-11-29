@@ -153,6 +153,18 @@ def test_retry_backoff_preserves_pending(tmp_path):
     assert asyncio.run(runner.tick()) == 'backoff'
 
 
+def test_coordinator_preserves_subprocess_diagnostics(tmp_path):
+    output = tmp_path / 'root.log'
+    runner = Coordinator(
+        tmp_path / 'lock', pending=lambda n: [EVENT], snapshot=lambda: {}, scan=lambda: None,
+        output_path=output,
+        command=lambda _: [sys.executable, '-c', 'import sys; print("root startup failed", file=sys.stderr); sys.exit(7)'],
+    )
+    assert asyncio.run(runner.tick()) == 'failed'
+    assert runner.last_error == 'coordinator exited 7'
+    assert 'root startup failed' in output.read_text()
+
+
 def test_pending_bounded_and_not_automatically_acknowledged(tmp_path):
     output = tmp_path / 'prompt.json'
     events = [EVENT, {'id': 2, 'kind': 'test.input', 'payload': {}}]

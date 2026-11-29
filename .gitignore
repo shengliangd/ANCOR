@@ -13,3 +13,5 @@ __pycache__/
 *.sqlite
 *.sqlite3
 *.log
+web/node_modules/
+web/*.tsbuildinfo

@@ -138,6 +138,64 @@ def test_codex_backend_command_mcp_injection_and_readonly_fence():
     assert ev is not None and ev.kind == 'session' and ev.session_id == 'thread-xyz'
 
 
+@pytest.mark.parametrize('use_http', [False, True])
+@pytest.mark.parametrize('session_id', [None, 'existing-thread'])
+def test_codex_web_mcp_approval_is_scoped_and_keeps_readonly_fence(use_http, session_id):
+    be = CodexBackend(name='codex', command='codex')
+    transport = (
+        {'mcp_url': 'http://127.0.0.1:8765/mcp/web_interactor/'}
+        if use_http else
+        {'mcp_command': [sys.executable, '-m', 'ancor.cli.main', 'mcp', '--role', 'web_interactor']}
+    )
+    spec = LaunchSpec(
+        role='interactor', prompt='draft a request', session_id=session_id,
+        mcp_auto_approve=True, **transport,
+    )
+    cmd, _, _ = be.build_command(spec)
+    approval = 'mcp_servers.ancor.default_tools_approval_mode="approve"'
+    assert approval in cmd
+    assert '--dangerously-bypass-approvals-and-sandbox' not in cmd
+    if session_id is None:
+        assert cmd[cmd.index('-s') + 1] == 'read-only'
+
+    # The opt-in must not change other ANCOR roles or unrelated MCP servers.
+    spec.mcp_auto_approve = False
+    default_cmd, _, _ = be.build_command(spec)
+    assert approval not in default_cmd
+    assert not any(arg.startswith('mcp_servers.') and '.ancor.' not in arg for arg in cmd)
+
+
+def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    from ancor.daemon import AncorDaemon
+
+    class ProbeBackend(CodexBackend):
+        def build_command(self, spec):
+            cmd, env, files = super().build_command(spec)
+            assert 'mcp_servers.ancor.default_tools_approval_mode="approve"' in cmd
+            assert cmd[cmd.index('-s') + 1] == 'read-only'
+            assert spec.role == 'root'
+            return [sys.executable, '-c', (
+                'import json,os; print(json.dumps({key:os.getenv(key) for key in '
+                '["ANCOR_ROLE","ANCOR_STORE_PATH","GOAL_ID","ANCOR_GOAL_ID"]}))'
+            )], env, files
+
+    cfg = load_config(_write_config(tmp_path))
+    daemon = AncorDaemon(cfg)
+    monkeypatch.setenv('GOAL_ID', 'inherited-goal')
+    monkeypatch.setenv('ANCOR_GOAL_ID', 'inherited-goal')
+    monkeypatch.setattr(daemon.router, 'resolve', lambda **_: SimpleNamespace(
+        backend=ProbeBackend(name='probe', command='codex'), args=[],
+    ))
+    result = subprocess.run(daemon._root_command('coordinate'), capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        'ANCOR_ROLE': 'root', 'ANCOR_STORE_PATH': str(cfg.store_path),
+        'GOAL_ID': None, 'ANCOR_GOAL_ID': None,
+    }
+
+
 def test_hermes_backend_command_and_output_parsing():
     be = HermesBackend(name='hermes', command='hermes', default_args=['-p', 'ancor-exec'])
     cmd, env, _ = be.build_command(LaunchSpec(
@@ -381,37 +439,15 @@ categories:
     assert daemon.runner.rotation_policy.max_compactions_per_session == 4
 
 
-def test_daemon_background_start_is_idempotent_and_serves_web(tmp_path):
-    import socket
-    import time
-    from urllib.request import urlopen
+def test_daemon_background_start_is_idempotent_and_single_instance(tmp_path):
     from ancor.daemon import daemon_status, start_daemon_background, stop_daemon_background
 
-    # Pick a free local port for the daemon's built-in Web viewer
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-
     cfg = load_config(_write_config(tmp_path))
-    r1 = start_daemon_background(cfg, web_enabled=True, web_host='127.0.0.1', web_port=port)
+    r1 = start_daemon_background(cfg)
     try:
         assert r1['started'] is True and r1['pid'] > 0
-        assert r1['web_url'] == f'http://127.0.0.1:{port}'
         st = daemon_status(cfg)
         assert st['running'] is True and st['pid'] == r1['pid']
-
-        # Wait briefly for uvicorn inside daemon to bind and serve /health
-        health_ok = False
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            try:
-                with urlopen(f'http://127.0.0.1:{port}/health', timeout=1) as resp:
-                    if resp.status == 200:
-                        health_ok = True
-                        break
-            except Exception:
-                time.sleep(0.1)
-        assert health_ok is True
 
         # Second start must NOT launch a duplicate daemon
         r2 = start_daemon_background(cfg)
