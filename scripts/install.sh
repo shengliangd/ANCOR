@@ -89,7 +89,8 @@ fi
 if command -v uv >/dev/null 2>&1; then
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     log "Creating isolated venv with uv at $VENV_DIR..."
-    uv venv --python ">=3.11" "$VENV_DIR" >/dev/null 2>&1 || uv venv "$VENV_DIR"
+    uv venv --allow-existing --python ">=3.11" "$VENV_DIR" >/dev/null 2>&1 \
+      || uv venv --allow-existing "$VENV_DIR"
   else
     log "Reusing existing venv at $VENV_DIR..."
   fi
