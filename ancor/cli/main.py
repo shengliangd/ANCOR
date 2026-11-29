@@ -2,8 +2,7 @@
 
 Subcommands:
   - ``ancor core ...``     Machine-facing control plane (JSON in/out, no confirmation gate)
-  - ``ancor daemon ...``   Standalone scheduling loop (run / start / stop / restart / status)
-  - ``ancor serve ...``    Standalone Web viewer server (read-only today, extensible later)
+  - ``ancor daemon ...``   Standalone scheduling daemon + built-in Web viewer (run / start / stop / restart / status)
   - ``ancor mcp ...``      Per-role MCP stdio server for CLI execution backends
   - ``ancor install ...``  Install/check/uninstall Interactor skill into hermes/codex/agy/dsh
   - ``ancor init ...``     Write a starter ~/.ancor/config.yaml
@@ -36,18 +35,14 @@ def _build_parser() -> argparse.ArgumentParser:
     register_core_parser(sub)
 
     # daemon
-    dm = sub.add_parser('daemon', help='Manage the standalone ANCOR scheduling daemon')
+    dm = sub.add_parser('daemon', help='Manage the standalone ANCOR daemon (scheduler + built-in Web viewer)')
     dm_sub = dm.add_subparsers(dest='daemon_action', required=True)
-    dm_sub.add_parser('run', help='Run scheduling loop in foreground')
-    dm_sub.add_parser('start', help='Start scheduling daemon in background')
-    dm_sub.add_parser('stop', help='Stop background scheduling daemon')
-    dm_sub.add_parser('restart', help='Restart background scheduling daemon')
+    dm_run = dm_sub.add_parser('run', help='Run scheduling loop and Web viewer in foreground')
+    dm_run.add_argument('--no-web', action='store_true', help='Disable built-in Web viewer for this run')
+    dm_sub.add_parser('start', help='Start daemon in background')
+    dm_sub.add_parser('stop', help='Stop background daemon')
+    dm_sub.add_parser('restart', help='Restart background daemon')
     dm_sub.add_parser('status', help='Show daemon status')
-
-    # serve
-    sv = sub.add_parser('serve', help='Serve the ANCOR Web viewer')
-    sv.add_argument('--host', default='127.0.0.1')
-    sv.add_argument('--port', type=int, default=8765)
 
     # mcp
     mc = sub.add_parser('mcp', help='Run per-role MCP stdio server for execution backends')
@@ -82,6 +77,9 @@ def _handle_daemon(args: argparse.Namespace) -> int:
     cfg = load_config(args.config, store_path_override=args.db)
     act = args.daemon_action
     if act == 'run':
+        if getattr(args, 'no_web', False):
+            from dataclasses import replace
+            cfg = replace(cfg, web=replace(cfg.web, enabled=False))
         daemon = AncorDaemon(cfg)
         asyncio.run(daemon.run_forever())
         return 0
@@ -165,10 +163,6 @@ def main(argv: list[str] | None = None) -> int:
         return handle_core(args)
     if cmd == 'daemon':
         return _handle_daemon(args)
-    if cmd == 'serve':
-        from ..serve_app import run_serve
-        run_serve(host=args.host, port=args.port, config_path=args.config, store_path=args.db)
-        return 0
     if cmd == 'mcp':
         from ..mcp_server import run_mcp_stdio
         asyncio.run(run_mcp_stdio(

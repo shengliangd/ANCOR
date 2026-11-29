@@ -381,15 +381,37 @@ categories:
     assert daemon.runner.rotation_policy.max_compactions_per_session == 4
 
 
-def test_daemon_background_start_is_idempotent_and_single_instance(tmp_path):
+def test_daemon_background_start_is_idempotent_and_serves_web(tmp_path):
+    import socket
+    import time
+    from urllib.request import urlopen
     from ancor.daemon import daemon_status, start_daemon_background, stop_daemon_background
 
-    cfg = load_config(_write_config(tmp_path))
+    # Pick a free local port for the daemon's built-in Web viewer
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+
+    cfg = load_config(_write_config(tmp_path, f'\nweb:\n  enabled: true\n  host: 127.0.0.1\n  port: {port}\n'))
     r1 = start_daemon_background(cfg)
     try:
         assert r1['started'] is True and r1['pid'] > 0
+        assert r1['web_url'] == f'http://127.0.0.1:{port}'
         st = daemon_status(cfg)
         assert st['running'] is True and st['pid'] == r1['pid']
+
+        # Wait briefly for uvicorn inside daemon to bind and serve /health
+        health_ok = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                with urlopen(f'http://127.0.0.1:{port}/health', timeout=1) as resp:
+                    if resp.status == 200:
+                        health_ok = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert health_ok is True
 
         # Second start must NOT launch a duplicate daemon
         r2 = start_daemon_background(cfg)

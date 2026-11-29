@@ -128,6 +128,7 @@ class AncorDaemon:
         self.last_config_error: str | None = None
         self._config_mtime_ns: int | None = self._stat_config_mtime()
         self._notifiers_signature: tuple = tuple(self.config.notifiers)
+        self._web_signature = self.config.web
         self._running = False
 
         self.coordinator = Coordinator(
@@ -556,10 +557,15 @@ class AncorDaemon:
     def _write_status(self) -> None:
         status_path = self.config.effective_daemon_state_path()
         status_path.parent.mkdir(parents=True, exist_ok=True)
+        web_url = (
+            f'http://{self.config.web.host}:{self.config.web.port}'
+            if self.config.web.enabled else None
+        )
         payload = {
             'pid': os.getpid(),
             'store_path': str(self.config.store_path),
             'config_path': str(self.config.config_path) if self.config.config_path else None,
+            'web_url': web_url,
             'last_scan_at': self.last_scan_at,
             'last_config_error': self.last_config_error,
             'active_goal_tasks': sorted(self.runner.tasks.keys()),
@@ -604,6 +610,8 @@ class AncorDaemon:
                 pass
 
         delivery_task: asyncio.Task | None = None
+        web_server = None
+        web_task: asyncio.Task | None = None
 
         def _start_notifiers_task() -> asyncio.Task | None:
             sinks = build_notifiers(self.config.notifiers)
@@ -618,7 +626,42 @@ class AncorDaemon:
             )
             return asyncio.create_task(dispatcher.run(lambda: self._running), name='ancor:notifiers')
 
+        def _start_web_task():
+            if not self.config.web.enabled:
+                return None, None
+            try:
+                import uvicorn
+                from .serve_app import create_serve_app
+            except Exception as exc:
+                log.warning('ANCOR daemon web viewer unavailable: %s', exc)
+                return None, None
+            app = create_serve_app(self.config)
+            uv_cfg = uvicorn.Config(
+                app,
+                host=self.config.web.host,
+                port=self.config.web.port,
+                log_level='warning',
+                access_log=False,
+            )
+            server = uvicorn.Server(uv_cfg)
+            server.install_signal_handlers = lambda: None  # daemon owns SIGINT/SIGTERM
+            task = asyncio.create_task(server.serve(), name='ancor:web')
+            return server, task
+
+        async def _stop_web_task(server, task) -> None:
+            if server is not None:
+                server.should_exit = True
+            if task is not None:
+                try:
+                    await asyncio.wait_for(task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                except Exception:
+                    pass
+
         delivery_task = _start_notifiers_task()
+        web_server, web_task = _start_web_task()
 
         control_tasks: dict[str, asyncio.Task] = {}
         try:
@@ -630,6 +673,10 @@ class AncorDaemon:
                         delivery_task.cancel()
                         await asyncio.gather(delivery_task, return_exceptions=True)
                     delivery_task = _start_notifiers_task()
+                if reloaded and self.config.web != self._web_signature:
+                    self._web_signature = self.config.web
+                    await _stop_web_task(web_server, web_task)
+                    web_server, web_task = _start_web_task()
                 await asyncio.to_thread(self.scan)
                 await self.runner.dispatch_ready()
                 for name, op in (('judges', self.dispatch_judges), ('root', self.coordinator.tick)):
@@ -648,6 +695,7 @@ class AncorDaemon:
                     continue
         finally:
             self._running = False
+            await _stop_web_task(web_server, web_task)
             for task in control_tasks.values():
                 task.cancel()
             await asyncio.gather(*control_tasks.values(), return_exceptions=True)
@@ -739,6 +787,10 @@ def start_daemon_background(config: AncorConfig, *, startup_wait: float = 2.0) -
                     return {
                         'started': True,
                         'pid': proc.pid,
+                        'web_url': (
+                            f'http://{config.web.host}:{config.web.port}'
+                            if config.web.enabled else None
+                        ),
                         'log_path': str(log_path),
                         'store_path': str(config.store_path),
                     }

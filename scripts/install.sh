@@ -170,5 +170,5 @@ Next steps:
      for you based on \`ancor doctor\` output; you can also generate a commented template
      with \`ancor init\`).
   3. Optional: install the Interactor skill into a CLI via \`ancor install <hermes|codex|agy|dsh>\`.
-  4. Start services when ready: \`ancor daemon start\` and \`ancor serve\`.
+  4. Start the daemon (scheduler + built-in Web viewer) when ready: \`ancor daemon start\`.
 EOF
