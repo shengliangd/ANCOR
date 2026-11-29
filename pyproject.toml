@@ -14,6 +14,7 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.27",
     "mcp>=1.0",
+    "python-dotenv>=1.0",
 ]
 
 [project.scripts]
@@ -23,4 +24,4 @@ ancor = "ancor.cli.main:main"
 include = ["ancor*"]
 
 [tool.setuptools.package-data]
-ancor = ["dashboard/dist/*", "dashboard/manifest.json", "plugin.yaml", "assets/brand/*.svg", "web/dist/*", "web/dist/assets/*", "prompts/common.md", "prompts/*/SOUL.md"]
+ancor = ["assets/brand/*.svg", "web/dist/*", "web/dist/assets/*", "prompts/common.md", "prompts/*/SOUL.md", "prompts/entries/*.md", "assets/skills/ancor/SKILL.md", "assets/skills/ancor/references/*.md"]

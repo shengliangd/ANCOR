@@ -9,3 +9,13 @@ def load_execution_prompt(role: str) -> str:
     common = (base / 'common.md').read_text(encoding='utf-8').strip()
     specific = (base / role / 'SOUL.md').read_text(encoding='utf-8').strip()
     return f'{common}\n\n{specific}\n'
+
+
+def load_interactor_prompt(entry_point: str) -> str:
+    if entry_point not in {'web', 'native'}:
+        raise ValueError(f'unsupported interaction entry {entry_point!r}')
+    base = Path(__file__).with_name('prompts')
+    role = (base / 'interactor' / 'SOUL.md').read_text(encoding='utf-8')
+    entry = (base / 'entries' / f'{entry_point}.md').read_text(encoding='utf-8')
+    standard = (base.parent / 'assets/skills/ancor/references/REQUEST_STANDARD.md').read_text(encoding='utf-8')
+    return f'{role.strip()}\n\n{entry.strip()}\n\n{standard.strip()}\n'

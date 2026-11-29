@@ -1,3 +1,4 @@
+import re
 """Browser regressions for confirmation cards; requires a built UI and Playwright Chromium."""
 from pathlib import Path
 import socket
@@ -148,7 +149,7 @@ def test_delivery_preview_download_and_explicit_acceptance(tmp_path, monkeypatch
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.goto(f'http://127.0.0.1:{port}')
             nav = page.locator('.nav-rail')
-            playwright.expect(nav.get_by_role('button', name='待办', exact=True)).to_be_visible()
+            playwright.expect(nav.get_by_role('button', name=re.compile(r'^待办(?: \d+)?$'))).to_be_visible()
             playwright.expect(nav.get_by_role('button', name='系统', exact=True)).to_be_visible()
             playwright.expect(nav.get_by_role('button', name='ANCOR', exact=True)).to_have_count(0)
             brand = nav.locator('.brand-mark')
@@ -183,7 +184,7 @@ def test_delivery_preview_download_and_explicit_acceptance(tmp_path, monkeypatch
             nav.get_by_role('button', name='需求', exact=True).click()
             playwright.expect(page.get_by_role('heading', name='交付成果', exact=True)).to_be_visible()
             playwright.expect(page.get_by_text('今日待办.md', exact=True)).to_be_visible()
-            nav.get_by_role('button', name='待办', exact=True).click()
+            nav.get_by_role('button', name=re.compile(r'^待办(?: \d+)?$')).click()
             playwright.expect(page.get_by_text('当前暂无进行中的需求', exact=True)).to_be_visible()
             playwright.expect(page.get_by_text('全部平稳推进中', exact=True)).to_have_count(0)
             page.get_by_role('button', name='查看需求', exact=True).click()

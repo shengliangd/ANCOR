@@ -27,7 +27,7 @@ ANCOR 用“正式 request”解决这些问题。Request 是一个稳定的承�
 - **建议（advice）**：可选的方法性建议；
 - **背景（context）**：准确路径、对象清单、格式、环境事实和消除歧义所需的细节。
 
-请求的创建、修改和验收都需要明确的人类确认。执行计划、任务拆分、过程日志和验证证据不会混入 request 正文，而是进入 coordinator 的任务卡和验证记录。
+请求的创建、修改和验收都需要明确的人类确认。执行计划、任务拆分、过程日志和验证证据不会混入 request 正文，而是进入 Goal 执行记录和 Judge 验证记录。
 
 > [!WARNING]
 > **ANCOR 会协调能够执行命令、读写文件、访问外部服务并修改共享任务状态的 AI agent。**
@@ -35,211 +35,94 @@ ANCOR 用“正式 request”解决这些问题。Request 是一个稳定的承�
 >
 > 只应在你愿意交由 AI agent 操作的环境和凭据范围内运行 ANCOR。处理不可信的代码、文档、消息或用户输入时，请使用独立 OS 用户、容器或虚拟机，并采用最小权限凭据。生产环境变更、财务操作、权限管理和删除操作等重要动作应保留备份，并要求独立审核。
 
-## 工作方式
+## 架构
 
-ANCOR 将工作分成三个角色：
+ANCOR 是独立的协调运行时，提供独立 Web 工作台及 CLI 对话入口。
 
-### Interactor
+- **Interactor**：Web 或已连接 CLI 中的用户入口，查询进度并提出待用户确认的变更。
+- **Root**：协调已确认需求，管理递归 Goal，解决阻塞并提交交付。
+- **Goal**：在目标、范围和预算内执行任务；外部作业可登记后等待，无需一直占用模型会话。
+- **Judge**：独立对照当前需求验证交付。验证通过后等待用户验收，不代替用户接受结果。
 
-直接面对用户，负责：
-
-- 处理轻量问题；
-- 从普通对话或 `/ancor create` 发起正式需求；
-- 进行必要的 intake 和澄清；
-- 记录用户回答、授权、暂停、恢复、取消和最终验收；
-- 用简洁的方式解释当前状态。
-
-当普通对话表达了清晰且持续、实质性的工作时，Interactor 会直接发起正式 request。轻量工作仍可直接处理，`/ancor create` 作为可选的显式快捷入口保留。
-
-### Coordinator
-
-负责执行阶段：
-
-- 调研并验证 request 中不确定的部分；
-- 将工作拆成有明确契约的 Kanban 卡片；
-- 协调多个 worker；
-- 根据新问题提出带确认的 request 修订；
-- 独立验证交付结果并发送完成通知。
-
-### Worker
-
-每次只处理一张有边界的任务卡，在授权范围内使用工具、产出文件和证据，并在完成、阻塞或需要输入时返回明确结果。
-
-这种分工让人类意图、执行自由度和验收责任保持分离：
+确定性的 daemon 负责事件唤醒、进程恢复、外部作业监控、预算和通知投递。目前仅注册 Codex 后端适配器。具名后端配置、类别路由、fallback 和 Web 模型预设仍可配置，之后可继续注册其他适配器。角色提示词位于 [`ancor/prompts/`](ancor/prompts/)，环境知识放在 ANCOR memory 中。
 
 ```text
-用户确认 request
-      ↓
-Coordinator 规划和协调
-      ↓
-Worker 执行单个任务
-      ↓
-Coordinator 验证交付
-      ↓
-用户最终验收
+用户确认需求 → Root 协调 → Goals 执行
+                              ↓
+用户验收交付 ← Judge 验证 ← Root 提交
 ```
 
-### 减少对用户的干扰
+需求修改保留身份和不可变的条目历史，Root 根据当前 generation 调整受影响的 Goal。资源记账覆盖整个 Goal 树，但不替代操作系统的资源隔离。
 
-ANCOR 不会把每次重试、任务切换、worker 心跳或中间检查都推给用户。Interactor 只在 intake 阶段询问会改变结果、范围或授权的问题；Coordinator 在执行中自行处理可逆的技术选择、失败恢复、任务顺序和常规资源分配。只有当继续执行需要新的授权、改变用户已设定的取舍，或出现无法依据现有约束解决的冲突时，才会向用户提出一个聚焦的问题。
+## 独立安装
 
-用户不需要持续盯着每个 worker。可以随时用 `/ancor list` 查看所有未关闭 request、当前状态和真正需要自己处理的动作；其余工作继续推进。
+需要 Python 3.11+，以及至少一个已配置的 CLI 后端。
 
-### 协调资源冲突
+```sh
+bash scripts/install.sh
+ancor doctor
+ancor init
+```
 
-多个 request 同时运行时，Coordinator 看到的是同一张 Kanban 和同一组已授权资源。它可以根据依赖关系调整任务顺序，暂缓冲突卡片，避免同一 GPU、机器、挂载目录、上传通道或外部配额被相互破坏的任务同时占用。
+检查 `~/.ancor/config.yaml`，配置后端、category 和通知出口后启动服务：
 
-资源冲突如果能通过排队、拆分、降低并发或调整依赖解决，就不需要打扰用户。只有当冲突要求突破现有授权、改变优先级，或在相互冲突的业务目标之间做取舍时，Coordinator 才会请求用户决定。ANCOR 不会凭空创造资源，它负责把已有资源用得更协调、更可解释。
+```sh
+ancor daemon start
+ancor web
+```
 
-## 当前实现：Hermes 插件
+`ancor web` 默认监听 `127.0.0.1:8765`，提供需求、进度、确认卡、交付产物、对话草稿、记忆和运行状态。草稿随编辑自动保存在当前浏览器，当前 REST API 位于 `/api/web/`。
 
-ANCOR 现在提供独立 daemon 和 Web 工作台，使用 Root、Goal、Judge 角色，同时保留 Hermes 插件集成。公共规则和 Root、Goal、Judge 各自的 SOUL 位于 [`ancor/prompts/`](ancor/prompts/)，Hermes Interactor 技能与需求编写标准位于 [`skills/ancor/`](skills/ancor/)。旧的独立 Interactor、Coordinator、Worker 角色提示词已移除。
+命令详见 `ancor --help`、`ancor daemon --help` 和 `ancor core --help`。面向机器的 `ancor core` 假定调用方已处理授权和确认，不能替代用户确认。
 
-## 安装
+本仓库只初始化当前数据库结构，不提供迁移工具，也不自动升级不支持的历史数据库结构。
 
-独立运行命令见 `ancor --help`。可选的 Hermes 插件安装器为 [`scripts/install_ancor.py`](scripts/install_ancor.py)，安装目标是 owner profile 和 `ancor-exec`。对已有 Hermes 实例使用前，通过 `--dry-run` 预览操作。
+## 交互入口与 Agent 后端
 
-[SETUP.md](SETUP.md) 描述已退役的三角色 Kanban 部署，仅保留作历史参考，不应用它安装或升级当前运行时。
+入口负责用户对话、确认和通知路由，后端负责运行 Agent。两者保持独立：在 Web 内切换后端配置或模型预设，对话和确认仍属于 Web。
 
-## 使用
+| 模式 | 指令与工具 | 确认方式 |
+| --- | --- | --- |
+| Web 托管 Codex | ANCOR 按托管会话注入 | Web 确认卡／确认页 |
+| 原生 Codex MCP 入口 | 安装技能并注册工具连接 | 保留提案，交由 Web 审阅 |
 
-Interactor 支持以下命令：
+目前 CLI 入口和执行后端都只支持 Codex，适配器注册表、安装目标注册表和配置驱动的选择器仍保留扩展能力。可以用不同名称配置多个 Codex 后端，分别选择模型或参数。
 
-| 命令 | 作用 |
+托管 Codex 使用独立 MCP 命名空间，并在该次启动中禁用已安装的原生 ANCOR 连接。这只隔离工具连接，尚不等于隔离用户 Codex home、sessions 或长期记忆；凭据复用与状态隔离还需单独完善。
+
+`ancor install codex --connect` 安装技能并注册泛用原生 MCP 连接。不加 `--connect` 时会生成 `references/connection.json`，返回待执行的注册命令。`--uninstall --connect` 显式移除原生 MCP 注册及技能。
+
+通过 `web.public_url` 设置原生入口提案的审阅地址。通知出口可用 `entry_point` 标明接收入口；实际 command／webhook 目的地仍须显式配置，不从后端选择推导。多个入口共享业务状态，不自动共享 Agent 对话历史。
+
+约定与当前能力边界见[交互架构](docs/interaction-architecture.md)。
+
+## Interactor 技能
+
+通过 `ancor install codex` 将 [`ancor` 技能](ancor/assets/skills/ancor/SKILL.md) 显式安装到所选 CLI。支持自然语言需求及以下对话快捷指令：
+
+| 指令 | 用途 |
 | --- | --- |
-| `/ancor create <需求>` | 可选快捷入口：开始创建一条正式 request |
-| `/ancor revise <request> <变更>` | 修改已有 request |
-| `/ancor list` | 查看全部未关闭 request 及下一步操作 |
-| `/ancor show <request>` | 查看一条 request 的当前状态 |
-| `/ancor answer <question> <回复>` | 回答 coordinator 的开放问题 |
-| `/ancor accept <request>` | 验收最新已验证交付 |
-| `/ancor help` | 显示命令帮助 |
+| `/ancor` | 查看需要用户处理的事项 |
+| `/ancor create <意图>` | 提出需求 |
+| `/ancor revise <需求> <变更>` | 提出修改 |
+| `/ancor list` | 列出未关闭需求 |
+| `/ancor show <需求>` | 查询当前进度 |
+| `/ancor answer <问题> <回复>` | 提出回答 |
+| `/ancor accept <需求>` | 提出最终验收 |
+| `/ancor help` | 查看快捷指令 |
 
-暂停、恢复、取消、授权、撤回授权和发送一般信息仍然可以通过明确的自然语言完成。
-
-### 一个完整例子
-
-假设用户想把一批原始 CSV 清洗成可训练数据，并生成质量报告；同时另一个 ANCOR request 正在使用同一台处理机和共享挂载目录。
-
-#### 1. 提出正式工作
-
-```text
-将 /data/raw 下的 12 个 CSV 清洗、去重，生成可训练数据集和质量报告。原始数据不能修改。
-```
-
-普通对话会直接进入正式 intake；`/ancor create` 只是显式表达同一意图的可选方式。两种方式都必须经过确认，request 才会创建。
-
-#### 2. Interactor 先做 intake 和澄清
-
-Interactor 会先检查能自行确认的信息，然后只询问会改变结果或授权边界的问题，例如：
-
-```text
-需要确认三点：
-1. 清洗后的数据是否输出到 /data/clean/v1？
-2. “重复”按整行完全一致判断，还是按 user_id + timestamp 判断？
-3. 被过滤的记录是否要单独保存以便审计？
-```
-
-用户回答后，interactor 才会整理 request。
-
-#### 3. 确认 request
-
-工具会展示一份接近下面的正式内容，并通过 Hermes 原生 `clarify` 让用户确认：
-
-```text
-标题：清洗 12 个 CSV 并生成可训练数据与质量报告
-
-目标：
-- 将 /data/raw 下 12 个 CSV 清洗、去重并生成可训练数据集。
-- 输出数据质量报告，包含输入量、保留量、过滤量和过滤原因。
-
-约束：
-- 原始数据只读，不得修改。
-- 重复按 user_id + timestamp 判断。
-- 被过滤记录单独保存，便于审计。
-
-Context：
-- 输入：/data/raw
-- 输出：/data/clean/v1
-- 异常记录：/data/clean/v1/rejected
-```
-
-只有用户确认后，request 才会真正写入 ANCOR 存储。
-
-#### 4. Coordinator 和 Worker 执行
-
-Coordinator 会把工作拆成有边界的 Kanban 卡片，例如：
-
-- 校验 12 个 CSV 的结构和编码；
-- 实现清洗、去重和异常记录；
-- 生成质量报告；
-- 独立验证输出和约束覆盖。
-
-Worker 在任务卡范围内执行，不会自行扩大 request 授权。
-
-此时 Coordinator 发现另一个 request 正在使用同一台处理机和共享挂载目录。它先运行不冲突的结构校验和报告准备，把重清洗任务排队，等资源释放后再开始，不需要为此打断用户。如果两个 request 都带硬期限且无法安全排序，Coordinator 才会提出一个具体的优先级问题。
-
-#### 5. 查看进度与验收
-
-```text
-/ancor list
-```
-
-资源冲突被自动排开时，用户看到的是：
-
-| | 需求 | 当前状态 | 需要你做什么 |
-|---|---|---|---|
-| 🟢 | 清洗 12 个 CSV（abc12345） | 等待共享处理机释放，协调者已自动排队 | 无需操作 |
-
-如果执行中发现 `timestamp` 存在多种格式，影响“是否属于同一记录”的定义，而现有 request 没有覆盖这个新歧义，Coordinator 会暂停相关工作，只提出这个必要问题：
-
-| | 需求 | 当前状态 | 需要你做什么 |
-|---|---|---|---|
-| ⏳ | 清洗 12 个 CSV（abc12345） | 等待确认时间戳解析口径 | `/ancor answer <问题ID> <回复>` |
-
-交付完成并通过 coordinator 验证后：
-
-| | 需求 | 当前状态 | 需要你做什么 |
-|---|---|---|---|
-| 🔵 | 清洗 12 个 CSV（abc12345） | 待验收 | `/ancor accept abc12345` |
-
-用户可以查看详情后验收：
-
-```text
-/ancor show abc12345
-/ancor accept abc12345
-```
-
-执行完成、coordinator 验证和用户验收是三个不同阶段。只有最终验收会把 request 标记为 accepted。
-
-## 设计原则
-
-- **Request 是承诺边界，不是项目流水账。** 进度、任务拆分和证据属于执行记录。
-- **命令或聊天请求都不是确认。** 两者都可以启动流程，正式提交仍由 native `clarify` 完成。
-- **人类授权必须具体。** 一般性偏好或聊天同意不会被自动解释成权限。
-- **执行与验收分离。** Worker 完成、Coordinator 验证和用户 acceptance 是三件事。
-- **只在关键节点打断用户。** 常规重试、排队和资源冲突由 Coordinator 处理；只有新的授权、取舍或实质歧义需要用户回答。
-- **资源冲突优先协调，而不是升级给用户。** 在现有授权内通过排序、排队和限流解决；需要突破边界时才请求决定。
-- **上下文按需展开。** 默认状态保持紧凑，完整要求、历史、问题和任务证据按需读取。
-
-## 文档
-
-- [历史 Hermes / Kanban 部署](SETUP.md)
-- [Request 模型和事务语义](docs/atomic-requests.md)
-- [Request 编写标准](skills/ancor/references/REQUEST_STANDARD.md)
-- [插件设置与接口](ancor/plugin.yaml)
-- [隔离真实模型 trial](scripts/isolated_trial.py)
+这些是技能层的对话快捷指令，不是 shell 子命令。ANCOR Web 使用确认卡，原生 Codex MCP 入口保留提案，交由用户在 ANCOR Web 审阅。
 
 ## 开发
 
-使用已安装 `pytest` 的 Python 环境，在仓库根目录运行：
-
 ```sh
-env -u PYTHONPATH python3 -m pytest tests -q
+python -m pytest -q
+cd web
+npm ci
+npm run build
 ```
 
-部分 native integration 测试需要兼容的 Hermes checkout 和依赖；条件不满足时会跳过。可以通过 `ANCOR_HERMES_SOURCE` 指定 Hermes 源码路径。
+Web 构建产物位于 `ancor/web/dist/`。可选浏览器测试需要 Playwright 和 Chromium。
 
-## 许可证
-
-ANCOR 使用 [MIT License](LICENSE)。
+- [版本化需求与确认](docs/atomic-requests.md)
+- [需求编写标准](ancor/assets/skills/ancor/references/REQUEST_STANDARD.md)

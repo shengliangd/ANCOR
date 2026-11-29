@@ -1,16 +1,7 @@
-"""Durable human notifications with Gateway-owned asynchronous delivery.
-
-No worker event is automatically forwarded. The coordinator selects a neutral
-question or verified completion and only enqueues it; the Gateway owner claims
-and delivers it through Hermes' generic ``send_message_tool``. ``sent`` means
-the native transport accepted the message, not that a human read or answered it.
-External delivery is at-most-once after an uncertain outcome: exactly-once
-cannot be promised across a process crash or transport timeout.
-"""
+"""Durable human notification outbox and transport-neutral delivery lifecycle."""
 from contextlib import contextmanager
 import asyncio
 import hashlib
-import importlib
 import json
 import logging
 import sqlite3
@@ -33,84 +24,8 @@ class TransportUnavailable(SenderError):
     """No outbound attempt was made, so the durable item may remain pending."""
 
 
-def _load_send_message_tool():
-    """Load Hermes' outbound sender across its module-path move."""
-    for module_name in ('gateway.outbound.send', 'tools.send_message_tool'):
-        try:
-            return importlib.import_module(module_name).send_message_tool
-        except ModuleNotFoundError as exc:
-            if not (exc.name == module_name or module_name.startswith(f'{exc.name}.')):
-                raise
-    raise ModuleNotFoundError('send_message_tool bridge unavailable')
 
 
-class NativeSender:
-    """Use the live Gateway adapter for the configured transport profile.
-
-    Hermes owns target parsing and platform-specific send behavior. This class
-    deliberately contains no platform names or SDK imports.
-    """
-
-    def __init__(self, profile):
-        if not isinstance(profile, str) or not profile.strip():
-            raise ValueError('explicit transport profile required')
-        self.profile = profile.strip()
-
-    def _adapter(self, target):
-        try:
-            from gateway.run import _gateway_runner_ref
-        except Exception as exc:
-            raise TransportUnavailable('gateway_bridge_unavailable',
-                                       exception_class=type(exc).__name__) from None
-        runner = _gateway_runner_ref()
-        if runner is None:
-            raise TransportUnavailable('gateway_unavailable')
-        platform_name = target.partition(':')[0].strip().lower()
-        try:
-            adapters = runner._adapters_for_profile(self.profile)
-        except Exception as exc:
-            raise TransportUnavailable('transport_profile_unavailable',
-                                       exception_class=type(exc).__name__) from None
-        for platform, adapter in (adapters or {}).items():
-            if getattr(platform, 'value', str(platform)).lower() != platform_name:
-                continue
-            if adapter is None or not getattr(adapter, 'is_connected', True):
-                break
-            return adapter
-        raise TransportUnavailable('transport_unavailable')
-
-    def available(self, target):
-        self._adapter(target)
-
-    def __call__(self, target, message):
-        self.available(target)
-        try:
-            from gateway.run import _profile_runtime_scope
-            from hermes_cli.profiles import get_profile_dir
-            send_message_tool = _load_send_message_tool()
-        except Exception as exc:
-            raise TransportUnavailable('native_send_bridge_unavailable',
-                                       exception_class=type(exc).__name__) from None
-        try:
-            with _profile_runtime_scope(get_profile_dir(self.profile)):
-                raw = send_message_tool({'action': 'send', 'target': target,
-                                         'message': message})
-        except TransportUnavailable:
-            raise
-        except Exception as exc:
-            raise SenderError('send_exception', exception_class=type(exc).__name__) from None
-        try:
-            receipt = json.loads(raw)
-        except (TypeError, ValueError):
-            if isinstance(raw, dict):
-                receipt = raw
-            else:
-                raise SenderError('invalid_receipt_json', exception_class='ValueError') from None
-        if not isinstance(receipt, dict):
-            raise SenderError('invalid_receipt_shape')
-        if receipt.get('error') or receipt.get('skipped') or receipt.get('success') is not True:
-            raise SenderError('delivery_unconfirmed')
-        return receipt
 
 
 class NotificationOutbox:
@@ -127,6 +42,11 @@ class NotificationOutbox:
         self.target = target
         self.clock = clock
         with self._db() as db:
+            from .schema import require_columns
+            require_columns(db, 'human_notifications', (
+                'request_id', 'task_id', 'queued_at', 'delivery_started_at',
+                'next_attempt_at', 'closed_at', 'closed_by', 'close_reason',
+            ))
             db.execute('''CREATE TABLE IF NOT EXISTS human_notifications (
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, message TEXT NOT NULL,
                 target TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,
@@ -134,15 +54,6 @@ class NotificationOutbox:
                 request_id TEXT, task_id TEXT, queued_at REAL,
                 delivery_started_at REAL, next_attempt_at REAL,
                 closed_at REAL, closed_by TEXT, close_reason TEXT)''')
-            columns = {row[1] for row in db.execute('PRAGMA table_info(human_notifications)')}
-            additions = {
-                'request_id': 'TEXT', 'task_id': 'TEXT', 'queued_at': 'REAL',
-                'delivery_started_at': 'REAL', 'next_attempt_at': 'REAL',
-                'closed_at': 'REAL', 'closed_by': 'TEXT', 'close_reason': 'TEXT',
-            }
-            for column, kind in additions.items():
-                if column not in columns:
-                    db.execute(f'ALTER TABLE human_notifications ADD COLUMN {column} {kind}')
             # A response proposal binds the exact question and the exact reply
             # before the interactor asks the human for native confirmation.
             db.execute('''CREATE TABLE IF NOT EXISTS response_proposals (

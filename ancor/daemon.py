@@ -1,4 +1,4 @@
-"""Standalone ANCOR scheduling daemon (zero Hermes Gateway dependency).
+"""Standalone ANCOR scheduling daemon (backend-independent orchestration).
 
 Runs:
   - GoalReconciler (crash-safe startup recovery)
@@ -9,6 +9,8 @@ Runs:
   - MultiNotificationDispatcher (fan-out to all configured notifiers)
 """
 from __future__ import annotations
+
+from .backends.base import cleanup_launch_files
 
 import asyncio
 import fcntl
@@ -31,7 +33,7 @@ from .memory import MemoryStore
 from .notification import NotificationOutbox
 from .prompt_loader import load_execution_prompt
 from .notifiers import MultiNotificationDispatcher, build_notifiers
-from .runtime import Coordinator
+from .runtime import Coordinator, ProcessLaunch
 from .store import Store
 from .views import (
     actionable_notifications,
@@ -201,10 +203,11 @@ class AncorDaemon:
             return system_prompt
         return f'{system_prompt.rstrip()}\n\n{mem_ctx}'
 
-    def _root_command(self, prompt: str) -> list[str]:
+    def _root_command(self, prompt: str) -> ProcessLaunch:
         route = self.router.resolve(role='root')
         spec = LaunchSpec(
             role='root',
+            entry_point='runtime',
             prompt=prompt,
             system_prompt=self._role_system_prompt('root'),
             extra_args=route.args,
@@ -212,13 +215,8 @@ class AncorDaemon:
             env={'ANCOR_STORE_PATH': str(self.config.store_path)},
             mcp_auto_approve=True,
         )
-        cmd, env, _tmp = route.backend.build_command(spec)
-        # Coordinator runs subprocess with inherited env; prefix env overrides cleanly.
-        env_prefix = ['env', '-u', 'GOAL_ID', '-u', 'ANCOR_GOAL_ID']
-        for key in ('ANCOR_ROLE', 'ANCOR_STORE_PATH', 'HERMES_EPHEMERAL_SYSTEM_PROMPT'):
-            if key in env:
-                env_prefix.append(f'{key}={env[key]}')
-        return [*env_prefix, *cmd]
+        cmd, env, files = route.backend.build_command(spec)
+        return ProcessLaunch(cmd, env, files)
 
     async def _launch_judge_process(self, packet: dict) -> int:
         prompt = (
@@ -230,6 +228,7 @@ class AncorDaemon:
         route = self.router.resolve(role='judge')
         spec = LaunchSpec(
             role='judge',
+            entry_point='runtime',
             prompt=prompt,
             system_prompt=self._role_system_prompt('judge'),
             extra_args=route.args,
@@ -241,6 +240,7 @@ class AncorDaemon:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             env=env,
+            cwd=env.get('ANCOR_LAUNCH_CWD'),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
@@ -255,11 +255,7 @@ class AncorDaemon:
             await route.backend.stop_session(proc.pid)
             raise
         finally:
-            for p in temp_files:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            cleanup_launch_files(temp_files)
 
     def _load_state(self) -> dict:
         try:

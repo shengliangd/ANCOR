@@ -15,16 +15,16 @@ from ancor.mcp_server import build_role_tools, execute_role_tool
 from ancor.serve_app import create_serve_app
 
 
-def _write_test_config(tmp_path: Path, *, codex_cmd: str = 'codex', hermes_cmd: str = 'hermes') -> Path:
+def _write_test_config(tmp_path: Path, *, codex_cmd: str = 'codex', secondary_cmd: str = 'codex') -> Path:
     cfg = tmp_path / 'config.yaml'
     cfg.write_text(
         f'''
 store_path: {tmp_path / 'requests.db'}
-default_backend: hermes
+default_backend: secondary
 backends:
-  hermes:
-    adapter: hermes
-    command: {hermes_cmd}
+  secondary:
+    adapter: codex
+    command: {secondary_cmd}
   codex:
     adapter: codex
     command: {codex_cmd}
@@ -34,9 +34,9 @@ categories:
     args: []
 web:
   chat_presets:
-    - id: hermes-fast
-      label: "Hermes Fast"
-      backend: hermes
+    - id: secondary-fast
+      label: "Secondary Fast"
+      backend: secondary
       args: ["-m", "fast"]
 ''',
         encoding='utf-8',
@@ -90,18 +90,19 @@ def test_web_workbench_api_proposals_inline_edit_inbox_and_memory(tmp_path):
     app = create_serve_app(cfg)
     client = TestClient(app)
 
-    # Root serves built SPA and legacy /health remains intact
+    # Root serves the standalone Web workbench.
     home = client.get('/')
     assert home.status_code == 200
     assert 'ANCOR' in home.text
-    assert client.get('/health').json()['ok'] is True
+    assert client.get('/health').status_code == 404
+    assert client.get('/api/overview').status_code == 404
 
     # Bootstrap & harnesses reflect config.yaml
     boot = client.get('/api/web/bootstrap').json()
     assert boot['default_harness_id'] == 'config-default'
     ids = [h['id'] for h in boot['harnesses']]
     assert 'config-default' in ids
-    assert 'preset:hermes-fast' in ids
+    assert 'preset:secondary-fast' in ids
 
     # Propose a new request -> shows up in Inbox -> commit with inline user edit override
     prop = client.post(
@@ -245,19 +246,20 @@ from ancor.config import load_config
 from ancor.core_api import AncorCore
 
 args = sys.argv[1:]
-assert 'mcp_servers.ancor.default_tools_approval_mode="approve"' in args
+assert 'mcp_servers.ancor_managed.default_tools_approval_mode="approve"' in args
 with open({str(trace_file)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"backend": "codex", "args": args}}) + "\\n")
 
 print(json.dumps({{"type": "thread.started", "thread_id": "codex-tid-1"}}), flush=True)
 if "resume" not in args:
     core = AncorCore(load_config(store_path_override=os.environ["ANCOR_STORE_PATH"]))
-    core.change_propose(
+    created = core.change_propose(
         operations=[{{"op": "create", "title": "AI Proposed Task", "fields": {{"outcome": ["Ship web UI"]}}}}],
         input_text="ai intake",
         actor="web-interactor",
         source_kind="web_interactor",
     )
+    print(json.dumps({{"type": "item.completed", "item": {{"type": "mcp_tool_call", "tool": "ancor_change_propose", "id": "call-1", "result": {{"change_id": created["id"]}}}}}}), flush=True)
 print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "Codex reply ready."}}}}), flush=True)
 print(json.dumps({{"type": "turn.completed", "model": "gpt-5.3-codex"}}), flush=True)
 ''',
@@ -265,24 +267,23 @@ print(json.dumps({{"type": "turn.completed", "model": "gpt-5.3-codex"}}), flush=
     )
     fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IEXEC)
 
-    fake_hermes = tmp_path / 'fake_hermes.py'
-    fake_hermes.write_text(
+    fake_secondary = tmp_path / 'fake_secondary.py'
+    fake_secondary.write_text(
         f'''#!{sys.executable}
 import json, sys
 args = sys.argv[1:]
 with open({str(trace_file)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"backend": "hermes", "args": args}}) + "\\n")
+    fh.write(json.dumps({{"backend": "secondary", "args": args}}) + "\\n")
 
-print("Session: hermes-sid-9", file=sys.stderr, flush=True)
-print(json.dumps({{"type": "delta", "delta": "Hermes "}}), flush=True)
-print(json.dumps({{"type": "delta", "delta": "switched reply."}}), flush=True)
-print(json.dumps({{"type": "result", "session_id": "hermes-sid-9", "model": "deepseek-v4.1-flash"}}), flush=True)
+print(json.dumps({{"type": "thread.started", "thread_id": "secondary-tid-9"}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "Secondary switched reply."}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed", "model": "fast"}}), flush=True)
 ''',
         encoding='utf-8',
     )
-    fake_hermes.chmod(fake_hermes.stat().st_mode | stat.S_IEXEC)
+    fake_secondary.chmod(fake_secondary.stat().st_mode | stat.S_IEXEC)
 
-    cfg = load_config(_write_test_config(tmp_path, codex_cmd=str(fake_codex), hermes_cmd=str(fake_hermes)))
+    cfg = load_config(_write_test_config(tmp_path, codex_cmd=str(fake_codex), secondary_cmd=str(fake_secondary)))
     app = create_serve_app(cfg)
     client = TestClient(app)
 
@@ -317,16 +318,16 @@ print(json.dumps({{"type": "result", "session_id": "hermes-sid-9", "model": "dee
     r2 = client.post(f'/api/web/chat/threads/{tid}/messages', json={'content': '继续聊聊', 'client_message_id': 'turn-2'})
     assert r2.status_code == 200
 
-    # Turn 3 switches temporarily to preset:hermes-fast -> inserts system divider & passes handoff
+    # Turn 3 switches temporarily to preset:secondary-fast -> inserts system divider & passes handoff
     r3 = client.post(
         f'/api/web/chat/threads/{tid}/messages',
-        json={'content': '换 hermes 帮我看看', 'preset_id': 'preset:hermes-fast', 'client_message_id': 'turn-3'},
+        json={'content': '换 secondary 帮我看看', 'preset_id': 'preset:secondary-fast', 'client_message_id': 'turn-3'},
     )
     assert r3.status_code == 200
     events3 = [json.loads(line[6:]) for line in r3.text.splitlines() if line.startswith('data: ')]
-    assert any(e.get('type') == 'system' and 'Hermes Fast' in e['message']['content'] for e in events3)
+    assert any(e.get('type') == 'system' and 'Secondary Fast' in e['message']['content'] for e in events3)
     assert any(
-        e.get('type') == 'assistant_message' and 'Hermes switched reply.' in e['message']['content']
+        e.get('type') == 'assistant_message' and 'Secondary switched reply.' in e['message']['content']
         for e in events3
     )
 
@@ -334,7 +335,7 @@ print(json.dumps({{"type": "result", "session_id": "hermes-sid-9", "model": "dee
     assert len(traces) == 3
     assert 'resume' not in traces[0]['args']
     assert 'resume' in traces[1]['args'] and 'codex-tid-1' in traces[1]['args']
-    assert traces[2]['backend'] == 'hermes'
+    assert traces[2]['backend'] == 'secondary'
     assert '-m' in traces[2]['args'] and 'fast' in traces[2]['args']
     assert any('Prior Conversation Handoff' in a for a in traces[2]['args'])
 
@@ -417,7 +418,7 @@ backends:
     spawns = [json.loads(line) for line in trace_file.read_text(encoding='utf-8').splitlines()]
     assert len(spawns) == 1
     assert spawns[0]['argv'][0] == 'app-server'
-    assert 'mcp_servers.ancor.default_tools_approval_mode="approve"' in spawns[0]['argv']
+    assert 'mcp_servers.ancor_managed.default_tools_approval_mode="approve"' in spawns[0]['argv']
 
     # LiveTurnBuffer replays buffered events to late subscribers
     async def _check_live_buf():
@@ -454,18 +455,18 @@ def test_scoped_threads_reopen_latest_force_new_and_filter_sessions(tmp_path):
 
 
 def test_set_active_harness_persists_to_config_yaml(tmp_path):
-    cfg_path = _write_test_config(tmp_path, codex_cmd=sys.executable, hermes_cmd=sys.executable)
+    cfg_path = _write_test_config(tmp_path, codex_cmd=sys.executable, secondary_cmd=sys.executable)
     cfg = load_config(cfg_path)
     app = create_serve_app(cfg)
     client = TestClient(app)
 
-    res = client.put('/api/web/chat/harness', json={'preset_id': 'preset:hermes-fast'})
+    res = client.put('/api/web/chat/harness', json={'preset_id': 'preset:secondary-fast'})
     assert res.status_code == 200
-    assert res.json() == {'preset_id': 'preset:hermes-fast', 'persisted': True}
+    assert res.json() == {'preset_id': 'preset:secondary-fast', 'persisted': True}
 
     # Reload config from disk -> active_preset is persisted in config.yaml
     reloaded = load_config(cfg_path)
-    assert reloaded.web.active_preset == 'preset:hermes-fast'
+    assert reloaded.web.active_preset == 'preset:secondary-fast'
     app2 = create_serve_app(reloaded)
     boot2 = TestClient(app2).get('/api/web/bootstrap').json()
-    assert boot2['default_harness_id'] == 'preset:hermes-fast'
+    assert boot2['default_harness_id'] == 'preset:secondary-fast'

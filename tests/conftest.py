@@ -5,7 +5,7 @@ from ancor.store import Store
 
 @pytest.fixture(autouse=True)
 def default_test_request_title(monkeypatch):
-    """Keep legacy test fixtures concise; title-enforcement tests use __wrapped__."""
+    """Keep request test fixtures concise; title-enforcement tests use __wrapped__."""
     original = Store.create_draft
 
     def create(store, brief, replacement_of=None, summary=None, *, title=None):

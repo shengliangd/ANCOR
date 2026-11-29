@@ -1,4 +1,4 @@
-"""Generic CLI command + args notification sink (covers Hermes send, notify-send, custom scripts)."""
+"""Generic CLI command + args notification sink (supports notify-send and custom scripts)."""
 from __future__ import annotations
 
 import json
@@ -37,6 +37,7 @@ class CommandNotifier(NotificationSink):
             'message': payload.message,
             'request_id': payload.request_id or '',
             'task_id': payload.task_id or '',
+            'entry_point': payload.entry_point or '',
         }
         return [arg.format_map(mapping) for arg in self.args]
 

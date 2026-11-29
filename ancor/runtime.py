@@ -7,8 +7,16 @@ import signal
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from dataclasses import dataclass, field
 
 from .views import event_summaries
+
+
+@dataclass
+class ProcessLaunch:
+    command: list[str]
+    env: dict[str, str]
+    temp_files: list[Path] = field(default_factory=list)
 
 
 class Coordinator:
@@ -26,7 +34,9 @@ class Coordinator:
         self.output_path = Path(output_path) if output_path is not None else None
         self.pending, self.snapshot, self.scan = pending, snapshot, scan
         self.batch_size = batch_size
-        self.command = command or (lambda prompt: ['hermes', '-p', 'ancor-coordinator', '--cli', 'chat', '-q', prompt])
+        if command is None:
+            raise ValueError('Coordinator requires an execution command builder')
+        self.command = command
 
     async def tick(self):
         """One wake/poll; callbacks are synchronous and called under the global lock.
@@ -75,7 +85,18 @@ class Coordinator:
             # must retain ownership after a host crash. Close, never LOCK_UN, here.
             output = (outputs.enter_context(self.output_path.open('ab'))
                       if self.output_path is not None else asyncio.subprocess.DEVNULL)
-            spawn = asyncio.create_task(asyncio.create_subprocess_exec(*self.command(prompt), stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output, close_fds=True, pass_fds=(lock.fileno(),), start_new_session=True))
+            launch = self.command(prompt)
+            if isinstance(launch, ProcessLaunch):
+                from .backends.base import cleanup_launch_files
+                outputs.callback(cleanup_launch_files, launch.temp_files)
+                command, env = launch.command, launch.env
+            else:
+                command, env = launch, None
+            spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                *command, env=env, cwd=(env or {}).get('ANCOR_LAUNCH_CWD'),
+                stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output,
+                close_fds=True, pass_fds=(lock.fileno(),), start_new_session=True,
+            ))
             try:
                 proc = await asyncio.shield(spawn)
                 await proc.wait()

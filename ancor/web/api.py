@@ -202,10 +202,21 @@ def _human_progress_summary(req: dict[str, Any], goals: list[dict[str, Any]], op
 _TEXT_ARTIFACT_SUFFIXES = {'.md', '.txt', '.csv', '.json', '.yaml', '.yml', '.log', '.py', '.js', '.ts', '.html', '.svg'}
 
 
-def _request_artifacts(req: dict, goals: list[dict], verdicts: list[dict]) -> list[dict]:
+def _request_artifacts(req: dict, goals: list[dict], verdicts: list[dict], *, store=None) -> list[dict]:
     """Collect current-generation deliverables, including files omitted by Judge."""
     artifacts: dict[str, dict] = {}
     sources = [v.get('artifacts') or [] for v in verdicts if v.get('generation') == req['generation']]
+    if store is not None:
+        with store._transaction() as db:
+            rows = db.execute(
+                "SELECT payload FROM events WHERE kind='delivery.submitted' "
+                "AND json_extract(payload, '$.request_id')=? ORDER BY id DESC", (req['id'],),
+            ).fetchall()
+        for row in rows:
+            delivery = json.loads(row['payload'])
+            if delivery.get('generation') == req['generation']:
+                sources.append(delivery.get('artifacts') or [])
+                break
     sources.extend((g.get('result') or {}).get('artifacts') or [] for g in goals
                    if g.get('generation') == req['generation'] and g.get('status') == 'completed')
     for source in sources:
@@ -311,7 +322,7 @@ def create_web_router(
                 acceptances.append({
                     'request': request_detail(r, include_text=False),
                     'latest_verdict': latest,
-                    'artifacts': _request_artifacts(r, goals, verdicts),
+                    'artifacts': _request_artifacts(r, goals, verdicts, store=ancor_core.store),
                 })
 
         q_ids = {q['id'] for q in open_questions}
@@ -339,6 +350,7 @@ def create_web_router(
         all_reqs = ancor_core.store.snapshot()['requests']
         active_count = sum(1 for r in all_reqs if r['status'] in {'active', 'awaiting_acceptance', 'paused'})
         return {
+            'entry_point': {'id': 'web', 'mode': 'managed', 'confirmation': 'web'},
             'inbox_count': inbox['total'],
             'active_requests_count': active_count,
             'harnesses': harnesses,
@@ -461,7 +473,7 @@ def create_web_router(
             'grants': grants,
             'goals': safe_goals,
             'judge_verdicts': verdicts,
-            'artifacts': _request_artifacts(req, safe_goals, verdicts),
+            'artifacts': _request_artifacts(req, safe_goals, verdicts, store=ancor_core.store),
             'questions': questions,
             'notes': notes,
             'changes': changes,
@@ -478,6 +490,7 @@ def create_web_router(
         artifacts = _request_artifacts(
             req, ancor_core.goal_store.list_goals(request_id=request_id, include_terminal=True),
             list(reversed(ancor_core.judge_gate.list_verdicts(request_id))),
+            store=ancor_core.store,
         )
         artifact = next((a for a in artifacts if a['path'] == path), None)
         if artifact is None:
@@ -531,6 +544,7 @@ def create_web_router(
                 base=body.base,
                 actor='web-user',
                 source_kind='web_ui',
+                entry_point='web',
             )
             return _enrich_proposal(ancor_core, proposal)
         except Exception as exc:

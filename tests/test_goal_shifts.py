@@ -10,7 +10,7 @@ import sys
 from fastapi.testclient import TestClient
 import pytest
 
-from ancor.backends import AgyBackend, BackendRouter, CodexBackend, DshBackend, HermesBackend
+from ancor.backends import BackendRouter, CodexBackend
 from ancor.cli.main import main as cli_main
 from ancor.config import load_config
 from ancor.core_api import AncorCore
@@ -38,7 +38,7 @@ def test_decide_session_reuse_simple_rules():
     # 2. agent_handoff
     assert decide_session_reuse({**base_goal, 'handoff_requested': True}, policy) == (False, 'agent_handoff')
     # 3. backend_fallback
-    assert decide_session_reuse(base_goal, policy, selected_backend='hermes') == (False, 'backend_fallback')
+    assert decide_session_reuse(base_goal, policy, selected_backend='codex-secondary') == (False, 'backend_fallback')
     # 4. compaction_limit (N=2)
     assert decide_session_reuse({**base_goal, 'session_compactions': 2}, policy, selected_backend='codex') == (False, 'compaction_limit')
 
@@ -46,15 +46,6 @@ def test_decide_session_reuse_simple_rules():
 def test_backend_compaction_event_parsing():
     assert CodexBackend(name='codex', command='codex').parse_output_line(
         json.dumps({'type': 'context_compacted'})
-    ).kind == 'compaction'
-    assert HermesBackend(name='hermes', command='hermes').parse_output_line(
-        json.dumps({'type': 'session.compacted'})
-    ).kind == 'compaction'
-    assert AgyBackend(name='agy', command='agy').parse_output_line(
-        json.dumps({'event': 'step_update', 'step_update': {'step_type': 'compaction'}})
-    ).kind == 'compaction'
-    assert DshBackend(name='dsh', command='dsh').parse_output_line(
-        json.dumps({'type': 'compaction'})
     ).kind == 'compaction'
 
 
@@ -184,7 +175,7 @@ categories:
     assert '"rotation_reason":"compaction_limit"' in logs[2]['prompt']
 
 
-def test_handoff_dashboard_cli_and_anti_loop(tmp_path, capsys):
+def test_handoff_web_cli_and_anti_loop(tmp_path, capsys):
     cfg = load_config(store_path_override=tmp_path / 'requests.db')
     core = AncorCore(cfg)
     req_id = core.request_create(title='Guard Test', fields={'outcome': ['test guards']})['request']['id']
@@ -224,13 +215,13 @@ def test_handoff_dashboard_cli_and_anti_loop(tmp_path, capsys):
     assert guard_res['status'] == 'blocked'
     assert guard_res['blocked_by_guard'] == 'stagnant_handoff_loop'
 
-    # Dashboard & CLI expose shifts and handoff
+    # Web & CLI expose shifts and handoff
     app = create_serve_app(cfg)
     client = TestClient(app)
-    resp = client.get(f'/goals/{gid2}')
+    resp = client.get(f'/api/web/goals/{gid2}')
     assert resp.status_code == 200
     assert len(resp.json()['shifts']) == 3
-    assert resp.json()['handoff']['next_step'] == 'retry step 1'
+    assert resp.json()['goal']['handoff']['next_step'] == 'retry step 1'
 
     rc = cli_main(['--db', str(tmp_path / 'requests.db'), 'core', 'goal', 'shifts', gid2])
     assert rc == 0

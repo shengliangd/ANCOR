@@ -6,7 +6,7 @@ import re
 from .request_contract import FIELDS, LABELS
 
 FIELD_ORDER = FIELDS
-CONTENT_OPS = {'create', 'convert', 'append', 'replace', 'invalidate', 'title'}
+CONTENT_OPS = {'create', 'append', 'replace', 'invalidate', 'title'}
 
 
 def _literal(text):
@@ -52,7 +52,7 @@ def change_confirmation(store, db, rid, operations, identifier):
             item['label'] = f"新增{LABELS[op['field']]}"
         else:
             item['label'] = {
-                'create': '完整要求', 'convert': '整理为条目', 'title': '修改请求名称',
+                'create': '完整要求', 'title': '修改请求名称',
                 'grant': '授予授权', 'revoke': '撤回授权',
                 'pause': '暂停推进此请求', 'resume': '恢复推进此请求', 'cancel': '取消此请求',
                 'request_changes': '将交付退回继续处理', 'accept': '接受本次已验证的交付',
@@ -99,12 +99,7 @@ def change_confirmation(store, db, rid, operations, identifier):
             lines.extend([f"#### {number}. {item['label']}", ''])
             op = item['op']
             kind = op['op']
-            if kind in {'create', 'convert'}:
-                if kind == 'convert':
-                    value('原请求正文：', request['brief'])
-                    blank()
-                    lines.append('整理后的完整要求：')
-                    blank()
+            if kind == 'create':
                 for field in FIELD_ORDER:
                     for index, text in enumerate(op['fields'].get(field, []), 1):
                         value(f'{LABELS[field]} {index}：', text)

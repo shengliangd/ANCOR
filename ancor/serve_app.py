@@ -6,17 +6,18 @@ in-process Streamable HTTP MCP (``/mcp/web_interactor``), and Warm SessionPool.
 from __future__ import annotations
 
 import asyncio
+import html
+import secrets
+from urllib.parse import parse_qs
 from contextlib import asynccontextmanager
-import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import AncorConfig, load_config
 from .core_api import AncorCore
-from .dashboard import plugin_api
 from .mcp_server import create_mcp_http_app
 from .visualizer import render_html
 from .web import SessionPool, create_web_router
@@ -29,8 +30,6 @@ def create_serve_app(
     web_base_url: str | None = None,
 ) -> FastAPI:
     cfg = config or load_config(store_path_override=store_path)
-    os.environ['ANCOR_STORE_PATH'] = str(cfg.store_path)
-    os.environ['ANCOR_NOTIFICATIONS_PATH'] = str(cfg.notifications_path)
 
     core = AncorCore(cfg)
     session_pool = SessionPool()
@@ -61,6 +60,32 @@ def create_serve_app(
                 await session_pool.close_all()
 
     app = FastAPI(title='ANCOR Web Workbench', version='3.1.0', lifespan=lifespan)
+    review_tokens: dict[str, str] = {}
+
+    @app.get('/review/signals/{proposal_id}', response_class=HTMLResponse)
+    def review_signal(proposal_id: str):
+        try:
+            proposal = core.store.get_signal_proposal(proposal_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail='Signal proposal not found')
+        token = review_tokens.setdefault(proposal_id, secrets.token_urlsafe(32))
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>确认发送提醒</title>'
+            '<main><h1>确认发送提醒</h1><pre style="white-space:pre-wrap">'
+            + html.escape(proposal['text']) + '</pre><form method="post">'
+            + '<input type="hidden" name="token" value="' + token + '">'
+            + '<button type="submit">确认发送</button></form><a href="/">暂不发送，返回工作台</a></main></html>',
+            headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'},
+        )
+
+    @app.post('/review/signals/{proposal_id}', response_class=HTMLResponse)
+    async def confirm_signal(proposal_id: str, request: Request):
+        submitted = parse_qs((await request.body()).decode()).get('token', [''])[0]
+        expected = review_tokens.get(proposal_id)
+        if not expected or not secrets.compare_digest(expected, submitted):
+            raise HTTPException(status_code=403, detail='Reload the confirmation page')
+        core.store.confirm_signal(proposal_id, 'web-user:signal:' + proposal_id)
+        return HTMLResponse('<meta charset="utf-8"><p>提醒已发送。</p><a href="/">返回工作台</a>')
 
     if mcp_http_app is not None:
         app.mount('/mcp/web_interactor', mcp_http_app)
@@ -77,14 +102,9 @@ def create_serve_app(
         prefix='/api/web',
     )
 
-    # Preserve legacy read-only dashboard API (/api/overview, /overview, /health, etc.)
-    app.include_router(plugin_api.router, prefix='/api')
-    app.include_router(plugin_api.router)
-
     pkg_dir = Path(__file__).resolve().parent
     web_dist_dir = pkg_dir / 'web' / 'dist'
     web_index = web_dist_dir / 'index.html'
-    legacy_dist_dir = pkg_dir / 'dashboard' / 'dist'
     brand_dir = pkg_dir / 'assets' / 'brand'
     favicon_path = brand_dir / 'ancor-favicon.svg'
 
@@ -121,8 +141,6 @@ def create_serve_app(
         app.mount('/brand', StaticFiles(directory=str(brand_dir)), name='ancor-brand')
     if (web_dist_dir / 'assets').exists():
         app.mount('/assets', StaticFiles(directory=str(web_dist_dir / 'assets')), name='ancor-web-assets')
-    elif legacy_dist_dir.exists():
-        app.mount('/assets', StaticFiles(directory=str(legacy_dist_dir)), name='ancor-assets')
 
     return app
 

@@ -19,6 +19,9 @@ class ChatStore:
         self.path = Path(path).expanduser().resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._tx() as db:
+            from ..schema import require_columns
+            require_columns(db, 'chat_threads', ('scope_key',))
+            require_columns(db, 'chat_messages', ('client_message_id',))
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS chat_threads (
                     id TEXT PRIMARY KEY,
@@ -35,18 +38,6 @@ class ChatStore:
                 CREATE INDEX IF NOT EXISTS chat_threads_updated
                     ON chat_threads(updated_at DESC);
             ''')
-            cols = {r[1] for r in db.execute('PRAGMA table_info(chat_threads)')}
-            if 'scope_key' not in cols:
-                db.execute("ALTER TABLE chat_threads ADD COLUMN scope_key TEXT NOT NULL DEFAULT 'global'")
-                db.execute(
-                    """UPDATE chat_threads SET scope_key = CASE
-                         WHEN kind = 'create' THEN 'create'
-                         WHEN kind = 'question' AND question_id IS NOT NULL THEN 'question:' || question_id
-                         WHEN kind = 'request_changes' AND request_id IS NOT NULL THEN 'acceptance:' || request_id
-                         WHEN kind = 'revise' AND request_id IS NOT NULL THEN 'request:' || request_id
-                         ELSE 'global'
-                       END"""
-                )
             db.execute(
                 'CREATE INDEX IF NOT EXISTS chat_threads_scope ON chat_threads(scope_key, updated_at DESC)'
             )
@@ -57,6 +48,7 @@ class ChatStore:
                     thread_id TEXT NOT NULL,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
+                    client_message_id TEXT,
                     harness_id TEXT,
                     backend TEXT,
                     model TEXT,
@@ -76,9 +68,6 @@ class ChatStore:
                     PRIMARY KEY (thread_id, harness_key)
                 );
             ''')
-            message_cols = {r[1] for r in db.execute('PRAGMA table_info(chat_messages)')}
-            if 'client_message_id' not in message_cols:
-                db.execute('ALTER TABLE chat_messages ADD COLUMN client_message_id TEXT')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_client_id ON chat_messages(thread_id, client_message_id)')
 
     @contextmanager

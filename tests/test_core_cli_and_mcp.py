@@ -190,13 +190,13 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
 
     app = create_serve_app(cfg)
     client = TestClient(app)
-    assert client.get('/health').status_code == 200
+    assert client.get('/health').status_code == 404
     assert client.get('/favicon.svg').status_code == 200
     assert client.get('/favicon.ico').status_code == 200
     assert client.get('/brand/ancor-mark-dark.svg').status_code == 200
-    ov = client.get('/api/overview')
+    ov = client.get('/api/web/requests')
     assert ov.status_code == 200
-    assert ov.json()['requests']['count'] == 1
+    assert len(ov.json()['items']) == 1
     page = client.get('/')
     assert page.status_code == 200
     assert 'ANCOR' in page.text
@@ -205,7 +205,7 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     assert 'data:image/svg+xml;base64,' in snap.text
     assert 'brand-logo-dark' in snap.text
 
-    # Installer across hermes / codex / agy / dsh in isolated fake home
+    # Installer across registered targets in isolated fake home
     fake_home = tmp_path / 'home'
     dry = install_target('codex', home=fake_home, dry_run=True)
     assert dry['dry_run'] is True
@@ -217,14 +217,16 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     assert chk['installed'] is True and chk['up_to_date'] is True
 
     listing = list_targets(home=fake_home)
-    assert {item['target'] for item in listing} == {'hermes', 'codex', 'agy', 'dsh'}
+    assert {item['target'] for item in listing} == {'codex'}
 
     un = uninstall_target('codex', home=fake_home)
     assert un['removed'] is True
     assert check_target('codex', home=fake_home)['installed'] is False
 
     # Doctor CLI
-    rc, doc = _run_cli(['--db', str(db), 'doctor'], capsys)
+    config = tmp_path / 'doctor.yaml'
+    config.write_text('{}\n')
+    rc, doc = _run_cli(['--config', str(config), '--db', str(db), 'doctor'], capsys)
     assert rc == 0
     assert doc['store_exists'] is True
-    assert 'hermes' in doc['backends'] and 'codex' in doc['backends']
+    assert set(doc['backends']) == {'codex'}

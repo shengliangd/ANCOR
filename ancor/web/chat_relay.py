@@ -1,39 +1,32 @@
 """Config-driven local CLI Harness relay for ANCOR Web conversations.
 
-Delegates turns to locally installed CLI harnesses (codex / agy / hermes / dsh):
-  - Uses Warm SessionPool (codex app-server, agy --input-format stream-json) when supported
+Delegates turns to locally installed registered CLI harnesses:
+  - Uses Warm SessionPool (currently codex app-server) when supported
     for near-zero TTFT and graceful turn interrupts.
   - Uses in-process Streamable HTTP MCP when mounted in `ancor web`, falling back to stdio MCP.
   - Buffers in-flight turns in LiveTurnBuffer so refreshes or PC <-> Mobile switches re-attach cleanly.
 """
 from __future__ import annotations
 
+from ..backends.base import cleanup_launch_files
+
 import asyncio
 from dataclasses import asdict, dataclass
 import json
 import logging
 from pathlib import Path
-import sqlite3
 import sys
 from typing import Any, AsyncIterator
 
 from ..backends import BackendRegistry, ExecutionBackend, LaunchSpec
 from ..config import AncorConfig
+from ..prompt_loader import load_interactor_prompt
 from .chat_store import ChatStore
 from .session_pool import LiveTurnBuffer, SessionPool
 
 log = logging.getLogger(__name__)
 
-_WEB_INTERACTOR_PROMPT = (
-    'You are ANCOR Web Interactor collaborating with the human user in the ANCOR Web Workbench. '
-    'Use the provided ancor_* MCP tools (web_interactor role) to inspect requests, goals, questions, '
-    'and memory before answering. Keep replies concise, human-friendly, and free of internal IDs '
-    'unless the user asks. '
-    'CRITICAL: All formal mutations (create/revise requests, reply/resolve questions, pause/resume/cancel, '
-    'accept/request_changes, grants, signals) use proposal tools that return awaiting_web_confirmation. '
-    'Never claim a proposal is already committed; invite the user to review/edit and confirm it on the '
-    'Confirmation Card in the Web UI.'
-)
+_WEB_INTERACTOR_PROMPT = load_interactor_prompt('web')
 
 
 @dataclass(frozen=True)
@@ -58,6 +51,7 @@ def _caps_dict(be: ExecutionBackend) -> dict[str, bool]:
         'supports_resume': be.capabilities.supports_resume,
         'supports_readonly_fence': be.capabilities.supports_readonly_fence,
         'supports_model_telemetry': be.capabilities.supports_model_telemetry,
+        'supports_managed_interactor': be.capabilities.supports_managed_interactor,
     }
 
 
@@ -72,7 +66,7 @@ def list_harnesses(
     default_backend_name = interactor_cat.backend if interactor_cat else config.default_backend
     default_args = list(interactor_cat.args) if interactor_cat else []
     default_be = reg.get(default_backend_name)
-    ok, detail = default_be.check_available()
+    ok, detail = default_be.check_managed_available()
     options.append(HarnessOption(
         id='config-default',
         label=f'{default_backend_name}（配置默认）',
@@ -90,7 +84,7 @@ def list_harnesses(
     }
     for preset in config.web.chat_presets:
         be = reg.get(preset.backend)
-        p_ok, p_detail = be.check_available()
+        p_ok, p_detail = be.check_managed_available()
         options.append(HarnessOption(
             id=f'preset:{preset.id}',
             label=preset.label,
@@ -108,7 +102,7 @@ def list_harnesses(
         if (name, ()) in preset_backends_covered:
             continue
         be = reg.get(name)
-        b_ok, b_detail = be.check_available()
+        b_ok, b_detail = be.check_managed_available()
         options.append(HarnessOption(
             id=f'backend:{name}',
             label=name,
@@ -152,23 +146,6 @@ def _mcp_command(config: AncorConfig, role: str = 'web_interactor') -> list[str]
     return cmd
 
 
-def _uncommitted_change_ids(store_path: Path) -> set[str]:
-    if not store_path.exists():
-        return set()
-    try:
-        conn = sqlite3.connect(store_path.resolve().as_uri() + '?mode=ro', uri=True)
-        try:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='changes'").fetchone():
-                return set()
-            return {
-                r[0] for r in conn.execute('SELECT id FROM changes WHERE committed_at IS NULL')
-            }
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return set()
-
-
 def _extract_change_ids_from_result(tool_result: Any, tool_name: str = '') -> list[str]:
     found: list[str] = []
     obj = tool_result
@@ -177,7 +154,15 @@ def _extract_change_ids_from_result(tool_result: Any, tool_name: str = '') -> li
             obj = json.loads(obj)
         except ValueError:
             return found
+    if isinstance(obj, list):
+        for item in obj:
+            found.extend(_extract_change_ids_from_result(item, tool_name))
     if isinstance(obj, dict):
+        for key in ('results', 'result', 'output', 'data', 'calls', 'tool_result'):
+            if key in obj:
+                found.extend(_extract_change_ids_from_result(
+                    obj[key], str(obj.get('tool') or obj.get('name') or tool_name),
+                ))
         if isinstance(obj.get('content'), list):
             for block in obj['content']:
                 if isinstance(block, dict) and isinstance(block.get('text'), str):
@@ -332,7 +317,6 @@ class ChatRelay:
                 last_synced_msg_id=last_synced_id,
             )
 
-            before_proposals = _uncommitted_change_ids(self.config.store_path)
             captured_sid = native_sid
             captured_model: str | None = None
             deltas: list[str] = []
@@ -375,7 +359,7 @@ class ChatRelay:
                     error_text = str(ev['error'])
                     buf.publish({'type': 'error', 'error': error_text})
 
-            # Try Warm Persistent Session first (Codex app-server / AGY stream-json)
+            # Try Warm Persistent Session first (registered warm-session adapters)
             warm = self.session_pool.get_or_create(
                 thread_id,
                 harness_key,
@@ -416,6 +400,7 @@ class ChatRelay:
             if not used_warm:
                 spec = LaunchSpec(
                     role='interactor',
+                    entry_point='web',
                     prompt=prompt,
                     system_prompt=_WEB_INTERACTOR_PROMPT,
                     session_id=native_sid,
@@ -440,6 +425,7 @@ class ChatRelay:
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
                         env=env,
+                        cwd=env.get('ANCOR_LAUNCH_CWD'),
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
@@ -497,17 +483,7 @@ class ChatRelay:
                     buf.publish({'type': 'error', 'error': error_text})
                 finally:
                     self._active_oneshot.pop(thread_id, None)
-                    for p in temp_files:
-                        try:
-                            p.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-
-            after_proposals = _uncommitted_change_ids(self.config.store_path)
-            for cid in sorted(after_proposals - before_proposals):
-                if cid not in proposal_ids:
-                    proposal_ids.append(cid)
-                    buf.publish({'type': 'proposal', 'change_id': cid})
+                    cleanup_launch_files(temp_files)
 
             assistant_text = (final_message_text or ''.join(deltas)).strip()
             if not assistant_text and error_text:

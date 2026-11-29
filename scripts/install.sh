@@ -2,8 +2,8 @@
 # ANCOR standalone one-line installer.
 #
 # Installs ANCOR into its own isolated virtual environment (~/.ancor/venv) and
-# exposes the `ancor` CLI at ~/.local/bin/ancor without touching Hermes, Codex,
-# AGY, DSH, or any other tool's configuration or environment.
+# exposes the `ancor` CLI at ~/.local/bin/ancor without touching other tools'
+# configuration or environment.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/shengliangd/ANCOR-Hermes/dev/scripts/install.sh | bash
@@ -165,10 +165,10 @@ ANCOR binary is installed in an isolated venv ($VENV_DIR).
 Nothing was auto-configured and no external tool directories were modified.
 
 Next steps:
-  1. Run \`ancor doctor\` to inspect detected CLI backends (hermes / codex / agy / dsh).
+  1. Run \`ancor doctor\` to inspect detected CLI backends (currently Codex).
   2. Configure ~/.ancor/config.yaml explicitly (or ask your AI coding agent to set it up
      for you based on \`ancor doctor\` output; you can also generate a commented template
      with \`ancor init\`).
-  3. Optional: install the Interactor skill into a CLI via \`ancor install <hermes|codex|agy|dsh>\`.
+  3. Optional: install the Interactor skill into a CLI via \`ancor install codex\`.
   4. Start services when ready: \`ancor daemon start\` and \`ancor web\`.
 EOF

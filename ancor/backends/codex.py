@@ -26,21 +26,23 @@ class CodexBackend(ExecutionBackend):
     )
 
     def _mcp_config_args(self, spec: LaunchSpec) -> list[str]:
+        namespace = 'ancor_managed' if spec.entry_point else 'ancor'
+        disabled_native = ['-c', 'mcp_servers.ancor.enabled=false'] if spec.entry_point else []
         # Web Interactor mutations are proposals guarded by the Web confirmation
         # card. Headless clients cannot answer a second MCP approval prompt.
         approval_args = (
-            ['-c', 'mcp_servers.ancor.default_tools_approval_mode="approve"']
+            ['-c', f'mcp_servers.{namespace}.default_tools_approval_mode="approve"']
             if spec.mcp_auto_approve else []
         )
         if spec.mcp_url:
-            return ['-c', f'mcp_servers.ancor.url={_toml_str(spec.mcp_url)}', *approval_args]
+            return [*disabled_native, '-c', f'mcp_servers.{namespace}.url={_toml_str(spec.mcp_url)}', *approval_args]
         if not spec.mcp_command:
             return []
         exe = spec.mcp_command[0]
         mcp_args = spec.mcp_command[1:]
         out = [
-            '-c', f'mcp_servers.ancor.command={_toml_str(exe)}',
-            '-c', f'mcp_servers.ancor.args={_toml_str_list(mcp_args)}',
+            '-c', f'mcp_servers.{namespace}.command={_toml_str(exe)}',
+            '-c', f'mcp_servers.{namespace}.args={_toml_str_list(mcp_args)}',
         ]
         # Pass through critical env vars to the MCP server subprocess (Codex strips inherited env).
         mcp_env = {
@@ -49,14 +51,14 @@ class CodexBackend(ExecutionBackend):
         }
         if mcp_env:
             pairs = ', '.join(f'{k} = {_toml_str(v)}' for k, v in sorted(mcp_env.items()))
-            out.extend(['-c', f'mcp_servers.ancor.env={{{pairs}}}'])
-        return [*out, *approval_args]
+            out.extend(['-c', f'mcp_servers.{namespace}.env={{{pairs}}}'])
+        return [*disabled_native, *out, *approval_args]
 
     def build_command(self, spec: LaunchSpec) -> tuple[list[str], dict[str, str], list[Path]]:
         env = self._base_env(spec)
         mcp_args = self._mcp_config_args(spec)
         prompt = spec.prompt
-        if spec.system_prompt and not spec.session_id:
+        if spec.system_prompt and (not spec.session_id or spec.entry_point):
             prompt = f'{spec.system_prompt.strip()}\n\n---\n\n{spec.prompt}'
 
         if spec.session_id:
@@ -93,9 +95,9 @@ class CodexBackend(ExecutionBackend):
         if spec.cwd is not None:
             cmd.extend(['-C', str(spec.cwd)])
 
-        cmd.extend(mcp_args)
         cmd.extend(self.default_args)
         cmd.extend(spec.extra_args)
+        cmd.extend(mcp_args)
         cmd.append(prompt)
         return cmd, env, []
 

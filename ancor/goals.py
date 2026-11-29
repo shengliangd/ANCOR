@@ -40,6 +40,11 @@ class QuotaExceededError(RuntimeError):
 
 def init_goal_tables(db) -> None:
     """Initialize sidecar execution-plane tables inside requirements.db."""
+    from .schema import require_columns
+    require_columns(db, 'active_goals', (
+        'backend', 'backend_args', 'handoff_json', 'checklist_json',
+        'session_compactions', 'handoff_requested',
+    ))
     db.executescript('''
         CREATE TABLE IF NOT EXISTS goal_runtime_settings (
             name TEXT PRIMARY KEY,
@@ -54,11 +59,6 @@ def init_goal_tables(db) -> None:
         CREATE TABLE IF NOT EXISTS goal_stop_intents (
             goal_id TEXT PRIMARY KEY,
             mode TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS goal_native_sessions (
-            goal_id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            profile TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS goal_waits (
             goal_id TEXT PRIMARY KEY,
@@ -141,18 +141,6 @@ def init_goal_tables(db) -> None:
         CREATE INDEX IF NOT EXISTS judge_verdicts_request
             ON judge_verdicts(request_id, generation, id);
     ''')
-    existing_cols = {row[1] for row in db.execute('PRAGMA table_info(active_goals)')}
-    migrations = (
-        ('backend', 'TEXT'),
-        ('backend_args', "TEXT NOT NULL DEFAULT '[]'"),
-        ('handoff_json', 'TEXT'),
-        ('checklist_json', "TEXT NOT NULL DEFAULT '[]'"),
-        ('session_compactions', 'INTEGER NOT NULL DEFAULT 0'),
-        ('handoff_requested', 'INTEGER NOT NULL DEFAULT 0'),
-    )
-    for col, col_def in migrations:
-        if col not in existing_cols:
-            db.execute(f'ALTER TABLE active_goals ADD COLUMN {col} {col_def}')
 
 
 def default_process_killer(pid: int) -> bool:
@@ -306,16 +294,8 @@ def _parse_budget(raw_budget: dict | None, extra_writable_paths: list[str] | Non
 def parse_goal_spec(spec, *, caller_goal_id: str = 'root') -> dict:
     """Parse and validate a structured /goal contract (dict or YAML string)."""
     if isinstance(spec, str):
-        try:
-            import hermes_yaml as yaml
-            loaded = yaml.safe_load(spec)
-        except ModuleNotFoundError:
-            try:
-                import yaml
-                loaded = yaml.safe_load(spec)
-            except ModuleNotFoundError:
-                from ruamel.yaml import YAML
-                loaded = YAML(typ='safe').load(spec)
+        import yaml
+        loaded = yaml.safe_load(spec)
         if not isinstance(loaded, dict):
             raise ValueError('goal YAML must decode to an object')
         data = dict(loaded)
@@ -394,7 +374,7 @@ def parse_goal_spec(spec, *, caller_goal_id: str = 'root') -> dict:
 def check_category_allowed(goal: dict) -> None:
     """Enforce ``budget.allowed.category`` (inherited monotonically like any allowlist).
 
-    Omitting ``category`` means the ancor-exec default model and is always allowed.
+    Omitting ``category`` means the configured default backend and is always allowed.
     """
     category = goal.get('category')
     allowed = (goal.get('budget') or {}).get('allowed') or {}
@@ -664,7 +644,7 @@ class GoalStore:
         if self.category_router is None:
             raise CategoryError(
                 f'category {category!r} requested but no model routing is configured; '
-                'omit category to use the ancor-exec default model')
+                'omit category to use the configured default backend')
         return self.category_router.validate(category)
 
     def _get(self, db, goal_id: str) -> dict:
@@ -817,7 +797,7 @@ class GoalStore:
                 deadline = (now + float(wall_hours) * 3600.0) if wall_hours is not None else None
 
             check_category_allowed(parsed)
-            # Empty until Hermes has actually created a session. Timestamps and
+            # Empty until the backend has actually created a session. Timestamps and
             # pending recovery signals do not establish session identity.
             sid = session_id or ''
             db.execute(
@@ -839,7 +819,7 @@ class GoalStore:
             return self._get(db, parsed['goal_id'])
 
     def record_observed_model(self, goal_id: str, model: str, provider: str | None = None) -> bool:
-        """Append one actually-used (model, provider) pair, observed by Hermes' post_api_request hook."""
+        """Append one actually-used (model, provider) pair, observed by the execution adapter."""
         model = (model or '').strip()
         if not model:
             return False
@@ -1291,7 +1271,7 @@ class GoalStore:
 
     def _report_result_db(self, db, goal, validated, now):
         goal_id = goal['goal_id']
-        # Execution metadata comes from Hermes hooks, never from the reporting agent.
+        # Execution metadata comes from backend telemetry, never from the reporting agent.
         validated.update(category=goal.get('category'),
                          observed_models=goal.get('observed_models') or [])
         db.execute('DELETE FROM goal_waits WHERE goal_id=?', (goal_id,))
@@ -1483,17 +1463,13 @@ class GoalStore:
                     with self.store._transaction() as db:
                         db.execute('UPDATE active_goals SET pid=NULL WHERE goal_id=? AND pid=?', (gid, pid))
                     killed.append(pid)
-            with self.store._transaction() as db:
-                native = db.execute('SELECT * FROM goal_native_sessions WHERE goal_id=?', (gid,)).fetchone()
-            sid = node.get('session_id') or (native['title'] if native else '')
-            session_confirmed = not sid
-            if sid:
+            # CLI sessions have no independent Gateway admission queue. A stopped
+            # process is sufficient unless a backend supplies stronger confirmation.
+            sid = node.get('session_id')
+            session_confirmed = True
+            if sid and session_stopper is not None:
                 try:
-                    if session_stopper is None:
-                        from .session_control import confirm_session_stopped
-                        session_confirmed = confirm_session_stopped(sid, native['profile'] if native else 'ancor-exec')
-                    else:
-                        session_confirmed = bool(session_stopper(sid))
+                    session_confirmed = bool(session_stopper(sid))
                 except Exception:
                     session_confirmed = False
             if intent['mode'] == 'preempt':
@@ -1707,12 +1683,6 @@ class GoalStore:
                 "UPDATE active_goals SET session_id='', backend=NULL, backend_args='[]', updated_at=? WHERE goal_id=?",
                 (float(self.clock()), goal_id),
             )
-
-    def prepare_native_session(self, goal_id: str, profile: str) -> None:
-        with self.store._transaction() as db:
-            goal = self._get(db, goal_id)
-            title = f"ancor-{goal['request_id']}-{goal_id}"
-            db.execute('INSERT OR REPLACE INTO goal_native_sessions VALUES (?, ?, ?)', (goal_id, title, profile))
 
     def request_execution_stop(self, goal_id: str) -> None:
         with self.store._transaction() as db:

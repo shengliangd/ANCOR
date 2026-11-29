@@ -1,6 +1,6 @@
 """Standalone ANCOR configuration loader (~/.ancor/config.yaml).
 
-Zero Hermes dependency: backends, categories (backend + raw CLI args + fallback chain),
+Execution backends, categories (backend + raw CLI args + fallback chain),
 role security policy, and multi-channel notifiers are all configured here.
 """
 from __future__ import annotations
@@ -21,16 +21,8 @@ _ENV_VAR_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}')
 
 
 def _load_yaml(text: str) -> dict[str, Any]:
-    try:
-        import yaml
-        data = yaml.safe_load(text)
-    except ModuleNotFoundError:
-        try:
-            import hermes_yaml as yaml  # type: ignore[import-not-found]
-            data = yaml.safe_load(text)
-        except ModuleNotFoundError:
-            from ruamel.yaml import YAML  # type: ignore[import-not-found]
-            data = YAML(typ='safe').load(text)
+    import yaml
+    data = yaml.safe_load(text)
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -103,6 +95,7 @@ class NotifierConfig:
     # webhook notifier fields
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    entry_point: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +110,7 @@ class WebChatPreset:
 class WebConfig:
     chat_presets: list[WebChatPreset] = field(default_factory=list)
     active_preset: str | None = None
+    public_url: str = 'http://127.0.0.1:8765'
 
 
 @dataclass(frozen=True)
@@ -128,7 +122,7 @@ class AncorConfig:
     event_batch_size: int = 12
     max_judge_rejects: int = 3
     global_limits: dict[str, float | int] = field(default_factory=dict)
-    default_backend: str = 'hermes'
+    default_backend: str = 'codex'
     backends: dict[str, BackendConfig] = field(default_factory=dict)
     categories: dict[str, CategoryConfig] = field(default_factory=dict)
     role_policy: RolePolicyConfig = field(default_factory=RolePolicyConfig)
@@ -171,32 +165,9 @@ def resolve_config_path(explicit: str | Path | None = None) -> Path | None:
 
 
 def _default_backends() -> dict[str, BackendConfig]:
-    return {
-        'hermes': BackendConfig(
-            name='hermes',
-            adapter='hermes',
-            command='hermes',
-            default_args=[],
-        ),
-        'codex': BackendConfig(
-            name='codex',
-            adapter='codex',
-            command='codex',
-            default_args=[],
-        ),
-        'agy': BackendConfig(
-            name='agy',
-            adapter='agy',
-            command='agy',
-            default_args=[],
-        ),
-        'dsh': BackendConfig(
-            name='dsh',
-            adapter='dsh',
-            command='dsh',
-            default_args=[],
-        ),
-    }
+    from .backends.registry import ADAPTER_CLASSES
+    return {name: BackendConfig(name=name, adapter=name, command=name)
+            for name in ADAPTER_CLASSES}
 
 
 def _parse_backends(raw: Any) -> dict[str, BackendConfig]:
@@ -212,7 +183,10 @@ def _parse_backends(raw: Any) -> dict[str, BackendConfig]:
         if not isinstance(entry, dict):
             raise ValueError(f'backends.{key} must be a mapping')
         adapter = str(entry.get('adapter') or key).strip().lower()
-        command = str(entry.get('command') or key).strip()
+        from .backends.registry import ADAPTER_CLASSES
+        if adapter not in ADAPTER_CLASSES:
+            raise ValueError(f'unsupported backend adapter {adapter!r}; available adapters: {sorted(ADAPTER_CLASSES)}')
+        command = str(entry.get('command') or adapter).strip()
         default_args = _str_list(entry.get('default_args'), f'backends.{key}.default_args')
         env = entry.get('env') or {}
         if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in env.items()):
@@ -322,6 +296,7 @@ def _parse_notifiers(raw: Any) -> list[NotifierConfig]:
                 args=expand_env_vars(args),
                 input_mode=input_mode,
                 env=expand_env_vars({str(k): str(v) for k, v in env.items()}),
+                entry_point=str(entry.get('entry_point') or '').strip() or None,
             ))
         else:
             url = expand_env_vars(str(entry.get('url') or '').strip())
@@ -337,6 +312,7 @@ def _parse_notifiers(raw: Any) -> list[NotifierConfig]:
                 timeout_seconds=timeout,
                 url=url,
                 headers=expand_env_vars({str(k): str(v) for k, v in headers.items()}),
+                entry_point=str(entry.get('entry_point') or '').strip() or None,
             ))
     return out
 
@@ -368,7 +344,10 @@ def _parse_web(raw: Any, backends: dict[str, BackendConfig]) -> WebConfig:
         presets.append(WebChatPreset(id=pid, label=label, backend=backend, args=args))
     active_raw = raw.get('active_preset')
     active_preset = str(active_raw).strip() if isinstance(active_raw, str) and active_raw.strip() else None
-    return WebConfig(chat_presets=presets, active_preset=active_preset)
+    public_url = str(raw.get('public_url') or 'http://127.0.0.1:8765').rstrip('/')
+    if not public_url.startswith(('http://', 'https://')):
+        raise ValueError('web.public_url must be an HTTP(S) URL')
+    return WebConfig(chat_presets=presets, active_preset=active_preset, public_url=public_url)
 
 
 def save_web_active_preset(config_path: Path, preset_id: str) -> None:
@@ -491,23 +470,12 @@ max_shifts_per_goal: 20
 # Choose which backend to use when a goal omits `category` (must exist in `backends` below).
 # default_backend: codex
 
-# Register the CLI backends you want ANCOR to schedule (hermes | codex | agy | dsh).
+# Register named execution routes. Codex is currently the only shipped adapter.
+# Multiple routes can use the same adapter with different models or settings.
 # backends:
 #   codex:
 #     adapter: codex
 #     command: codex
-#     default_args: []
-#   hermes:
-#     adapter: hermes
-#     command: hermes
-#     default_args: []
-#   agy:
-#     adapter: agy
-#     command: agy
-#     default_args: []
-#   dsh:
-#     adapter: dsh
-#     command: dsh
 #     default_args: []
 
 # Map semantic categories (and roles: root / judge) to backend + raw CLI args + fallbacks.
@@ -516,7 +484,7 @@ max_shifts_per_goal: 20
 #     backend: codex
 #     args: []
 #   judge:
-#     backend: agy
+#     backend: codex
 #     args: []
 #     fallbacks:
 #       - backend: codex
@@ -531,4 +499,7 @@ role_policy:
 
 # Optional notification sinks (command + args or webhook; multiple sinks fan out independently).
 notifiers: []
+# Human-accessible address for native MCP proposal review links.
+web:
+  public_url: http://127.0.0.1:8765
 '''

@@ -128,7 +128,7 @@ def test_goal_runner_launches_under_ancor_exec_with_role_and_goal_id(tmp_path):
     assert recorded == {
         'goal_id': 'g_watch',
         'ancor_role': 'goal',
-        'profile': 'ancor-exec',
+        'profile': 'execution',
         'session_id': '',
     }
 

@@ -4,7 +4,6 @@ import sqlite3
 import pytest
 
 from ancor.store import Store
-from ancor.service import Service
 from ancor.notification import NotificationOutbox
 
 
@@ -39,9 +38,8 @@ def test_creation_is_exact_confirmed_idempotent(tmp_path):
     assert store.get_change(p['id'])['confirmation_reference'] == 'confirm'
 
 
-def test_replace_retains_identity_history_and_local_task(atomic):
+def test_replace_retains_identity_and_history(atomic):
     store, rid = atomic
-    store.link_task(rid, 'running-unrelated-task')
     before = points(store, rid)[0]
     apply(store, rid, [{'op': 'replace', 'version_id': before['version_id'], 'body': 'Deliver Markdown'}])
     after = next(p for p in points(store, rid) if p['point_id'] == before['point_id'])
@@ -50,7 +48,6 @@ def test_replace_retains_identity_history_and_local_task(atomic):
     assert store.get_request(rid)['target_status'] is None
     history = store.content(rid, history=True)['fields']['outcome']
     assert next(p for p in history if p['version_id'] == before['version_id'])['invalidated_at']
-    assert store.snapshot()['task_links'] == [{'request_id': rid, 'task_id': 'running-unrelated-task'}]
 
 
 def test_stale_change_conflicts_without_partial_commit(atomic):
@@ -92,8 +89,9 @@ def test_legacy_brief_not_reinterpreted(tmp_path):
     old = store.confirm(store.create_draft('A complex ambiguous request')['id'], 'confirmed')
     assert store.content(old['id'])['legacy_brief'] == old['brief']
     assert points(store, old['id']) == []
-    apply(store, old['id'], [{'op': 'convert', 'fields': {'outcome': ['Exact confirmed result']}}])
-    assert store.content(old['id'])['mode'] == 'points'
+    with pytest.raises(ValueError, match='unknown change operation'):
+        propose(store, old['id'], [{'op': 'convert', 'fields': {'outcome': ['Exact confirmed result']}}])
+    assert store.content(old['id'])['mode'] == 'legacy'
     assert store.get_draft(old['draft_id'])['brief'] == 'A complex ambiguous request'
 
 
@@ -153,14 +151,11 @@ def evidence(store, rid):
 
 
 def verify(store, rid):
-    store.review_impact(rid, store.get_request(rid)['generation'],
-                        [{'task_id': 't', 'decision': 'unaffected', 'reason': 'still valid'}], 'All current outcomes covered')
     store.submit_acceptance(rid, json.dumps(evidence(store, rid)), generation=store.get_request(rid)['generation'])
 
 
 def test_verification_cannot_use_old_generation(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     old = evidence(store, rid)
     apply(store, rid, [{'op': 'append', 'field': 'constraint', 'body': 'Offline only'}])
     with pytest.raises(RuntimeError):
@@ -169,11 +164,8 @@ def test_verification_cannot_use_old_generation(atomic):
 
 def test_verification_rejects_unsatisfied_current_content(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     report = evidence(store, rid)
     report['coverage'][0]['satisfied'] = False
-    store.review_impact(rid, 1, [{'task_id': 't', 'decision': 'unaffected',
-                                  'reason': 'new card'}], 'All current content covered')
     with pytest.raises(ValueError, match='unsatisfied current outcomes or constraints'):
         store.submit_acceptance(rid, json.dumps(report), generation=1)
     assert store.get_request(rid)['status'] == 'active'
@@ -182,7 +174,6 @@ def test_verification_rejects_unsatisfied_current_content(atomic):
 
 def test_human_acceptance_rechecks_structured_coverage(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     verify(store, rid)
     verification = store.latest_verification(rid)
     payload = dict(verification['payload'])
@@ -199,7 +190,6 @@ def test_human_acceptance_rechecks_structured_coverage(atomic):
 
 def test_acceptance_rejects_old_verification_even_after_reverification(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     verify(store, rid)
     old = propose(store, rid, [{'op': 'accept', 'verification_id': store.latest_verification(rid)['id']}])
     apply(store, rid, [{'op': 'append', 'field': 'context', 'body': 'updated source'}])
@@ -212,7 +202,6 @@ def test_acceptance_rejects_old_verification_even_after_reverification(atomic):
 
 def test_legacy_acceptance_hook_is_also_version_bound(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     verify(store, rid)
     command = store.create_human_decision(rid, 'accept')
     apply(store, rid, [{'op': 'append', 'field': 'context', 'body': 'new'}])
@@ -223,46 +212,10 @@ def test_legacy_acceptance_hook_is_also_version_bound(atomic):
 
 def test_rework_preserves_content_generation(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     verify(store, rid)
     apply(store, rid, [{'op': 'request_changes', 'feedback': 'South region missing'}])
     req = store.get_request(rid)
     assert req['status'] == 'active' and req['generation'] == 1
-
-
-def test_native_confirmation_commits_exact_change(atomic):
-    store, rid = atomic
-    service = Service(None, store=store)
-    p = propose(store, rid, [{'op': 'append', 'field': 'advice', 'body': 'Optional approach'}])
-    args = service.change_presentation(p)['clarify_args']
-    assert service.pre_tool_call('clarify', args, session_id='s', tool_call_id='c') is None
-    q = args['questions'][0]
-    result = {'outcome': 'submitted', 'responses': [{'question': q['question'], 'choices_offered': q['choices'],
-              'status': 'answered', 'user_response': q['choices'][1]}]}
-    service.post_tool_call('clarify', args, result, session_id='s', tool_call_id='c')
-    assert store.get_change(p['id'])['committed_at'] is not None
-    assert store.content(rid)['fields']['advice'][0]['body'] == 'Optional approach'
-
-
-def test_missing_or_rejected_confirmation_does_not_commit(atomic):
-    store, rid = atomic
-    service = Service(None, store=store)
-    p = propose(store, rid, [{'op': 'title', 'title': 'Wrong'}])
-    args = service.change_presentation(p)['clarify_args']
-    service.pre_tool_call('clarify', args, session_id='s', tool_call_id='c')
-    service.post_tool_call('clarify', args, {'outcome': 'cancelled'}, session_id='s', tool_call_id='c')
-    assert store.get_request(rid)['title'] == 'Report'
-
-
-def test_legacy_note_migration_marks_missing_history(tmp_path):
-    path = tmp_path / 'db'
-    store = Store(path)
-    req = store.confirm(store.create_draft('Do work')['id'], 'yes')
-    with store._transaction() as db:
-        db.execute('INSERT INTO request_notes VALUES(?,?,?,?,?,?,NULL)', ('n', req['id'], 'only current', 4, 1, 2))
-    store = Store(path)
-    history = store.note_history(req['id'], 'n')['items']
-    assert len(history) == 1 and history[0]['revision'] == 4 and history[0]['history_missing'] == 1
 
 
 def test_concurrent_replies_cannot_silently_change_question(atomic):
@@ -274,20 +227,6 @@ def test_concurrent_replies_cannot_silently_change_question(atomic):
     with pytest.raises(RuntimeError, match='question changed'):
         store.commit_change(second['id'], 'confirm B')
     assert [r['body'] for r in store.questions(rid)[0]['replies']] == ['A']
-
-
-def test_legacy_answer_after_question_import_is_reconciled(atomic, tmp_path):
-    store, rid = atomic
-    box = NotificationOutbox(tmp_path / 'outbox', coordinator_profile='coordinator', target='test:user')
-    box.enqueue('legacy', 'question', 'Which?', actor='coordinator', request_id=rid)
-    store.sync_questions(box)
-    box.respond('legacy', 'A', 'legacy-confirmation')
-    store.sync_questions(box)
-    store.sync_questions(box)
-    q = store.questions(rid)[0]
-    assert q['state'] == 'resolved' and len(q['replies']) == 1
-    assert q['replies'][0]['body'] == 'A'
-    assert store.get_request(rid)['generation'] == 1
 
 
 def test_pause_resume_and_cancel_changes_use_existing_convergence(atomic):
@@ -321,7 +260,6 @@ def test_completion_notices_bind_each_verification_attempt(atomic, tmp_path):
     from ancor.views import completion_id
     from ancor.notification import NotificationDispatcher
     store, rid = atomic
-    store.link_task(rid, 't')
     box = NotificationOutbox(tmp_path / 'outbox', coordinator_profile='coordinator', target='test:user')
     verify(store, rid)
     first = completion_id(store.get_request(rid))

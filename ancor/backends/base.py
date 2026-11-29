@@ -12,6 +12,14 @@ from typing import Any, Literal
 RoleName = Literal['root', 'goal', 'judge', 'interactor']
 
 
+def cleanup_launch_files(paths: list[Path]) -> None:
+    for path in paths:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+
+
 @dataclass(frozen=True)
 class ChatStreamEvent:
     kind: Literal[
@@ -42,6 +50,7 @@ class BackendCapabilities:
     supports_resume: bool = True
     supports_readonly_fence: bool = False
     supports_model_telemetry: bool = False
+    supports_managed_interactor: bool = True
 
 
 @dataclass
@@ -58,6 +67,8 @@ class LaunchSpec:
     env: dict[str, str] = field(default_factory=dict)
     cwd: Path | None = None
     mcp_auto_approve: bool = False
+    # The interaction owner is independent of the CLI used to run the agent.
+    entry_point: Literal['web', 'runtime'] | None = None
 
 
 @dataclass(frozen=True)
@@ -153,22 +164,29 @@ class ExecutionBackend:
             return False, f'executable {self.command!r} not found in PATH'
         return True, resolved
 
+    def check_managed_available(self) -> tuple[bool, str]:
+        if not self.capabilities.supports_managed_interactor:
+            return False, '尚未支持会话级工具注入，可安装为原生交互入口'
+        return self.check_available()
+
     def _base_env(self, spec: LaunchSpec) -> dict[str, str]:
+        if spec.entry_point == 'web' and not self.capabilities.supports_managed_interactor:
+            raise ValueError('Backend does not support isolated tools for managed Web conversations')
         merged = dict(os.environ)
         for key in list(merged):
-            if key.startswith('HERMES_SESSION_') or key in {
-                'HERMES_UI_SESSION_ID',
-                'HERMES_BROWSER_CONTROL_PRINCIPAL',
-                'HERMES_BROWSER_CONTROL_TRANSPORT_FAMILY',
-                'HERMES_CRON_SESSION',
+            if key in {
                 'GOAL_ID',
                 'ANCOR_GOAL_ID',
                 'ANCOR_ROLE',
+                'ANCOR_ENTRY_POINT',
+                'ANCOR_LAUNCH_CWD',
             }:
                 merged.pop(key, None)
         merged.update(self.env)
         merged.update(spec.env)
         merged['ANCOR_ROLE'] = spec.role
+        if spec.entry_point:
+            merged['ANCOR_ENTRY_POINT'] = spec.entry_point
         if spec.goal_id:
             merged['GOAL_ID'] = spec.goal_id
             merged['ANCOR_GOAL_ID'] = spec.goal_id

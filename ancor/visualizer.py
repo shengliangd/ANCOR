@@ -111,7 +111,7 @@ def _format_budget_chips(budget: dict) -> str:
 
 
 def model_route_notes(goal: dict) -> list[str]:
-    """Category + actually-used models; >1 distinct models means Hermes fell back mid-run."""
+    """Category + actually-used models; >1 distinct models means the backend fell back mid-run."""
     notes = []
     if goal.get('category'):
         notes.append(f"category={goal['category']}")

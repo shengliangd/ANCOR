@@ -2,9 +2,9 @@
 
 Subcommands:
   - ``ancor core ...``     Machine-facing control plane (JSON in/out, no confirmation gate)
-  - ``ancor daemon ...``   Standalone scheduling daemon + built-in Web viewer (run / start / stop / restart / status)
+  - ``ancor daemon ...``   Standalone scheduling daemon (run / start / stop / restart / status)
   - ``ancor mcp ...``      Per-role MCP stdio server for CLI execution backends
-  - ``ancor install ...``  Install/check/uninstall Interactor skill into hermes/codex/agy/dsh
+  - ``ancor install ...``  Install/check/uninstall Interactor skill into registered CLI entries
   - ``ancor init ...``     Write a starter ~/.ancor/config.yaml
   - ``ancor doctor``       Check backends, config, store, and daemon health
 """
@@ -29,7 +29,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description='ANCOR — AI-Native Coordination Runtime (CLI-neutral multi-backend orchestrator)',
     )
     parser.add_argument('--config', default=None, help='Path to ANCOR config.yaml (default: ~/.ancor/config.yaml)')
-    parser.add_argument('--db', default=None, help='Override store_path (SQLite requirements.db)')
+    parser.add_argument('--db', default=None, help='Override store_path (SQLite requests.db)')
     sub = parser.add_subparsers(dest='command', required=True)
 
     register_core_parser(sub)
@@ -52,6 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mc = sub.add_parser('mcp', help='Run per-role MCP stdio server for execution backends')
     mc.add_argument('--role', required=True, choices=['root', 'goal', 'judge', 'interactor', 'web_interactor'])
     mc.add_argument('--goal-id', default=None)
+    mc.add_argument('--entry-point', default=None, help='Native interaction entry identity, independent of the agent backend')
     mc.add_argument('--config', dest='sub_config', default=None, help=argparse.SUPPRESS)
     mc.add_argument('--db', dest='sub_db', default=None, help=argparse.SUPPRESS)
 
@@ -60,12 +61,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ins.add_argument(
         'target',
         choices=[*sorted(TARGETS.keys()), 'all', 'list'],
-        help='Target platform (hermes, codex, agy, dsh, all, or list)',
+        help='Registered entry (' + ', '.join(sorted(TARGETS)) + '), all, or list',
     )
     ins.add_argument('--dry-run', action='store_true')
     ins.add_argument('--check', action='store_true')
     ins.add_argument('--uninstall', action='store_true')
     ins.add_argument('--source', default=None, help='Explicit path to skills/ancor directory')
+    ins.add_argument('--connect', action='store_true', help='Also register the native MCP connection')
 
     # init
     ini = sub.add_parser('init', help='Write a starter ANCOR config.yaml')
@@ -113,9 +115,11 @@ def _handle_install(args: argparse.Namespace) -> int:
         if args.check:
             results.append(check_target(name, source=src))
         elif args.uninstall:
-            results.append(uninstall_target(name, dry_run=args.dry_run))
+            results.append(uninstall_target(name, dry_run=args.dry_run, connect=args.connect))
         else:
-            results.append(install_target(name, source=src, dry_run=args.dry_run))
+            results.append(install_target(name, source=src, dry_run=args.dry_run,
+                                          config=load_config(args.config, store_path_override=args.db),
+                                          connect=args.connect))
     print(json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2))
     return 0
 
@@ -174,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(run_mcp_stdio(
             role=args.role,
             goal_id=args.goal_id,
+            entry_point=args.entry_point,
             config_path=getattr(args, 'sub_config', None) or args.config,
             store_path=getattr(args, 'sub_db', None) or args.db,
         ))

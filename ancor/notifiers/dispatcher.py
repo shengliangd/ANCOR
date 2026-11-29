@@ -41,6 +41,7 @@ def build_notifiers(configs: list[NotifierConfig]) -> list[NotificationSink]:
                 kinds=cfg.kinds,
                 timeout_seconds=cfg.timeout_seconds,
             ))
+        sinks[-1].entry_point = cfg.entry_point
     return sinks
 
 
@@ -218,6 +219,7 @@ class MultiNotificationDispatcher:
             message=notif['message'],
             request_id=notif.get('request_id'),
             task_id=notif.get('task_id'),
+            entry_point=sink.entry_point,
         )
         try:
             receipt = await asyncio.wait_for(

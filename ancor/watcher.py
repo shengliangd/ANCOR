@@ -1,15 +1,17 @@
 """Deterministic Watcher (zero LLM cost), Crash-Safe Reconciler, and Goal Runner.
 
-Replaces the legacy ``wake.due`` LLM polling loop and Hermes built-in
+Replaces the legacy ``wake.due`` LLM polling loop and backend-specific
 ``delegate_task`` with:
   - FileClusterBackend / pluggable ClusterBackend for external jobs/resources
   - GoalWatcher: polls external handles & wall-clock deadlines with zero LLM cost;
     wakes a goal session only on real state transitions (and never while paused)
   - GoalReconciler: crash-safe startup recovery for active_goals
-  - GoalRunner: launches independent persistent Hermes sessions under ancor-exec
+  - GoalRunner: launches independent persistent sessions via the backend registry
     with ANCOR_ROLE=goal and GOAL_ID=<goal_id>
 """
 from __future__ import annotations
+
+from .backends.base import cleanup_launch_files
 
 import asyncio
 from dataclasses import dataclass
@@ -391,7 +393,8 @@ def build_goal_prompt(
     """Build the structured prompt passed to an ephemeral/shift-based goal session."""
     packet = {
         'goal_id': goal['goal_id'],
-        'session_title': f"ancor-{goal['request_id']}-{goal['goal_id']}",
+        'session_title': (f"ancor-{goal['request_id']}-{goal['goal_id']}"
+                          + (f'-shift-{shift_seq}' if shift_seq is not None else '')),
         'parent_goal_id': goal['parent_goal_id'],
         'request_ref': goal['request_ref'],
         'objective': goal['objective'],
@@ -430,30 +433,18 @@ def build_goal_prompt(
     )
 
 
-def default_goal_command(profile: str, session_id: str, prompt: str, *, resume: bool,
-                         model_args=()) -> list[str]:
-    # model_args is ['-m', <category>] (+ ['--reasoning', lvl]); Hermes resolves the alias natively.
-    cmd = ['hermes', '-p', profile, '--cli', 'chat', '--yolo', '--format', 'stream-json', *model_args]
-    if resume and session_id:
-        cmd.extend(['--resume', session_id])
-    elif '\n' in prompt:
-        packet = json.loads(prompt.split('\n', 1)[1])
-        if packet.get('session_title'):
-            cmd.extend(['-c', packet['session_title'], '--create-if-missing'])
-    cmd.extend(['-q', prompt])
-    return cmd
-
-
 class GoalRunner:
-    """Launches independent persistent goal sessions via a pluggable ExecutionBackend or legacy Hermes CLI."""
+    """Launches independent persistent goal sessions via configured execution adapters or an injected test command."""
 
-    def __init__(self, goal_store: GoalStore, *, profile: str = 'ancor-exec',
-                 command_builder=None, env_builder=None, category_router=None, native_sessions=None,
+    def __init__(self, goal_store: GoalStore, *, profile: str = 'execution',
+                 command_builder=None, env_builder=None, category_router=None,
                  backend_router=None, mcp_command_builder=None, system_prompt: str = '',
                  rotation_policy: SessionRotationPolicy | None = None):
         self.goal_store = goal_store
         self.profile = profile
-        self.command_builder = command_builder or default_goal_command
+        self.command_builder = command_builder
+        if backend_router is None and command_builder is None:
+            raise ValueError("GoalRunner requires a registered backend router or explicit command builder")
         self.env_builder = env_builder
         self.category_router = category_router if category_router is not None else goal_store.category_router
         self.backend_router = backend_router
@@ -464,10 +455,6 @@ class GoalRunner:
             else (SessionRotationPolicy() if backend_router is not None else None)
         )
         self.tasks: dict[str, asyncio.Task] = {}
-        self.native_sessions = (
-            (command_builder is None and backend_router is None)
-            if native_sessions is None else native_sessions
-        )
 
     def _launch(self, goal: dict, signals: list[dict], *, resume: bool,
                 shift_seq: int | None = None, rotation_reason: str | None = None) -> list[str]:
@@ -479,11 +466,11 @@ class GoalRunner:
         )
         category = goal.get('category')
         if category and router is not None and (names is None or category not in names):
-            # Alias was removed from ancor-exec/config.yaml after spawn: fail loud via a
+            # A category was removed after spawn: fail loud via a
             # recovery-visible signal rather than silently running on another model.
             raise RuntimeError(
-                f"goal {goal['goal_id']} category {category!r} no longer exists in model_aliases "
-                'or the exec profile config is unavailable')
+                f"goal {goal['goal_id']} category {category!r} no longer exists in configured categories "
+                'or routing is unavailable')
         model_args = (router.cli_args(category, resume=resume)
                       if router is not None else (['-m', category] if category else []))
         return self.command_builder(self.profile, goal['session_id'] if resume else '', prompt,
@@ -491,18 +478,12 @@ class GoalRunner:
 
     def _child_env(self, goal: dict) -> dict:
         base = dict(self.env_builder() if self.env_builder else os.environ)
-        for key in list(base):
-            if key.startswith('HERMES_SESSION_') or key in {
-                'HERMES_UI_SESSION_ID', 'HERMES_BROWSER_CONTROL_PRINCIPAL',
-                'HERMES_BROWSER_CONTROL_TRANSPORT_FAMILY', 'HERMES_CRON_SESSION',
-            }:
-                base.pop(key, None)
+        for key in ('ANCOR_ENTRY_POINT', 'ANCOR_LAUNCH_CWD'):
+            base.pop(key, None)
         base['ANCOR_ROLE'] = 'goal'
         base['GOAL_ID'] = goal['goal_id']
         base['ANCOR_GOAL_ID'] = goal['goal_id']
         base['ANCOR_STORE_PATH'] = self.goal_store.store.path
-        from .session_identity import launch_identity
-        base['HERMES_EPHEMERAL_SYSTEM_PROMPT'] = launch_identity('goal', goal['goal_id'])
         return base
 
     def run_goal_sync(self, goal_id: str) -> int:
@@ -596,6 +577,7 @@ class GoalRunner:
         mcp_cmd = self.mcp_command_builder('goal', goal['goal_id']) if self.mcp_command_builder else []
         spec = LaunchSpec(
             role='goal',
+            entry_point='runtime',
             prompt=prompt,
             system_prompt=self.system_prompt,
             goal_id=goal['goal_id'],
@@ -637,7 +619,7 @@ class GoalRunner:
                     reused_session, rotation_reason = decide_session_reuse(goal, self.rotation_policy)
                     active_shift = self.goal_store.start_shift(
                         goal_id,
-                        backend='hermes',
+                        backend=None,
                         backend_args=[],
                         session_id=(goal['session_id'] if reused_session else ''),
                         reused_session=reused_session,
@@ -650,14 +632,21 @@ class GoalRunner:
                         shift_seq=active_shift['shift_seq'], rotation_reason=rotation_reason,
                     )
                 else:
-                    resume = bool(goal['session_id'])
-                    launch_sid = goal['session_id']
-                    cmd = self._launch(goal, signals, resume=resume)
+                    if goal.get('handoff_requested'):
+                        active_shift = self.goal_store.start_shift(
+                            goal_id, backend=None, backend_args=[], session_id='',
+                            reused_session=False, rotation_reason='agent_handoff',
+                        )
+                        launch_sid = ''
+                        cmd = self._launch(goal, signals, resume=False,
+                                           shift_seq=active_shift['shift_seq'], rotation_reason='agent_handoff')
+                    else:
+                        resume = bool(goal['session_id'])
+                        launch_sid = goal['session_id']
+                        cmd = self._launch(goal, signals, resume=resume)
                 env = self._child_env(goal)
-                if self.native_sessions:
-                    self.goal_store.prepare_native_session(goal_id, self.profile)
             spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                *cmd, env=env, stdin=asyncio.subprocess.DEVNULL,
+                *cmd, env=env, cwd=env.get('ANCOR_LAUNCH_CWD'), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 limit=8 * 1024 * 1024,
                 start_new_session=True))
@@ -704,17 +693,10 @@ class GoalRunner:
             error = f'{type(exc).__name__}: {exc}'
             raise
         finally:
-            for path in temp_files:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            cleanup_launch_files(temp_files)
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
             if proc is None or proc.returncode is not None:
-                if self.native_sessions and (interrupted or error):
-                    self.goal_store.request_execution_stop(goal_id)
-                    await asyncio.to_thread(self.goal_store.settle_stops, goal_ids=[goal_id])
                 final_goal = self.goal_store.finish_run(goal_id, signals, error=error, interrupted=interrupted)
                 if active_shift is not None:
                     outcome = (

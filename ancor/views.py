@@ -16,13 +16,8 @@ ATTENTION_PREVIEW_CHARS = 80
 EVENT_PAYLOAD_PREVIEW_CHARS = 300
 REASON_PREVIEW_CHARS = 160
 NOTE_PREVIEW_CHARS = 240
-TASK_COMMENT_LIMIT = 10
-TASK_EVENT_LIMIT = 10
-TASK_RUN_LIMIT = 5
 TRANSITION_LIMIT = 20
 DRAFT_LIMIT = 20
-WAKE_LIMIT = 50
-TERMINAL_TASK_STATUSES = {'done', 'archived', 'cancelled'}
 OPEN_NOTIFICATION_STATES = {'pending', 'sending', 'uncertain'}
 
 
@@ -56,19 +51,15 @@ def _preview_field(target, field, value, limit=DEFAULT_PREVIEW_CHARS):
 
 
 def request_exact_via(request_id):
-    return {'tool': 'ancor_get_context', 'args': {'request_id': request_id}}
-
-
-def task_exact_via(task_id):
-    return {'tool': 'ancor_board', 'args': {'action': 'show', 'task_id': task_id}}
+    return {'tool': 'ancor_request_get', 'args': {'request_id': request_id}}
 
 
 def notification_exact_via(identifier):
-    return {'tool': 'ancor_notify', 'args': {'action': 'list', 'id': identifier}}
+    return {'tool': 'ancor_notification_get', 'args': {'id': identifier}}
 
 
 def event_exact_via(event_id):
-    return {'tool': 'ancor_get_context', 'args': {'event_id': event_id}}
+    return {'tool': 'ancor_event_get', 'args': {'event_id': event_id}}
 
 
 def request_ref(request, progression=None, *, exact_via=False):
@@ -94,58 +85,6 @@ def request_ref(request, progression=None, *, exact_via=False):
             item['progression']['human_waiting'] = progression['human_waiting']
     if exact_via:
         item['exact_via'] = request_exact_via(request['id'])
-    return item
-
-
-def request_progress(request, progression=None, tasks=(), notifications=()):
-    """One compact row for the open-work progress table."""
-    progression = progression or {}
-    counts = task_counts(tasks)
-    item = {
-        'id': request['id'],
-        'title': request['title'],
-        'status': request['status'],
-        'state': progression.get('state'),
-        'reason': progression.get('reason'),
-        'tasks': {'open': counts['open'], 'total': counts['total']},
-    }
-    for key in ('generation', 'observed_generation'):
-        if key in request:
-            item[key] = request[key]
-    if request.get('target_status') is not None:
-        item['target_status'] = request['target_status']
-    waiting_on = progression.get('waiting_on')
-    if waiting_on:
-        item['waiting_on'] = waiting_on
-    human_waiting = progression.get('human_waiting')
-    if human_waiting:
-        item['human_waiting'] = human_waiting
-    open_questions = sum(
-        1 for row in notifications
-        if row.get('request_id') == request['id'] and is_open_question(row))
-    if open_questions:
-        item['open_questions'] = open_questions
-    task_by_id = {task['id']: task for task in tasks}
-    focus_ids = progression.get('task_ids') or ()
-    focus = next((task_by_id[task_id] for task_id in focus_ids
-                  if task_id in task_by_id), None)
-    if focus is None:
-        focus = next((task for task in tasks if not is_terminal_task(task)), None)
-    if focus is not None:
-        item['focus'] = {
-            'id': focus['id'],
-            'title': focus.get('title'),
-            'status': focus.get('status'),
-        }
-        blocked_reason = focus.get('blocked_reason_preview')
-        truncated = bool(focus.get('blocked_reason_truncated'))
-        if blocked_reason is None:
-            blocked_reason, truncated = preview(
-                focus.get('blocked_reason'), REASON_PREVIEW_CHARS)
-        if blocked_reason:
-            item['focus']['blocked_reason_preview'] = blocked_reason
-            if truncated:
-                item['focus']['blocked_reason_truncated'] = True
     return item
 
 
@@ -207,7 +146,7 @@ def awaiting_acceptances(requests, notifications):
 
 
 def request_detail(request, draft=None, *, include_text=True, include_audit=True):
-    """One request; model state queries omit text, dashboard details retain it."""
+    """One request; compact model queries omit text, expanded details retain it."""
     item = {
         'id': request['id'],
         'title': request['title'],
@@ -298,70 +237,6 @@ def draft_summary(draft):
     return item
 
 
-def task_ref(task, request_id=None, request_title=None, *, exact_via=False):
-    """Short native-task identity used in all lists and nested references."""
-    item = {
-        'id': task['id'],
-        'title': task.get('title'),
-        'status': task.get('status'),
-        'assignee': task.get('assignee'),
-    }
-    if request_id is not None:
-        item['request_id'] = request_id
-    if request_title is not None:
-        item['request_title'] = request_title
-    for key in ('priority', 'created_at', 'started_at', 'completed_at',
-                'last_heartbeat_at', 'block_kind', 'block_recurrences'):
-        value = task.get(key)
-        if value is not None:
-            item[key] = value
-    if task.get('archived_at') or task.get('archived'):
-        item['archived'] = True
-    _preview_field(item, 'blocked_reason', task.get('blocked_reason'),
-                   REASON_PREVIEW_CHARS)
-    _preview_field(item, 'last_failure_error', task.get('last_failure_error'),
-                   REASON_PREVIEW_CHARS)
-    if exact_via:
-        item['exact_via'] = task_exact_via(task['id'])
-    return item
-
-
-def is_terminal_task(task):
-    return (task.get('status') in TERMINAL_TASK_STATUSES
-            or bool(task.get('archived_at') or task.get('archived')))
-
-
-def select_tasks(tasks, *, include_done=False, include_archived=False):
-    """Return linked task refs for the requested terminal-state policy."""
-    selected = []
-    for task in tasks or ():
-        status = task.get('status')
-        archived = status == 'archived' or bool(task.get('archived_at') or task.get('archived'))
-        if archived and not include_archived:
-            continue
-        if status == 'done' and not include_done:
-            continue
-        if status == 'cancelled' and not include_done:
-            continue
-        selected.append(task)
-    return selected
-
-
-def task_counts(tasks):
-    """Count tasks by status, honoring archive flags on older native records."""
-    counts = {}
-    terminal = 0
-    for task in tasks or ():
-        status = ('archived' if task.get('archived_at') or task.get('archived')
-                  else task.get('status') or 'unknown')
-        counts[status] = counts.get(status, 0) + 1
-        if is_terminal_task(task):
-            terminal += 1
-    total = sum(counts.values())
-    return {'total': total, 'open': total - terminal, 'terminal': terminal,
-            'by_status': counts}
-
-
 def is_open_question(row):
     return (row.get('kind') == 'question' and row.get('answer') is None
             and row.get('closed_at') is None)
@@ -402,31 +277,6 @@ def event_counts(events):
     return counts
 
 
-def conditions_from_progression(progression):
-    """Expose host-owned stalled conditions without making them ackable events."""
-    conditions = []
-    for item in progression or ():
-        if item.get('state') != 'stalled':
-            continue
-        request_id = item.get('request_id')
-        if not request_id:
-            continue
-        conditions.append({
-            'id': 'stalled:' + request_id,
-            'kind': 'stalled',
-            'request_id': request_id,
-            'state': 'open',
-            'reason': item.get('reason'),
-            'task_ids': list(item.get('task_ids') or ()),
-            'ack_policy': 'host_owned',
-            'since': None,
-            'generation': 0,
-            'last_woken_at': None,
-            'exact_via': request_exact_via(request_id),
-        })
-    return conditions
-
-
 _ATTENTION_PRIORITY = {
     'triage': 10,
     'stale_heartbeat': 20,
@@ -440,99 +290,6 @@ _ATTENTION_PRIORITY = {
 }
 
 
-def attention_items(progression, tasks=(), notifications=(), events=(), limit=8):
-    """Small, actionable discovery list with a concrete expansion path."""
-    items = []
-    for item in progression or ():
-        if item.get('state') != 'stalled':
-            continue
-        request_id = item.get('request_id')
-        reason = item.get('reason')
-        items.append({
-            'kind': 'request',
-            'id': request_id,
-            'request_id': request_id,
-            'task_ids': list(item.get('task_ids') or ()),
-            'why_code': reason,
-            'preview': reason,
-        })
-    for event in events or ():
-        if event.get('kind') == 'host.stalled':
-            continue
-        summary = event_summary(event, exact_via=True)
-        items.append({
-            'kind': 'event',
-            'id': event['id'],
-            'event_kind': event.get('kind'),
-            'request_id': summary.get('request_id'),
-            'task_id': summary.get('task_id'),
-            'why_code': event.get('kind'),
-            'preview': preview(summary.get('payload_preview') or event.get('kind'),
-                               ATTENTION_PREVIEW_CHARS)[0],
-        })
-    for row in notifications or ():
-        if not is_open_question(row):
-            continue
-        items.append({
-            'kind': 'notification',
-            'id': row['id'],
-            'request_id': row.get('request_id'),
-            'task_id': row.get('task_id'),
-            'why_code': 'open_question',
-        })
-    seen = set()
-    unique = []
-    for item in sorted(items, key=lambda row: (
-            _ATTENTION_PRIORITY.get(row.get('why_code'), 35),
-            str(row.get('id')))):
-        key = (item['kind'], str(item.get('id')))
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(item)
-    return unique[:limit]
-
-
-def omitted_groups(tasks, notifications, *, request_id=None):
-    """Point to excluded history; counts live in the enclosing state statistics."""
-    task_rows = list(tasks or ())
-    notification_rows = list(notifications or ())
-    omitted = []
-    buckets = {'done': 0, 'archived': 0, 'cancelled': 0}
-    for task in task_rows:
-        if task.get('archived_at') or task.get('archived'):
-            buckets['archived'] += 1
-        elif task.get('status') in {'done', 'cancelled'}:
-            buckets[task['status']] += 1
-    for status in ('done', 'archived', 'cancelled'):
-        count = buckets[status]
-        if count:
-            omitted.append({
-                'kind': 'tasks', 'reason': status,
-                'query': {'tool': 'ancor_board', 'args': (
-                    {'action': 'list', 'include_archived': True}
-                    if status == 'archived' else
-                    {'action': 'list', 'status': status})},
-            })
-    closed = sum(1 for row in notification_rows if row.get('closed_at') is not None)
-    answered = sum(1 for row in notification_rows
-                   if row.get('answer') is not None and row.get('closed_at') is None)
-    if closed:
-        omitted.append({
-            'kind': 'notifications', 'reason': 'closed',
-            'query': {'tool': 'ancor_notify', 'args': {'action': 'list'}},
-        })
-    if answered:
-        omitted.append({
-            'kind': 'notifications', 'reason': 'answered',
-            'query': {'tool': 'ancor_notify', 'args': {'action': 'list'}},
-        })
-    if request_id is not None:
-        for group in omitted:
-            group['query']['args']['request_id'] = request_id
-    return omitted
-
-
 def bounded_latest(items, limit, *, id_key='id', before_id=None):
     """Return a bounded chronological slice plus the true source count."""
     rows = list(items)
@@ -543,24 +300,6 @@ def bounded_latest(items, limit, *, id_key='id', before_id=None):
     if limit < 1:
         raise ValueError('limit must be positive')
     return collection(rows[-limit:], total=total)
-
-
-def task_detail(detail, *, request_id=None, request_title=None,
-                comments_limit=TASK_COMMENT_LIMIT,
-                events_limit=TASK_EVENT_LIMIT, runs_limit=TASK_RUN_LIMIT):
-    """One exact card plus bounded history collections."""
-    task = detail['task']
-    item = task_ref(task, request_id, request_title)
-    item.update({
-        'body': task.get('body'),
-        'latest_summary': detail.get('latest_summary'),
-        'parents': list(detail.get('parents') or ()),
-        'children': list(detail.get('children') or ()),
-        'comments': bounded_latest(detail.get('comments') or (), comments_limit),
-        'events': bounded_latest(detail.get('events') or (), events_limit),
-        'runs': bounded_latest(detail.get('runs') or (), runs_limit),
-    })
-    return item
 
 
 def notification_selection(rows, limit=20):
@@ -577,30 +316,6 @@ def notification_selection(rows, limit=20):
                 break
             chosen.add(row['id'])
     return [row for row in rows if row['id'] in chosen]
-
-
-def acceptance_ref(request, tasks=(), acceptance=None):
-    """State whether exact acceptance is recorded, pending, or not yet possible."""
-    tasks = list(tasks or ())
-    done = sum(1 for task in tasks if task.get('status') in {'done', 'archived'})
-    event_kind = acceptance.get('kind') if acceptance is not None else None
-    if request.get('status') == 'accepted' or event_kind == 'request.accepted':
-        status = 'accepted'
-    elif request.get('status') == 'awaiting_acceptance':
-        status = 'awaiting_human'
-    elif event_kind == 'request.changes_requested':
-        status = 'changes_requested'
-    elif (event_kind == 'request.verified'
-          and acceptance.get('payload', {}).get('generation', 1) != request.get('generation', 1)):
-        status = 'verification_outdated'
-    elif tasks and done == len(tasks):
-        status = 'pending_verification'
-    else:
-        status = 'not_ready'
-    return {'status': status, 'tasks_done': done, 'tasks_total': len(tasks),
-            'human_acceptance_available': request.get('status') == 'awaiting_acceptance',
-            'waiting_for': ('human_decision' if status == 'awaiting_human' else
-                            'none' if status == 'accepted' else 'coordinator_verification')}
 
 
 def notification_summary(row, *, exact_via=False):
@@ -639,7 +354,7 @@ def notification_summary(row, *, exact_via=False):
 
 
 def notification_detail(row):
-    """Expose one complete notification without the transport-error key Hermes
+    """Expose one complete notification without the transport-error key a client
     interprets as a failed tool result."""
     detail = dict(row)
     if 'error' in detail:
@@ -711,54 +426,3 @@ def event_summaries(events, limit, *, exact_via=False):
                 unique.append(event)
         ordered = unique
     return [event_summary(event, exact_via=exact_via) for event in ordered]
-
-
-def host_condition_state(store_path):
-    """Read the host's private condition ledger without creating it."""
-    from pathlib import Path
-    try:
-        value = json.loads(Path(str(store_path) + '.host.json').read_text())
-    except (FileNotFoundError, OSError, TypeError, ValueError):
-        return {}
-    conditions = value.get('conditions') if isinstance(value, dict) else None
-    return conditions if isinstance(conditions, dict) else {}
-
-
-def conditions_with_state(progression, state=None):
-    """Merge stalled progression with durable host backoff metadata."""
-    state = state if isinstance(state, dict) else {}
-    conditions = conditions_from_progression(progression)
-    for condition in conditions:
-        saved = state.get(condition['id']) or {}
-        for field in ('since', 'generation', 'last_woken_at'):
-            if field in saved:
-                condition[field] = saved[field]
-    return conditions
-
-
-def progression_detail(progression, condition=None, *, retry_seconds):
-    """Keep health decisions once; task evidence and timers have their own collections."""
-    item = {key: value for key, value in progression.items()
-            if key not in {'tasks', 'tasks_truncated', 'timers'} and value is not None}
-    if condition is not None:
-        item['condition'] = {key: condition[key] for key in (
-            'id', 'ack_policy', 'since', 'generation', 'last_woken_at')
-            if condition.get(key) is not None}
-        if condition.get('last_woken_at') is not None:
-            item['condition']['retry_at'] = condition['last_woken_at'] + retry_seconds
-    return item
-
-
-def wake_summary(wake):
-    """Project one durable wake without its potentially long reason."""
-    item = {
-        'id': wake['id'],
-        'request_id': wake['request_id'],
-        'due_at': wake['due_at'],
-        'state': wake['state'],
-    }
-    _preview_field(item, 'reason', wake.get('reason'), REASON_PREVIEW_CHARS)
-    return item
-
-
-wake_ref = wake_summary

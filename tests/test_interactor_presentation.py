@@ -5,13 +5,13 @@ import re
 
 import pytest
 
-from ancor.service import Service
 from ancor.store import Store
 from test_atomic_requests import atomic, apply, points, propose, verify
 
 
 def presentation(store, proposal):
-    return Service(None, store=store).change_presentation(proposal)
+    args = store.change_presentation_args(proposal['id'])
+    return {**proposal, 'presentation': args['questions'][0]['question'], 'clarify_args': args}
 
 
 def without_formatting(text):
@@ -74,23 +74,8 @@ def test_title_change_does_not_rewrite_existing_confirmation(atomic):
     assert restarted.get_request(rid)['title'] == 'New title'
 
 
-def test_tampering_with_human_text_or_choice_is_rejected(atomic):
-    store, rid = atomic
-    p = propose(store, rid, [{'op': 'append', 'field': 'constraint', 'body': '不得外传'}])
-    service = Service(None, store=store)
-    original = service.change_presentation(p)['clarify_args']
-    changed = copy.deepcopy(original)
-    changed['questions'][0]['question'] = changed['questions'][0]['question'].replace('不得外传', '允许外传')
-    assert service.pre_tool_call('clarify', changed, session_id='s', tool_call_id='c')['action'] == 'block'
-    changed = copy.deepcopy(original)
-    changed['questions'][0]['choices'][1] = '自动确认'
-    assert service.pre_tool_call('clarify', changed, session_id='s', tool_call_id='c')['action'] == 'block'
-    assert store.get_change(p['id'])['committed_at'] is None
-
-
 def test_acceptance_names_artifacts_and_verification_without_internal_ids(atomic):
     store, rid = atomic
-    store.link_task(rid, 't')
     verify(store, rid)
     p = propose(store, rid, [{'op': 'accept', 'verification_id': store.latest_verification(rid)['id']}])
     text = presentation(store, p)['presentation']
@@ -113,23 +98,6 @@ def test_revocation_shows_exact_original_authorization(atomic):
     assert grant['id'] not in text
 
 
-def test_old_proposal_keeps_original_confirmation_protocol(atomic):
-    store, rid = atomic
-    p = propose(store, rid, [{'op': 'title', 'title': 'Legacy pending rename'}])
-    # Simulate a proposal created before readable confirmations existed.
-    with store._transaction() as db:
-        db.execute('DELETE FROM change_presentations WHERE change_id=?', (p['id'],))
-    service = Service(None, store=store)
-    args = service.change_presentation(p)['clarify_args']
-    q = args['questions'][0]
-    assert q['choices'][1] == 'Apply ANCOR change ' + p['id']
-    assert service.pre_tool_call('clarify', args, session_id='old', tool_call_id='old') is None
-    service.post_tool_call('clarify', args, {'outcome': 'submitted', 'responses': [{
-        'question': q['question'], 'choices_offered': q['choices'], 'status': 'answered', 'user_response': q['choices'][1]
-    }]}, session_id='old', tool_call_id='old')
-    assert store.get_request(rid)['title'] == 'Legacy pending rename'
-
-
 def test_creation_and_conversion_present_full_content(tmp_path):
     store = Store(tmp_path / 'db')
     p = propose(store, None, [{'op': 'create', 'title': '新报告', 'fields': {
@@ -140,10 +108,6 @@ def test_creation_and_conversion_present_full_content(tmp_path):
     assert text.index('目标') < text.index('约束') < text.index('建议') < text.index('背景')
     for label in ('目标', '约束', '建议', '背景'):
         assert text.count(f'\n{label} 1：\n\n') == 1
-    legacy = store.confirm(store.create_draft('原始正文\n  保留格式')['id'], 'legacy')
-    p = propose(store, legacy['id'], [{'op': 'convert', 'fields': {'outcome': ['新目标']}}])
-    text = presentation(store, p)['presentation']
-    assert '> 原始正文  \n>   保留格式' in text and '整理后的完整要求' in text
 
 
 def test_multiline_content_stays_separate_from_confirmation_instructions(atomic):

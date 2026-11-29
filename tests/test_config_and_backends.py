@@ -10,17 +10,14 @@ import sys
 import pytest
 
 from ancor.backends import (
-    AgyBackend,
     BackendCapabilities,
     BackendRegistry,
     BackendRouter,
     CodexBackend,
-    DshBackend,
     ExecutionBackend,
-    HermesBackend,
     LaunchSpec,
 )
-from ancor.config import load_config
+from ancor.config import default_config_yaml, load_config
 from ancor.core_api import AncorCore
 from ancor.watcher import GoalRunner
 
@@ -43,36 +40,87 @@ def _write_config(tmp_path: Path, extra_yaml: str = '') -> Path:
     cfg.write_text(
         f'''
 store_path: {db}
-default_backend: hermes
+default_backend: secondary
 backends:
-  hermes:
-    adapter: hermes
-    command: hermes
-    default_args: ["-p", "ancor-exec"]
+  secondary:
+    adapter: codex
+    command: codex
   codex:
     adapter: codex
     command: codex
 categories:
   root:
-    backend: hermes
+    backend: secondary
     args: ["-m", "root"]
   judge:
     backend: codex
     args: ["-m", "gpt-5.3-codex"]
     fallbacks:
-      - backend: hermes
+      - backend: secondary
         args: ["-m", "judge"]
   coding:
     backend: codex
     args: ["-m", "gpt-5.3-codex", "-c", "model_reasoning_effort=high"]
     fallbacks:
-      - backend: hermes
+      - backend: secondary
         args: ["-m", "coding"]
 {extra_yaml}
 ''',
         encoding='utf-8',
     )
     return cfg
+
+
+def test_only_codex_is_shipped_but_named_routes_remain_configurable(tmp_path):
+    from ancor.backends.registry import ADAPTER_CLASSES
+    from ancor.installer import TARGETS
+
+    assert set(ADAPTER_CLASSES) == set(TARGETS) == {'codex'}
+    path = tmp_path / 'config.yaml'
+    path.write_text(default_config_yaml(tmp_path / 'requests.db'))
+    config = load_config(path)
+    assert set(config.backends) == {'codex'}
+    assert config.default_backend == 'codex'
+
+    path.write_text('backends:\n  research:\n    adapter: codex\n')
+    config = load_config(path)
+    route = BackendRouter(config).resolve(role='goal')
+    assert route.backend.name == 'research'
+    assert route.backend.command == 'codex'
+
+
+@pytest.mark.parametrize('adapter', ['hermes', 'agy', 'dsh', 'unknown'])
+def test_unregistered_adapters_fail_explicitly(tmp_path, adapter):
+    path = tmp_path / 'config.yaml'
+    path.write_text(f'backends:\n  old:\n    adapter: {adapter}\n')
+    with pytest.raises(ValueError, match='unsupported backend adapter'):
+        load_config(path)
+
+
+def test_adapter_extension_needs_no_router_or_selector_changes(tmp_path, monkeypatch):
+    from ancor.backends.registry import ADAPTER_CLASSES
+    from ancor.web.chat_relay import list_harnesses
+
+    monkeypatch.setitem(ADAPTER_CLASSES, 'example', _SoftOnlyBackend)
+    path = tmp_path / 'config.yaml'
+    path.write_text(f'''store_path: {tmp_path / 'requests.db'}
+default_backend: experiment
+backends:
+  experiment:
+    adapter: example
+    command: {sys.executable}
+web:
+  chat_presets:
+    - id: experimental
+      backend: experiment
+      args: ["model-option"]
+''')
+    config = load_config(path)
+    route = BackendRouter(config).resolve(role='goal')
+    assert type(route.backend) is _SoftOnlyBackend
+    assert route.backend.name == 'experiment'
+    harnesses = list_harnesses(config)
+    assert any(h.id == 'preset:experimental' and h.backend == 'experiment' for h in harnesses)
 
 
 def test_config_loads_backends_categories_and_notifiers(tmp_path, monkeypatch):
@@ -97,11 +145,11 @@ notifiers:
     )
     cfg = load_config(cfg_path)
     assert cfg.store_path == (tmp_path / 'requests.db').resolve()
-    assert set(cfg.backends) == {'hermes', 'codex'}
+    assert set(cfg.backends) == {'secondary', 'codex'}
     assert cfg.categories['coding'].backend == 'codex'
     assert cfg.categories['coding'].args == ['-m', 'gpt-5.3-codex', '-c', 'model_reasoning_effort=high']
     assert len(cfg.categories['coding'].fallbacks) == 1
-    assert cfg.categories['coding'].fallbacks[0].backend == 'hermes'
+    assert cfg.categories['coding'].fallbacks[0].backend == 'secondary'
     assert len(cfg.notifiers) == 2
     assert cfg.notifiers[1].headers['Authorization'] == 'Bearer secret-123'
 
@@ -148,12 +196,13 @@ def test_codex_web_mcp_approval_is_scoped_and_keeps_readonly_fence(use_http, ses
         {'mcp_command': [sys.executable, '-m', 'ancor.cli.main', 'mcp', '--role', 'web_interactor']}
     )
     spec = LaunchSpec(
-        role='interactor', prompt='draft a request', session_id=session_id,
+        role='interactor', entry_point='web', prompt='draft a request', session_id=session_id,
         mcp_auto_approve=True, **transport,
     )
     cmd, _, _ = be.build_command(spec)
-    approval = 'mcp_servers.ancor.default_tools_approval_mode="approve"'
+    approval = 'mcp_servers.ancor_managed.default_tools_approval_mode="approve"'
     assert approval in cmd
+    assert 'mcp_servers.ancor.enabled=false' in cmd
     assert '--dangerously-bypass-approvals-and-sandbox' not in cmd
     if session_id is None:
         assert cmd[cmd.index('-s') + 1] == 'read-only'
@@ -162,7 +211,7 @@ def test_codex_web_mcp_approval_is_scoped_and_keeps_readonly_fence(use_http, ses
     spec.mcp_auto_approve = False
     default_cmd, _, _ = be.build_command(spec)
     assert approval not in default_cmd
-    assert not any(arg.startswith('mcp_servers.') and '.ancor.' not in arg for arg in cmd)
+    assert not any(arg.startswith('mcp_servers.') and '.ancor.' not in arg and '.ancor_managed.' not in arg for arg in cmd)
 
 
 def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monkeypatch):
@@ -173,12 +222,12 @@ def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monke
     class ProbeBackend(CodexBackend):
         def build_command(self, spec):
             cmd, env, files = super().build_command(spec)
-            assert 'mcp_servers.ancor.default_tools_approval_mode="approve"' in cmd
+            assert 'mcp_servers.ancor_managed.default_tools_approval_mode="approve"' in cmd
             assert cmd[cmd.index('-s') + 1] == 'read-only'
             assert spec.role == 'root'
             return [sys.executable, '-c', (
                 'import json,os; print(json.dumps({key:os.getenv(key) for key in '
-                '["ANCOR_ROLE","ANCOR_STORE_PATH","GOAL_ID","ANCOR_GOAL_ID"]}))'
+                '["ANCOR_ROLE","ANCOR_STORE_PATH","GOAL_ID","ANCOR_GOAL_ID","ANCOR_TEST_BACKEND_ENV"]}))'
             )], env, files
 
     cfg = load_config(_write_config(tmp_path))
@@ -186,36 +235,15 @@ def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monke
     monkeypatch.setenv('GOAL_ID', 'inherited-goal')
     monkeypatch.setenv('ANCOR_GOAL_ID', 'inherited-goal')
     monkeypatch.setattr(daemon.router, 'resolve', lambda **_: SimpleNamespace(
-        backend=ProbeBackend(name='probe', command='codex'), args=[],
+        backend=ProbeBackend(name='probe', command='codex', env={'ANCOR_TEST_BACKEND_ENV': 'configured'}), args=[],
     ))
-    result = subprocess.run(daemon._root_command('coordinate'), capture_output=True, text=True)
+    launch = daemon._root_command('coordinate')
+    result = subprocess.run(launch.command, env=launch.env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         'ANCOR_ROLE': 'root', 'ANCOR_STORE_PATH': str(cfg.store_path),
-        'GOAL_ID': None, 'ANCOR_GOAL_ID': None,
+        'GOAL_ID': None, 'ANCOR_GOAL_ID': None, 'ANCOR_TEST_BACKEND_ENV': 'configured',
     }
-
-
-def test_hermes_backend_command_and_output_parsing():
-    be = HermesBackend(name='hermes', command='hermes', default_args=['-p', 'ancor-exec'])
-    cmd, env, _ = be.build_command(LaunchSpec(
-        role='goal',
-        goal_id='g-1',
-        session_title='ancor-req1-g-1',
-        prompt='do task',
-        extra_args=['-m', 'research'],
-    ))
-    assert cmd[:5] == ['hermes', '-p', 'ancor-exec', '--cli', 'chat']
-    assert '-m' in cmd and 'research' in cmd
-    assert '-c' in cmd and 'ancor-req1-g-1' in cmd
-    assert env['ANCOR_ROLE'] == 'goal'
-    assert env['GOAL_ID'] == 'g-1'
-    assert 'HERMES_EPHEMERAL_SYSTEM_PROMPT' in env
-
-    ev1 = be.parse_output_line('Session: sess-123', is_stderr=True)
-    assert ev1 is not None and ev1.session_id == 'sess-123'
-    ev2 = be.parse_output_line(json.dumps({'type': 'system', 'session_id': 'sess-456'}))
-    assert ev2 is not None and ev2.session_id == 'sess-456'
 
 
 def test_backend_router_cooldown_fallback_and_role_policy(tmp_path):
@@ -228,10 +256,10 @@ def test_backend_router_cooldown_fallback_and_role_policy(tmp_path):
     assert r1.backend.name == 'codex'
     assert r1.fallback_used is False
 
-    # Cooldown codex -> falls back to hermes
+    # Cooldown codex -> falls back to secondary
     router.mark_backend_cooldown('codex', seconds=60.0)
     r2 = router.resolve(role='goal', category='coding')
-    assert r2.backend.name == 'hermes'
+    assert r2.backend.name == 'secondary'
     assert r2.fallback_used is True
 
     # Bound backend locks resume to codex even while codex is in cooldown
@@ -312,87 +340,6 @@ categories:
     assert refreshed['session_id'] == 'codex-thread-001'
 
 
-def test_agy_backend_command_mcp_and_parsing(tmp_path):
-    be = AgyBackend(name='agy', command='agy')
-    mcp_cmd = [sys.executable, '-m', 'ancor.cli.main', 'mcp', '--role', 'judge']
-
-    # Judge gets --mode plan --sandbox + workspace .agents/mcp_config.json
-    cmd, env, tmp_files = be.build_command(LaunchSpec(
-        role='judge',
-        prompt='verify delivery',
-        system_prompt='You are judge',
-        extra_args=['--model', 'claude-opus-4-6', '--effort', 'high'],
-        mcp_command=mcp_cmd,
-        cwd=tmp_path,
-    ))
-    assert len(tmp_files) == 1 and tmp_files[0].exists()
-    assert cmd[:3] == ['agy', '--output-format', 'stream-json']
-    assert '--mode' in cmd and cmd[cmd.index('--mode') + 1] == 'plan'
-    assert '--sandbox' in cmd
-    assert '--dangerously-skip-permissions' not in cmd
-    assert cmd[-2] == '--print'
-    mcp_obj = json.loads(tmp_files[0].read_text(encoding='utf-8'))
-    assert mcp_obj['mcpServers']['ancor']['command'] == sys.executable
-    assert env['ANCOR_ROLE'] == 'judge'
-    tmp_files[0].unlink(missing_ok=True)
-
-    # Goal gets --dangerously-skip-permissions + --resume when resuming
-    rcmd, _, rtmp = be.build_command(LaunchSpec(
-        role='goal',
-        goal_id='g-agy',
-        session_id='conv-999',
-        prompt='resume work',
-        mcp_command=mcp_cmd,
-        cwd=tmp_path,
-    ))
-    for p in rtmp:
-        p.unlink(missing_ok=True)
-    assert '--dangerously-skip-permissions' in rcmd
-    assert '--resume' in rcmd and rcmd[rcmd.index('--resume') + 1] == 'conv-999'
-    assert rcmd[-2:] == ['--print', 'resume work']
-
-    ev = be.parse_output_line(json.dumps({'event': 'init', 'conversation_id': 'conv-abc'}))
-    assert ev is not None and ev.kind == 'session' and ev.session_id == 'conv-abc'
-    ev_err = be.parse_output_line(json.dumps({'event': 'result', 'result': {'error': 'quota reached'}}))
-    assert ev_err is not None and ev_err.kind == 'error' and 'quota' in ev_err.error
-    ev2 = be.parse_output_line('Conversation: conv-stderr', is_stderr=True)
-    assert ev2 is not None and ev2.session_id == 'conv-stderr'
-
-
-def test_dsh_backend_command_patch_and_readonly_capability():
-    mcp_cmd = [sys.executable, '-m', 'ancor.cli.main', 'mcp', '--role', 'goal', '--goal-id', 'g1']
-
-    # Default dsh has supports_readonly_fence=False
-    be = DshBackend(name='dsh', command='dsh')
-    assert be.capabilities.supports_readonly_fence is False
-    cmd, env, temp_files = be.build_command(LaunchSpec(
-        role='goal',
-        goal_id='g1',
-        session_id='dsh-sess-1',
-        prompt='do work',
-        extra_args=['--max-turns', '20'],
-        mcp_command=mcp_cmd,
-    ))
-    assert cmd[:3] == ['dsh', '--profile', 'headless']
-    assert '--patch' in cmd
-    assert len(temp_files) == 1 and temp_files[0].exists()
-    patch_data = json.loads(temp_files[0].read_text(encoding='utf-8'))
-    assert patch_data['mcp_servers']['ancor']['command'] == sys.executable
-    assert '--resume' in cmd and cmd[cmd.index('--resume') + 1] == 'dsh-sess-1'
-    assert env['DSH_TELEMETRY_DISABLED'] == '1'
-    temp_files[0].unlink(missing_ok=True)
-
-    # With readonly_profile configured, supports_readonly_fence becomes True
-    be_ro = DshBackend(name='dsh', command='dsh', extra={'readonly_profile': 'headless-ro'})
-    assert be_ro.capabilities.supports_readonly_fence is True
-    ro_cmd, _, ro_tmp = be_ro.build_command(LaunchSpec(role='judge', prompt='audit'))
-    assert ro_cmd[:3] == ['dsh', '--profile', 'headless-ro']
-    assert ro_tmp == []
-
-    ev = be.parse_output_line(json.dumps({'session_id': 'dsh-42'}))
-    assert ev is not None and ev.kind == 'session' and ev.session_id == 'dsh-42'
-
-
 def test_daemon_hot_reloads_valid_config_and_survives_invalid_config(tmp_path):
     import os
     from ancor.daemon import AncorDaemon
@@ -411,22 +358,22 @@ def test_daemon_hot_reloads_valid_config_and_survives_invalid_config(tmp_path):
     assert daemon.last_config_error is not None
     assert daemon.router.resolve(role='goal', category='coding').backend.name == 'codex'
 
-    # Write updated valid config (coding -> hermes, max_compactions_per_session -> 4)
+    # Write updated valid config (coding -> secondary, max_compactions_per_session -> 4)
     cfg_path.write_text(
         f'''
 store_path: {tmp_path / 'requests.db'}
-default_backend: hermes
+default_backend: secondary
 max_compactions_per_session: 4
 backends:
-  hermes:
-    adapter: hermes
-    command: hermes
+  secondary:
+    adapter: codex
+    command: codex
   codex:
     adapter: codex
     command: codex
 categories:
   coding:
-    backend: hermes
+    backend: secondary
     args: ["-m", "coding-v2"]
 ''',
         encoding='utf-8',
@@ -435,7 +382,7 @@ categories:
     assert daemon.reload_config_if_changed() is True
     assert daemon.last_config_error is None
     route = daemon.router.resolve(role='goal', category='coding')
-    assert route.backend.name == 'hermes' and route.args == ['-m', 'coding-v2']
+    assert route.backend.name == 'secondary' and route.args == ['-m', 'coding-v2']
     assert daemon.runner.rotation_policy.max_compactions_per_session == 4
 
 

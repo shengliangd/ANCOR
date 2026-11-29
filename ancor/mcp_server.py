@@ -1,6 +1,6 @@
 """Per-role MCP stdio server exposing ANCOR's native tool surface to any CLI backend.
 
-Launched by ExecutionBackend adapters (e.g. Codex, Hermes, AGY, DSH) as:
+Launched by ExecutionBackend adapters (currently Codex) as:
     ancor mcp --role <root|goal|judge|interactor> [--goal-id <id>] [--config <path>]
 
 Role and goal_id are frozen at process launch so the model cannot escalate privileges
@@ -28,6 +28,7 @@ def build_role_tools(
     *,
     role: str,
     goal_id: str | None = None,
+    entry_point: str | None = None,
 ) -> tuple[dict[str, tuple[str, dict, list[str]]], dict[str, Any]]:
     """Build (definitions, handlers) for a single frozen ANCOR role using tool_surface.py."""
     if role not in {'root', 'goal', 'judge', 'interactor', 'web_interactor'}:
@@ -36,6 +37,11 @@ def build_role_tools(
         raise ValueError('goal_id is required when role="goal"')
 
     is_web_interactor = role == 'web_interactor'
+    if entry_point and ((role == 'web_interactor' and entry_point != 'web')
+                        or (role != 'web_interactor' and entry_point == 'web')
+                        or role not in {'interactor', 'web_interactor'}):
+        raise ValueError('interaction entry does not match the frozen MCP role')
+    entry_name = 'web' if is_web_interactor else (entry_point or 'native')
     surface_role = 'interactor' if is_web_interactor else role
     caller_id = 'root' if role == 'root' else (goal_id or '')
 
@@ -103,34 +109,29 @@ def build_role_tools(
                 input_text=args['input'],
                 base=args.get('base'),
                 actor='web-interactor' if is_web_interactor else 'interactor',
-                source_kind='web_interactor' if is_web_interactor else 'core_api',
+                source_kind='web_interactor' if is_web_interactor else 'native_interactor',
+                entry_point=entry_name,
             )
-            if is_web_interactor:
-                return {
-                    'status': 'awaiting_web_confirmation',
-                    'change_id': proposal['id'],
-                    'request_id': proposal['request_id'],
-                    'proposal': proposal,
-                    'message': 'Proposal created and displayed in the Web UI. Wait for the user to confirm and anchor it.',
-                }
-            return proposal
+            return _proposal_result(proposal)
         raise ValueError(f'unknown change action {action!r}')
 
-    def _propose_web_change(request_id: str, operations: list[dict], input_text: str) -> dict:
-        proposal = core.change_propose(
-            request_id=request_id,
-            operations=operations,
-            input_text=input_text,
-            actor='web-interactor',
-            source_kind='web_interactor',
-        )
+    def _proposal_result(proposal):
         return {
-            'status': 'awaiting_web_confirmation',
-            'change_id': proposal['id'],
-            'request_id': proposal['request_id'],
+            'status': 'awaiting_web_confirmation' if is_web_interactor else 'awaiting_confirmation',
+            'entry_point': entry_name,
+            'change_id': proposal['id'], 'request_id': proposal['request_id'],
             'proposal': proposal,
-            'message': 'Proposal created and displayed in the Web UI. Wait for the user to confirm and anchor it.',
+            'confirmation': {'entry_point': 'web', 'url': core.config.web.public_url + '/', 'change_id': proposal['id']},
+            'message': 'Proposal saved. The human must review and confirm it in ANCOR Web; do not commit it yourself.',
         }
+
+    def _propose_change(request_id, operations, input_text):
+        return _proposal_result(core.change_propose(
+            request_id=request_id, operations=operations, input_text=input_text,
+            actor='web-interactor' if is_web_interactor else 'interactor',
+            source_kind='web_interactor' if is_web_interactor else 'native_interactor',
+            entry_point=entry_name,
+        ))
 
     def _request(args):
         action = args['action']
@@ -140,51 +141,23 @@ def build_role_tools(
             return core.request_advance(args['request_id'])
         if surface_role != 'interactor':
             raise PermissionError('interactor role required')
-        if action == 'pause':
-            if is_web_interactor:
-                return _propose_web_change(args['request_id'], [{'op': 'pause', 'reason': args['reason']}], args['reason'])
-            return core.request_pause(args['request_id'], reason=args['reason'], actor='interactor')
-        if action == 'resume':
-            if is_web_interactor:
-                return _propose_web_change(args['request_id'], [{'op': 'resume', 'reason': args['reason']}], args['reason'])
-            return core.request_resume(args['request_id'], reason=args['reason'], actor='interactor')
+        if action in {'pause', 'resume'}:
+            return _propose_change(args['request_id'], [{'op': action, 'reason': args['reason']}], args['reason'])
         if action == 'cancel':
             reason = args.get('reason') or 'cancelled'
-            if is_web_interactor:
-                proposals = [
-                    _propose_web_change(rid, [{'op': 'cancel', 'reason': reason}], reason)
-                    for rid in args['request_ids']
-                ]
-                return {
-                    'status': 'awaiting_web_confirmation',
-                    'proposals': proposals,
-                    'change_ids': [p['change_id'] for p in proposals],
-                    'message': 'Cancellation proposal(s) created in the Web UI. Wait for explicit user confirmation.',
-                }
-            results = [
-                core.request_cancel(rid, reason=reason, actor='interactor')
-                for rid in args['request_ids']
-            ]
-            return {'cancelled': results}
+            proposals = [_propose_change(rid, [{'op': 'cancel', 'reason': reason}], reason)
+                         for rid in args['request_ids']]
+            return {
+                'status': 'awaiting_web_confirmation' if is_web_interactor else 'awaiting_confirmation',
+                'proposals': proposals, 'change_ids': [p['change_id'] for p in proposals],
+            }
         if action == 'accept':
-            if is_web_interactor:
-                verification = core.store.latest_verification(args['request_id'])
-                if verification is None:
-                    raise ValueError('verification required before acceptance')
-                return _propose_web_change(
-                    args['request_id'],
-                    [{'op': 'accept', 'verification_id': verification['id']}],
-                    'accept',
-                )
-            return core.request_accept(args['request_id'], actor='interactor')
+            verification = core.store.latest_verification(args['request_id'])
+            if verification is None:
+                raise ValueError('verification required before acceptance')
+            return _propose_change(args['request_id'], [{'op': 'accept', 'verification_id': verification['id']}], 'accept')
         if action == 'request_changes':
-            if is_web_interactor:
-                return _propose_web_change(
-                    args['request_id'],
-                    [{'op': 'request_changes', 'feedback': args['feedback']}],
-                    args['feedback'],
-                )
-            return core.request_changes(args['request_id'], feedback=args['feedback'], actor='interactor')
+            return _propose_change(args['request_id'], [{'op': 'request_changes', 'feedback': args['feedback']}], args['feedback'])
         raise ValueError(f'unknown request action {action!r}')
 
     def _notify(args):
@@ -209,23 +182,13 @@ def build_role_tools(
         if action == 'respond':
             if surface_role != 'interactor':
                 raise PermissionError('interactor role required')
-            if is_web_interactor:
-                try:
-                    q = core.question_get(args['id'])
-                except KeyError:
-                    q = None
-                if q is not None and q.get('state') == 'open':
-                    return _propose_web_change(
-                        q['request_id'],
-                        [{'op': 'reply', 'question_id': q['id'], 'revision': q['revision'], 'body': args['answer']}],
-                        args['answer'],
-                    )
-                return {
-                    'status': 'awaiting_web_confirmation',
-                    'notification_proposal': {'id': args['id'], 'answer': args['answer']},
-                    'message': 'Drafted notification response; user must confirm in the Web UI before sending.',
-                }
-            return core.notification_respond(args['id'], answer=args['answer'], actor='interactor')
+            question = core.question_get(args['id'])
+            if question.get('state') != 'open':
+                raise ValueError('question is not open')
+            return _propose_change(question['request_id'], [{
+                'op': 'reply', 'question_id': question['id'],
+                'revision': question['revision'], 'body': args['answer'],
+            }], args['answer'])
         raise ValueError(f'unknown notification action {action!r}')
 
     def _note(args):
@@ -263,6 +226,16 @@ def build_role_tools(
             detail=args.get('detail'),
         )
 
+    def _signal(args):
+        proposal = core.store.propose_signal(args['text'], 'entry:' + entry_name)
+        path = '/review/signals/' + proposal['id']
+        return {
+            'status': 'awaiting_web_confirmation' if is_web_interactor else 'awaiting_confirmation',
+            'signal_proposal': proposal,
+            'confirmation': {'entry_point': 'web', 'url': path if is_web_interactor else core.config.web.public_url + path},
+            'message': 'Open the review URL and let the human confirm this signal. It has not been sent.',
+        }
+
     methods = {
         'get_context': _get_context,
         'visualize': lambda args: core.visualize(request_id=args.get('request_id'), output_path=args.get('output_path')),
@@ -272,13 +245,7 @@ def build_role_tools(
         'question': _question,
         'change': _change,
         'request': _request,
-        'signal': (
-            (lambda args: {
-                'status': 'awaiting_web_confirmation',
-                'signal_proposal': core.store.propose_signal(args['text'], 'web-interactor'),
-                'message': 'Signal proposal created; wait for explicit user confirmation in the Web UI.',
-            }) if is_web_interactor else (lambda args: core.signal_send(args['text'], actor=role))
-        ),
+        'signal': _signal,
         'goal_list': lambda args: core.goal_list(
             request_id=args.get('request_id'),
             parent_goal_id=args.get('parent_goal_id'),
@@ -377,55 +344,6 @@ def build_role_tools(
             [],
         )
         handlers['cluster_status'] = methods['cluster_status']
-
-    # Shift-based ephemeral execution schemas for goal role (handoff + checklist on wait & handoff).
-    if role == 'goal':
-        handoff_schema = {
-            'type': 'object',
-            'description': 'Bounded (<= 3KB) shift handoff ledger entry for the next fresh session.',
-            'properties': {
-                'verified_progress': {
-                    'oneOf': [
-                        {'type': 'string', 'minLength': 1},
-                        {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
-                    ]
-                },
-                'dead_ends': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
-                'next_step': {'type': 'string', 'minLength': 1},
-                'artifact_refs': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
-            },
-            'required': ['verified_progress', 'next_step'],
-            'additionalProperties': False,
-        }
-        checklist_schema = {
-            'type': 'array',
-            'items': {
-                'type': 'object',
-                'properties': {
-                    'id': {'type': 'string', 'minLength': 1},
-                    'item': {'type': 'string', 'minLength': 1},
-                    'status': {'type': 'string', 'enum': ['pending', 'in_progress', 'done', 'skipped']},
-                    'verify_hint': {'type': 'string'},
-                    'evidence': {'type': 'string'},
-                },
-                'required': ['id', 'item', 'status'],
-                'additionalProperties': False,
-            },
-        }
-        if 'ancor_goal_wait' in definitions:
-            w_desc, w_props, w_req = definitions['ancor_goal_wait']
-            definitions['ancor_goal_wait'] = (
-                w_desc + ' Optionally persist handoff and checklist atomically in the same transaction.',
-                {**w_props, 'handoff': handoff_schema, 'checklist': checklist_schema},
-                w_req,
-            )
-        definitions['ancor_goal_handoff'] = (
-            'Persist a concise shift handoff (<= 3KB) and optional checklist, discard the current session_id, '
-            'and schedule a fresh shift to prevent context rot. End this turn immediately after calling.',
-            {'handoff': handoff_schema, 'checklist': checklist_schema},
-            ['handoff'],
-        )
-        handlers['goal_handoff'] = methods['goal_handoff']
 
     # Cross-backend ANCOR Memory tools (role-scoped read/write; judge is read-only & cannot see episodes).
     definitions['ancor_memory_index'] = (
@@ -537,6 +455,7 @@ def create_mcp_server(
     *,
     role: str,
     goal_id: str | None = None,
+    entry_point: str | None = None,
     config: AncorConfig | None = None,
     core: AncorCore | None = None,
 ):
@@ -544,7 +463,7 @@ def create_mcp_server(
     from mcp import types
 
     ancor_core = core or AncorCore(config or load_config())
-    definitions, handlers = build_role_tools(ancor_core, role=role, goal_id=goal_id)
+    definitions, handlers = build_role_tools(ancor_core, role=role, goal_id=goal_id, entry_point=entry_point)
 
     def _build_tool_list() -> list[types.Tool]:
         tools = []
@@ -619,13 +538,14 @@ async def run_mcp_stdio(
     *,
     role: str,
     goal_id: str | None = None,
+    entry_point: str | None = None,
     config_path: str | Path | None = None,
     store_path: str | Path | None = None,
 ) -> None:
     from mcp.server.stdio import stdio_server
 
     cfg = load_config(config_path, store_path_override=store_path)
-    server = create_mcp_server(role=role, goal_id=goal_id or os.environ.get('GOAL_ID'), config=cfg)
+    server = create_mcp_server(role=role, goal_id=goal_id or os.environ.get('GOAL_ID'), config=cfg, entry_point=entry_point)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,

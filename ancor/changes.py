@@ -1,7 +1,7 @@
 """Versioned points and transactional changes, independent of transport and prompts.
 
 The requests row is a current projection; versions and committed changes are
-retained. Legacy briefs remain authoritative until an explicitly confirmed convert.
+retained. Human-authored request content is never rewritten during initialization.
 """
 import json
 import time
@@ -25,15 +25,6 @@ def envelope(items, total=None):
 
 class Changes:
     def _init_changes(self, db):
-        self._ensure_columns(db, 'requests', {
-            'content_mode': "TEXT NOT NULL DEFAULT 'legacy'",
-            'generation': 'INTEGER NOT NULL DEFAULT 1',
-            'title_version': 'INTEGER NOT NULL DEFAULT 1',
-            'control_version': 'INTEGER NOT NULL DEFAULT 1',
-            'notes_version': 'INTEGER NOT NULL DEFAULT 0',
-            'observed_generation': 'INTEGER NOT NULL DEFAULT 0',
-            'verification_id': 'INTEGER',
-        })
         db.executescript('''
             CREATE TABLE IF NOT EXISTS changes (
                 id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
@@ -68,31 +59,15 @@ class Changes:
                 id TEXT PRIMARY KEY, request_id TEXT NOT NULL, action TEXT NOT NULL,
                 target TEXT NOT NULL, scope TEXT NOT NULL, change_id TEXT NOT NULL,
                 created_at REAL NOT NULL, revoked_change_id TEXT);
-            CREATE TABLE IF NOT EXISTS task_basis (
-                request_id TEXT NOT NULL, task_id TEXT NOT NULL,
-                generation INTEGER NOT NULL, point_versions TEXT NOT NULL,
-                PRIMARY KEY(request_id, task_id));
-            CREATE TABLE IF NOT EXISTS impact_reviews (
-                request_id TEXT NOT NULL, generation INTEGER NOT NULL,
-                task_id TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL,
-                state TEXT NOT NULL, updated_at REAL NOT NULL,
-                PRIMARY KEY(request_id, generation, task_id));
-            CREATE TABLE IF NOT EXISTS coverage_reviews (
-                request_id TEXT NOT NULL, generation INTEGER NOT NULL,
-                reason TEXT NOT NULL, PRIMARY KEY(request_id, generation));
             CREATE TABLE IF NOT EXISTS command_bindings (
                 command_id TEXT PRIMARY KEY, generation INTEGER NOT NULL,
                 verification_id INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS note_versions (
                 id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
                 created_at INTEGER NOT NULL, deleted_at INTEGER,
-                actor TEXT NOT NULL, history_missing INTEGER NOT NULL DEFAULT 0,
+                actor TEXT NOT NULL,
                 PRIMARY KEY(id, revision));
         ''')
-        # Only extant note bodies can be recovered from pre-versioning databases.
-        db.execute('''INSERT OR IGNORE INTO note_versions
-            SELECT id,revision,body,updated_at,deleted_at,'legacy_import',1
-            FROM request_notes''')
 
     def _points(self, db, rid, history=False):
         query = 'SELECT * FROM point_versions WHERE request_id=?'
@@ -152,12 +127,12 @@ class Changes:
             raise ValueError('source object and nonempty operations required')
         if len(operations) > 200:
             raise ValueError('at most 200 operations per change')
-        allowed = POINT_OPS | CONTROL_OPS | {'create', 'convert', 'title', 'reply', 'resolve_question'}
+        allowed = POINT_OPS | CONTROL_OPS | {'create', 'title', 'reply', 'resolve_question'}
         for op in operations:
             if not isinstance(op, dict) or op.get('op') not in allowed:
                 raise ValueError('unknown change operation')
         shapes = {
-            'create': ({'title', 'fields'}, set()), 'convert': ({'fields'}, set()),
+            'create': ({'title', 'fields'}, set()),
             'append': ({'field', 'body'}, set()), 'replace': ({'version_id', 'body'}, {'field'}),
             'invalidate': ({'version_id'}, set()), 'title': ({'title'}, set()),
             'reply': ({'question_id', 'revision', 'body'}, set()),
@@ -176,7 +151,7 @@ class Changes:
         lifecycle = [op for op in operations if op['op'] in {'pause', 'resume', 'cancel', 'accept', 'request_changes'}]
         if len(lifecycle) > 1:
             raise ValueError('at most one lifecycle action per change')
-        if any(op['op'] == 'accept' for op in operations) and any(op['op'] in POINT_OPS | {'convert'} for op in operations):
+        if any(op['op'] == 'accept' for op in operations) and any(op['op'] in POINT_OPS for op in operations):
             raise ValueError('cannot accept and change requests together')
         cid = uuid4().hex
         creating = operations[0]['op'] == 'create'
@@ -210,7 +185,7 @@ class Changes:
         touched = set()
         for op in ops:
             kind = op['op']
-            if kind in POINT_OPS or kind == 'convert':
+            if kind in POINT_OPS:
                 touched.update(('generation', 'control_version'))
             elif kind == 'title':
                 touched.update(('title_version', 'control_version'))
@@ -265,15 +240,9 @@ class Changes:
                 if not creating or index != 0:
                     raise ValueError('create must be the first operation on a new request')
                 self._append_fields(db, rid, op.get('fields', {}), cid, actor, now)
-            elif kind == 'convert':
-                if req['content_mode'] != 'legacy' or content_changed:
-                    raise ValueError('convert requires a legacy request')
-                self._append_fields(db, rid, op['fields'], cid, actor, now)
-                db.execute("UPDATE requests SET content_mode='points' WHERE id=?", (rid,))
-                content_changed = True
             elif kind in POINT_OPS:
                 if self._get(db, 'requests', rid)['content_mode'] != 'points':
-                    raise ValueError('convert legacy brief before editing points')
+                    raise ValueError('point edits require a structured request')
                 if kind == 'append':
                     self._append_point(db, rid, op['field'], op['body'], cid, actor, now)
                 else:
@@ -435,80 +404,9 @@ class Changes:
                                                          'reason': reason, 'actor': actor}, acknowledged=True)
             return self._get(db, 'questions', qid)
 
-    def bind_task(self, rid, tid, generation, versions):
-        with self._transaction() as db:
-            req = self._get(db, 'requests', rid)
-            if generation != req['generation'] or not isinstance(versions, list):
-                raise RuntimeError('task basis must use current generation')
-            if not db.execute('SELECT 1 FROM task_links WHERE request_id=? AND task_id=?', (rid, tid)).fetchone():
-                raise ValueError('task must be linked')
-            active = {p['version_id'] for p in self._points(db, rid)}
-            if not set(versions) <= active or (req['content_mode'] == 'points' and not versions):
-                raise ValueError('task basis requires current point versions')
-            db.execute('INSERT OR REPLACE INTO task_basis VALUES(?,?,?,?)', (rid, tid, generation, encode(versions)))
 
-    def coordination(self, rid):
-        with self._transaction() as db:
-            req = self._get(db, 'requests', rid)
-            reviews = [dict(r) for r in db.execute('SELECT * FROM impact_reviews WHERE request_id=? '
-                       'AND generation=? ORDER BY task_id', (rid, req['generation']))]
-            basis = [dict(r) for r in db.execute('SELECT * FROM task_basis WHERE request_id=?', (rid,))]
-            for row in basis:
-                row['point_versions'] = json.loads(row['point_versions'])
-            changes = []
-            for row in db.execute('SELECT id,result,operations FROM changes WHERE request_id=? AND committed_at IS NOT NULL ORDER BY committed_at', (rid,)):
-                result = json.loads(row['result'])
-                if result.get('content_changed') and result.get('generation', 0) > req['observed_generation']:
-                    changes.append({'change_id': row['id'], 'generation': result['generation'],
-                                    'operations': [{'op': op['op'], **{k: op[k] for k in ('version_id', 'field') if k in op}}
-                                                   for op in json.loads(row['operations'])]})
-            return {'changes': envelope(changes[:50], len(changes)),
-                    'generation': req['generation'], 'observed_generation': req['observed_generation'],
-                    'needs_review': req['observed_generation'] != req['generation'],
-                    'reviews': reviews, 'task_basis': basis}
-
-    def review_impact(self, rid, generation, decisions, coverage_reason):
-        self._text(coverage_reason)
-        with self._transaction() as db:
-            req = self._get(db, 'requests', rid)
-            if generation != req['generation'] or req['status'] != 'active' or req['target_status']:
-                raise RuntimeError('review requires current stable active generation')
-            linked = {r[0] for r in db.execute('SELECT task_id FROM task_links WHERE request_id=?', (rid,))}
-            if not isinstance(decisions, list) or {d['task_id'] for d in decisions} != linked or len(decisions) != len(linked):
-                raise ValueError('review must cover every linked task, including completed work')
-            for d in decisions:
-                if d['decision'] not in {'unaffected', 'reverify', 'revise', 'retire'}:
-                    raise ValueError('invalid impact decision')
-                self._text(d['reason'])
-                old = db.execute('SELECT * FROM impact_reviews WHERE request_id=? AND generation=? AND task_id=?',
-                                 (rid, generation, d['task_id'])).fetchone()
-                state = 'applied' if d['decision'] == 'unaffected' else 'pending'
-                if old and old['decision'] == d['decision'] and old['reason'] == d['reason']:
-                    state = old['state']
-                db.execute('INSERT OR REPLACE INTO impact_reviews VALUES(?,?,?,?,?,?,?)',
-                           (rid, generation, d['task_id'], d['decision'], d['reason'], state, time.time()))
-            db.execute('INSERT OR REPLACE INTO coverage_reviews VALUES(?,?,?)', (rid, generation, coverage_reason))
-            db.execute('UPDATE requests SET observed_generation=? WHERE id=?', (generation, rid))
-        return self.coordination(rid)
-
-    def finish_impact(self, rid, generation, tid, evidence=None):
-        with self._transaction() as db:
-            req = self._get(db, 'requests', rid)
-            if generation != req['generation']:
-                raise RuntimeError('stale impact review')
-            previous = db.execute('SELECT state FROM impact_reviews WHERE request_id=? AND generation=? AND task_id=?',
-                                  (rid, generation, tid)).fetchone()
-            if previous and previous['state'] == 'applied':
-                return
-            cursor = db.execute("UPDATE impact_reviews SET state='applied',updated_at=? WHERE request_id=? "
-                                'AND generation=? AND task_id=?', (time.time(), rid, generation, tid))
-            if not cursor.rowcount:
-                raise KeyError(tid)
-            self._add_event(db, 'task.impact_applied', {'request_id': rid, 'generation': generation,
-                'task_id': tid, 'evidence': evidence}, acknowledged=True)
-
-    def _note_history(self, db, note, actor='ancor-coordinator'):
-        db.execute('INSERT INTO note_versions VALUES(?,?,?,?,?,?,0)',
+    def _note_history(self, db, note, actor='root'):
+        db.execute('INSERT INTO note_versions VALUES(?,?,?,?,?,?)',
                    (note['id'], note['revision'], note['body'], note['updated_at'], note['deleted_at'], actor))
         req = self._get(db, 'requests', note['request_id'])
         cid = uuid4().hex
@@ -545,35 +443,11 @@ class Changes:
             raise ValueError('verification has unsatisfied current outcomes or constraints: ' + labels)
 
     def sync_questions(self, box):
-        """Recover legacy questions and bridge durable delivery intents idempotently.
+        """Bridge current question delivery intents idempotently.
 
         Transport writes are outside the business transaction. Repeating enqueue
         with the same ID is safe after a crash before marking an intent forwarded.
         """
-        for row in box.list():
-            if row['kind'] != 'question' or not row.get('request_id'):
-                continue
-            with self._transaction() as db:
-                if not db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone():
-                    continue
-                exists = db.execute('SELECT * FROM questions WHERE id=?', (row['id'],)).fetchone()
-                if exists and exists['created_by'] == 'legacy_import':
-                    state = 'resolved' if row.get('answer') is not None else 'withdrawn' if row.get('closed_at') else exists['state']
-                    if state != exists['state']:
-                        db.execute('UPDATE questions SET state=?,revision=revision+1,closed_reason=? WHERE id=?',
-                                   (state, row.get('close_reason'), row['id']))
-                        if row.get('answer') is not None:
-                            db.execute('INSERT INTO question_replies VALUES(?,?,?,?,?)',
-                                       (uuid4().hex, row['id'], 'legacy:' + row['id'], row['answer'], time.time()))
-                if not exists:
-                    state = 'resolved' if row.get('answer') is not None else 'withdrawn' if row.get('closed_at') else 'open'
-                    db.execute('INSERT INTO questions VALUES(?,?,?,?,?,?,?,1,?,?,NULL,?)',
-                               (row['id'], row['request_id'], row.get('task_id'), row['message'],
-                                'Imported legacy notification; answer remains historical input.', '[]', state,
-                                row.get('queued_at') or time.time(), 'legacy_import', row.get('close_reason')))
-                    if row.get('answer') is not None:
-                        db.execute('INSERT INTO question_replies VALUES(?,?,?,?,?)',
-                                   (uuid4().hex, row['id'], 'legacy:' + row['id'], row['answer'], time.time()))
         with self._transaction() as db:
             pending = [dict(row) for row in db.execute('SELECT q.* FROM questions q JOIN question_delivery d '
                        'ON q.id=d.question_id WHERE d.forwarded=0')]
@@ -593,6 +467,12 @@ class Changes:
             row = rows.get(question['id'])
             if not row:
                 continue
+            if question.get('replies') and row.get('answer') is None:
+                reply = question['replies'][-1]
+                change = self.get_change(reply['change_id'])
+                if change.get('committed_at'):
+                    box.respond(question['id'], reply['body'], change['confirmation_reference'])
+                    row = box.get(question['id'])
             if question['state'] != 'open' and row.get('answer') is None and not row.get('closed_at'):
                 box.close_question(question['id'], closed_by='request_store',
                                    reason=question.get('closed_reason') or 'question_' + question['state'])

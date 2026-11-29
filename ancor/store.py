@@ -1,4 +1,4 @@
-"""Durable requests, separate from the native task board.
+"""Durable requests, confirmation records and execution events.
 
 Confirmation references are integration-supplied audit references, not proof
 of human consent. Returned dictionaries are detached copies, never live state.
@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .views import TITLE_MAX_CHARS
 from .changes import Changes
+from .schema import require_columns
 
 
 STABLE_STATUSES = frozenset({'active', 'paused'})
@@ -24,9 +25,16 @@ class Store(Changes):
     def __init__(self, path):
         self.path = str(path)
         with self._transaction() as db:
-            from .legacy import has_legacy_schema
-            if has_legacy_schema(db):
-                raise RuntimeError('Legacy ANCOR store: migrate an offline copy with python -m ancor.migrate_requests before opening this version')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirements'").fetchone():
+                raise RuntimeError('Unsupported ANCOR schema; automatic migration is not supported')
+            require_columns(db, 'drafts', ('title', 'summary'))
+            require_columns(db, 'requests', (
+                'title', 'target_status', 'content_mode', 'generation', 'title_version',
+                'control_version', 'notes_version', 'observed_generation', 'verification_id',
+            ))
+            require_columns(db, 'note_versions', (
+                'id', 'revision', 'body', 'created_at', 'deleted_at', 'actor',
+            ), exact=True)
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS drafts (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, brief TEXT NOT NULL,
@@ -43,10 +51,14 @@ class Store(Changes):
                     title TEXT NOT NULL,
                     brief TEXT NOT NULL,
                     replacement_of TEXT, confirmation_reference TEXT NOT NULL,
-                    status TEXT NOT NULL, target_status TEXT);
-                CREATE TABLE IF NOT EXISTS task_links (
-                    request_id TEXT NOT NULL, task_id TEXT NOT NULL,
-                    PRIMARY KEY (request_id, task_id));
+                    status TEXT NOT NULL, target_status TEXT,
+                    content_mode TEXT NOT NULL DEFAULT 'legacy',
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    title_version INTEGER NOT NULL DEFAULT 1,
+                    control_version INTEGER NOT NULL DEFAULT 1,
+                    notes_version INTEGER NOT NULL DEFAULT 0,
+                    observed_generation INTEGER NOT NULL DEFAULT 0,
+                    verification_id INTEGER);
                 CREATE TABLE IF NOT EXISTS request_notes (
                     id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
                     body TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
@@ -62,91 +74,10 @@ class Store(Changes):
                     payload TEXT NOT NULL, source_key TEXT UNIQUE,
                     acknowledged INTEGER NOT NULL DEFAULT 0);
             ''')
-            duplicates = db.execute(
-                'SELECT task_id FROM task_links GROUP BY task_id HAVING COUNT(*) > 1').fetchall()
-            if duplicates:
-                raise ValueError('task ownership conflict: repair duplicate associations before opening store: '
-                                 + ', '.join(row['task_id'] for row in duplicates))
-            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS task_links_owner ON task_links(task_id)')
-            self._require_title_columns(db)
-            self._ensure_columns(db, 'drafts', {'summary': 'TEXT'})
-            self._ensure_columns(db, 'requests', {'target_status': 'TEXT'})
-            self._drop_retired_columns(db)
-            self._migrate_legacy_acceptances(db)
             self._init_changes(db)
             from .goals import init_goal_tables
             init_goal_tables(db)
 
-    @staticmethod
-    def _migrate_legacy_acceptances(db):
-        """Move coordinator-only acceptance into the current human gate.
-
-        Older releases committed ``accepted`` without recording a final human
-        decision. Preserve that event, add durable verification evidence, and
-        reopen the request for human acceptance. The source key makes the
-        migration idempotent and the new event stays acknowledged so it does
-        not create coordinator attention.
-        """
-        for row in db.execute(
-                "SELECT * FROM requests WHERE status='accepted' ORDER BY rowid"):
-            request = dict(row)
-            accepted = None
-            for event_row in db.execute(
-                    "SELECT * FROM events WHERE kind='request.accepted' "
-                    'ORDER BY id DESC'):
-                event = Store._event(event_row)
-                if event['payload'].get('request_id') == request['id']:
-                    accepted = event
-                    break
-            if (accepted is None
-                    or accepted['payload'].get('verification_event_id') is not None):
-                continue
-            source_key = ('migration.legacy-coordinator-acceptance:'
-                          + str(accepted['id']))
-            existing = db.execute(
-                'SELECT id FROM events WHERE source_key=?', (source_key,)).fetchone()
-            if existing is None:
-                evidence = accepted['payload'].get('evidence')
-                if evidence is None:
-                    evidence = ('Legacy coordinator acceptance event '
-                                f"{accepted['id']} preserved; no evidence text was stored.")
-                Store._add_event(
-                    db, 'request.verified', {
-                        'request_id': request['id'],
-                        'evidence': evidence,
-                        'status': AWAITING_ACCEPTANCE,
-                        'migrated_from_event_id': accepted['id'],
-                        'migration_reason': 'legacy coordinator acceptance required '
-                                            'the human final gate',
-                    }, source_key=source_key, acknowledged=True)
-            db.execute(
-                "UPDATE requests SET status=?, target_status=NULL "
-                "WHERE id=? AND status='accepted'",
-                (AWAITING_ACCEPTANCE, request['id']))
-
-    @staticmethod
-    def _require_title_columns(db):
-        for table in ('drafts', 'requests'):
-            present = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
-            if 'title' not in present:
-                raise RuntimeError(
-                    f'ANCOR {table} schema has no title column; run '
-                    '`python -m ancor.migrate_titles` before loading this version')
-
-    @staticmethod
-    def _ensure_columns(db, table, columns):
-        present = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
-        for column, kind in columns.items():
-            if column not in present:
-                db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
-
-    @staticmethod
-    def _drop_retired_columns(db):
-        """Drop fields ANCOR no longer stores; SQLite 3.35+ handles this in place."""
-        for table in ('drafts', 'requests'):
-            present = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
-            if 'acceptance_criteria' in present:
-                db.execute(f'ALTER TABLE {table} DROP COLUMN acceptance_criteria')
 
     @contextmanager
     def _transaction(self):
@@ -427,7 +358,7 @@ class Store(Changes):
             raise KeyError(note_id)
         return dict(row)
 
-    def add_note(self, request_id, body, *, actor='ancor-coordinator'):
+    def add_note(self, request_id, body, *, actor='root'):
         body = self._note_body(body)
         with self._transaction() as db:
             request = self._get(db, 'requests', request_id)
@@ -465,7 +396,7 @@ class Store(Changes):
                 (request_id, limit)).fetchall()
             return {'items': [dict(row) for row in rows], 'count': total}
 
-    def update_note(self, request_id, note_id, body, *, expected_revision=None, actor='ancor-coordinator'):
+    def update_note(self, request_id, note_id, body, *, expected_revision=None, actor='root'):
         body = self._note_body(body)
         with self._transaction() as db:
             request = self._get(db, 'requests', request_id)
@@ -483,7 +414,7 @@ class Store(Changes):
             self._note_history(db, note, actor)
             return note
 
-    def delete_note(self, request_id, note_id, *, expected_revision=None, actor='ancor-coordinator'):
+    def delete_note(self, request_id, note_id, *, expected_revision=None, actor='root'):
         with self._transaction() as db:
             request = self._get(db, 'requests', request_id)
             self._require_note_mutable(request)
@@ -615,18 +546,6 @@ class Store(Changes):
                     'from_status': None, 'target_status': 'active'})
             return self._get(db, 'requests', identifier)
 
-    def link_task(self, request_id, task_id):
-        self._text(task_id)
-        with self._transaction() as db:
-            self._get(db, 'requests', request_id)
-            self._link_task(db, request_id, task_id)
-
-    @staticmethod
-    def _link_task(db, request_id, task_id):
-        owner = db.execute('SELECT request_id FROM task_links WHERE task_id=?', (task_id,)).fetchone()
-        if owner is not None and owner['request_id'] != request_id:
-            raise ValueError(f"task ownership conflict: {task_id} belongs to {owner['request_id']}, not {request_id}")
-        db.execute('INSERT OR IGNORE INTO task_links VALUES (?, ?)', (request_id, task_id))
 
     def snapshot(self):
         with self._transaction() as db:
@@ -634,8 +553,6 @@ class Store(Changes):
                 'drafts': [dict(row) for row in db.execute('SELECT * FROM drafts ORDER BY rowid')],
                 'requests': [dict(row) for row in db.execute(
                     'SELECT * FROM requests ORDER BY rowid')],
-                'task_links': [dict(row) for row in db.execute(
-                    'SELECT * FROM task_links ORDER BY request_id, task_id')],
                 'pending_events': [self._event(row) for row in db.execute(
                     'SELECT * FROM events WHERE acknowledged = 0 ORDER BY id')],
             }
@@ -920,14 +837,3 @@ class Store(Changes):
             self._add_event(db, 'request.rejected',
                             {'request_id': request_id, 'reason': reason})
             return request
-
-
-    def associate_task(self, task_id, request_id, reason):
-        self._text(task_id); self._text(reason)
-        with self._transaction() as db:
-            request = self._get(db, 'requests', request_id)
-            if request['status'] != 'active' or request['target_status'] is not None:
-                raise ValueError('association target must be stably active')
-            self._link_task(db, request_id, task_id)
-            self._add_event(db, 'task.associated', {'task_id': task_id, 'request_id': request_id, 'reason': reason})
-            return {'task_id': task_id, 'request_id': request_id, 'reason': reason}

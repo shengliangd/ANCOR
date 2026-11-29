@@ -21,7 +21,7 @@ class StoreTests(unittest.TestCase):
     def advance_all(self, requests):
         return [self.advance(request) for request in requests]
 
-    def test_legacy_schema_requires_explicit_title_migration(self):
+    def test_unsupported_schema_is_rejected_without_migration(self):
         database = Path(self.directory.name) / 'old-store.sqlite'
         db = sqlite3.connect(database)
         try:
@@ -41,7 +41,7 @@ class StoreTests(unittest.TestCase):
         finally:
             db.close()
 
-        with self.assertRaisesRegex(RuntimeError, 'migrate_titles'):
+        with self.assertRaisesRegex(RuntimeError, 'automatic migration is not supported'):
             Store(database)
         db = sqlite3.connect(database)
         try:
@@ -75,19 +75,6 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.snapshot()['requests']), 1)
         self.assertEqual(len(self.store.pending_events()), 1)
 
-    def test_snapshot_links_native_tasks_without_copying_board_state(self):
-        draft = self.store.create_draft('brief')
-        request = self.store.confirm(draft['id'], 'ref')
-        self.store.link_task(request['id'], 'native-42')
-        self.store.link_task(request['id'], 'native-42')
-        snapshot = Store(self.path).snapshot()
-        self.assertEqual(snapshot['drafts'], [draft])
-        self.assertEqual(snapshot['requests'], [request])
-        self.assertEqual(snapshot['task_links'],
-                         [{'request_id': request['id'], 'task_id': 'native-42'}])
-        self.assertEqual(snapshot['pending_events'], self.store.pending_events())
-        with self.assertRaises(KeyError):
-            self.store.link_task('unknown', 'native-43')
 
     def test_request_lifecycle_emits_events_and_acceptance_needs_evidence(self):
         draft = self.store.create_draft('brief')

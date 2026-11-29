@@ -3,7 +3,7 @@
 Used by:
   - ``ancor core`` CLI (machine-facing control plane; assumes caller already confirmed)
   - ``ancor mcp`` server (per-role native tool calls for root / goal / judge / interactor)
-  - ``ancor serve`` (read-only today, extensible to interactive mutations later)
+  - ``ancor web`` (interactive workbench and confirmation cards)
   - Python callers / tests / host adapters
 """
 from __future__ import annotations
@@ -129,24 +129,8 @@ class AncorCore:
         return rows
 
     def _record_response_event(self, row: dict) -> dict:
-        try:
-            ref = json.loads(row.get('answer_reference') or '{}')
-        except (TypeError, ValueError):
-            ref = {}
-        meta = ref if isinstance(ref, dict) else {}
-        return self.store.add_event(
-            'notification.response',
-            {
-                'notification_id': row['id'],
-                'body': row['answer'],
-                'request_id': row.get('request_id'),
-                'reference': row['answer_reference'],
-                'source': meta.get('source') or 'ancor_core',
-                'confirmed': True,
-                'authorization': False,
-            },
-            source_key='notification.response:' + row['id'],
-        )
+        from .responses import record_response_event
+        return record_response_event(self.store, row)
 
     def _default_ref(self, kind: str, *, actor: str, confirmation_ref: str | None = None) -> str:
         if confirmation_ref and confirmation_ref.strip():
@@ -303,6 +287,7 @@ class AncorCore:
         base: dict | None = None,
         actor: str = 'ancor-core',
         source_kind: str = 'core_api',
+        entry_point: str | None = None,
     ) -> dict:
         if request_id and base is None:
             base = self._base_versions(request_id)
@@ -310,7 +295,8 @@ class AncorCore:
             request_id,
             operations,
             actor=actor,
-            source={'kind': source_kind, 'human_identity': None, 'input': input_text},
+            source={'kind': source_kind, 'human_identity': None, 'input': input_text,
+                    **({'entry_point': entry_point} if entry_point else {})},
             base=base,
         )
 
@@ -910,8 +896,33 @@ class AncorCore:
         actor: str = 'ancor-core',
         confirmation_ref: str | None = None,
     ) -> dict:
+        question = self.question_get(notification_id)
         box = self.outbox()
-        ref = self._default_ref('response', actor=actor, confirmation_ref=confirmation_ref)
+        try:
+            existing = box.get(notification_id)
+        except KeyError:
+            existing = None
+        if existing and existing.get('answer') is not None:
+            if existing['answer'] != answer:
+                raise ValueError('question already answered')
+            return {'notification': notification_detail(existing),
+                    'event': self._record_response_event(existing), 'confirmed': True}
+        replies = question.get('replies') or []
+        if replies and replies[-1]['body'] == answer:
+            ref = self.store.get_change(replies[-1]['change_id'])['confirmation_reference']
+        else:
+            ref = self._default_ref('response', actor=actor, confirmation_ref=confirmation_ref)
+            proposal = self.change_propose(
+                request_id=question['request_id'],
+                operations=[{'op': 'reply', 'question_id': question['id'],
+                             'revision': question['revision'], 'body': answer}],
+                input_text=answer, actor=actor,
+            )
+            self.change_commit(proposal['id'], actor=actor, confirmation_ref=ref)
+        # The notification owner projects this reply with its own destination.
+        # A reply must not create an outbox row with another entry's target.
+        if existing is None:
+            return {'question': self.question_get(notification_id), 'confirmed': True}
         row = box.respond(notification_id, answer, ref)
         event = self._record_response_event(row)
         return {'notification': notification_detail(row), 'event': event, 'confirmed': True}

@@ -20,6 +20,7 @@ class NotificationPayload:
     message: str
     request_id: str | None = None
     task_id: str | None = None
+    entry_point: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -28,6 +29,7 @@ class NotificationPayload:
             'message': self.message,
             'request_id': self.request_id,
             'task_id': self.task_id,
+            'entry_point': self.entry_point,
         }
 
 
@@ -35,6 +37,7 @@ class NotificationSink:
     name: str
     kinds: frozenset[str]
     timeout_seconds: float
+    entry_point: str | None = None
 
     def __init__(self, *, name: str, kinds: frozenset[str], timeout_seconds: float = 60.0):
         self.name = name

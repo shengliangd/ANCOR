@@ -22,7 +22,6 @@ def interfaces(service, *, interactor, coordinator):
 
     ops = [
         operation('create', {'title': TEXT, 'fields': fields}, ['title', 'fields']),
-        operation('convert', {'fields': fields}, ['fields']),
         operation('append', {'field': {'enum': list(FIELDS)}, 'body': TEXT}, ['field', 'body']),
         operation('replace', {'version_id': TEXT, 'field': {'enum': list(FIELDS)}, 'body': TEXT}, ['version_id', 'body']),
         operation('invalidate', {'version_id': TEXT}, ['version_id']),

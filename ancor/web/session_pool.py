@@ -2,13 +2,15 @@
 
 Inspired by Happy Coder / ACP:
   - Keeps persistent bidirectional sessions warm per (thread_id, harness_key)
-    for Codex (`codex app-server`) and AGY (`agy --input-format stream-json`).
+    using registered adapters (currently Codex `app-server`).
   - Reaps idle sessions automatically after `idle_ttl_seconds` (default 15 min),
     transparently resuming via persisted `native_session_id` on the next message.
   - Buffers live turn events in `LiveTurnBuffer` so browser refreshes or PC <-> Mobile
     switches can re-attach to an in-progress turn without losing output.
 """
 from __future__ import annotations
+
+from ..backends.base import cleanup_launch_files
 
 import asyncio
 import json
@@ -18,7 +20,7 @@ from pathlib import Path
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from ..backends import AgyBackend, CodexBackend, ExecutionBackend, LaunchSpec
+from ..backends import CodexBackend, ExecutionBackend, LaunchSpec
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +141,7 @@ class CodexAppServerSession(WarmSession):
 
         spec = LaunchSpec(
             role='interactor',
+            entry_point='web',
             prompt='',
             extra_args=self.extra_args,
             mcp_command=self.mcp_command,
@@ -159,6 +162,7 @@ class CodexAppServerSession(WarmSession):
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             env=merged_env,
+            cwd=merged_env.get('ANCOR_LAUNCH_CWD'),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -369,157 +373,6 @@ class CodexAppServerSession(WarmSession):
                 pass
 
 
-class AgyStreamSession(WarmSession):
-    """Persistent bidirectional NDJSON session over `agy --input-format stream-json --output-format stream-json`."""
-
-    def __init__(
-        self,
-        key: tuple[str, str],
-        backend: AgyBackend,
-        *,
-        extra_args: list[str],
-        mcp_url: str | None,
-        mcp_command: list[str],
-        env: dict[str, str],
-    ):
-        super().__init__(key, backend)
-        self.extra_args = list(extra_args)
-        self.mcp_url = mcp_url
-        self.mcp_command = list(mcp_command)
-        self.env = dict(env)
-        self._proc: asyncio.subprocess.Process | None = None
-        self._temp_files: list[Path] = []
-        self._sent_system = False
-
-    def is_alive(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
-
-    async def _ensure_started(self, resume_session_id: str | None) -> None:
-        if self.is_alive():
-            return
-        await self.close()
-        assert isinstance(self.backend, AgyBackend)
-        spec = LaunchSpec(
-            role='interactor',
-            prompt='',
-            session_id=resume_session_id,
-            extra_args=self.extra_args,
-            mcp_command=self.mcp_command,
-            mcp_url=self.mcp_url,
-            env=self.env,
-        )
-        merged_env = self.backend._base_env(spec)
-        _mcp_file, self._temp_files = self.backend._write_mcp_config(spec)
-        cmd = [
-            self.backend.command,
-            '--input-format', 'stream-json',
-            '--output-format', 'stream-json',
-            '--mode', 'plan',
-            '--sandbox',
-        ]
-        if resume_session_id:
-            cmd.extend(['--resume', resume_session_id])
-        cmd.extend(self.backend.default_args)
-        cmd.extend(self.extra_args)
-
-        self._proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=merged_env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=8 * 1024 * 1024,
-            start_new_session=True,
-        )
-        self._sent_system = bool(resume_session_id)
-
-    async def run_turn(
-        self,
-        prompt: str,
-        *,
-        resume_session_id: str | None,
-        system_prompt: str,
-        on_event: EventCallback,
-    ) -> tuple[str | None, str | None]:
-        self.busy = True
-        self.touch()
-        try:
-            await self._ensure_started(resume_session_id or self.native_session_id)
-            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-            full_prompt = prompt
-            if system_prompt and not self._sent_system:
-                full_prompt = f'{system_prompt.strip()}\n\n---\n\n{prompt}'
-                self._sent_system = True
-            payload = {
-                'type': 'user',
-                'message': {'role': 'user', 'content': [{'type': 'text', 'text': full_prompt}]},
-            }
-            self._proc.stdin.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
-            await self._proc.stdin.drain()
-
-            err_text: str | None = None
-            while True:
-                raw = await self._proc.stdout.readline()
-                if not raw:
-                    break
-                line = raw.decode('utf-8', errors='replace')
-                done = False
-                for ev in self.backend.parse_chat_event(line, is_stderr=False):
-                    if ev.kind == 'session' and ev.session_id:
-                        self.native_session_id = ev.session_id
-                    elif ev.kind == 'model' and ev.model:
-                        await on_event({'kind': 'model', 'model': ev.model, 'provider': ev.provider})
-                    elif ev.kind == 'delta' and ev.text:
-                        await on_event({'kind': 'delta', 'text': ev.text})
-                    elif ev.kind == 'message' and ev.text:
-                        await on_event({'kind': 'message', 'text': ev.text})
-                    elif ev.kind == 'tool_start' and ev.tool_name:
-                        await on_event({'kind': 'tool_start', 'tool_name': ev.tool_name, 'tool_id': ev.tool_id or ''})
-                    elif ev.kind == 'tool_end':
-                        await on_event({
-                            'kind': 'tool_end',
-                            'tool_name': ev.tool_name,
-                            'tool_id': ev.tool_id,
-                            'tool_result': ev.tool_result,
-                        })
-                    elif ev.kind == 'error' and ev.error:
-                        err_text = ev.error
-                        await on_event({'kind': 'error', 'error': ev.error})
-                        done = True
-                    elif ev.kind == 'done':
-                        done = True
-                if done:
-                    break
-            return self.native_session_id, err_text
-        finally:
-            self.busy = False
-            self.touch()
-
-    async def interrupt(self) -> bool:
-        await self.close()
-        return True
-
-    async def close(self) -> None:
-        if self._proc is not None:
-            proc = self._proc
-            self._proc = None
-            try:
-                await self.backend.stop_session(proc.pid, self.native_session_id)
-            except Exception:
-                try:
-                    proc.terminate()
-                except ProcessLookupError:
-                    pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
-        for p in self._temp_files:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        self._temp_files = []
 
 
 class SessionPool:
@@ -557,15 +410,13 @@ class SessionPool:
         return reaped
 
     def supports_warm_session(self, backend: ExecutionBackend) -> bool:
+        if not backend.capabilities.supports_managed_interactor:
+            return False
         cmd_name = Path(backend.command).name
         if isinstance(backend, CodexBackend):
             if backend.extra.get('use_app_server') is False:
                 return False
             return cmd_name == 'codex' or bool(backend.extra.get('force_app_server'))
-        if isinstance(backend, AgyBackend):
-            if backend.extra.get('use_stream_session') is False:
-                return False
-            return cmd_name == 'agy' or bool(backend.extra.get('force_stream_session'))
         return False
 
     def get_or_create(
@@ -589,10 +440,6 @@ class SessionPool:
             return existing
         if isinstance(backend, CodexBackend):
             sess: WarmSession = CodexAppServerSession(
-                key, backend, extra_args=extra_args, mcp_url=mcp_url, mcp_command=mcp_command, env=env,
-            )
-        elif isinstance(backend, AgyBackend):
-            sess = AgyStreamSession(
                 key, backend, extra_args=extra_args, mcp_url=mcp_url, mcp_command=mcp_command, env=env,
             )
         else:

@@ -27,7 +27,7 @@ ANCOR solves these problems with a **formal request**. A request is a stable com
 - **Advice**: optional method suggestions;
 - **Context**: exact paths, inventories, formats, environment facts, and other details needed to remove ambiguity.
 
-Creating, revising, and accepting a request all require explicit human confirmation. Execution plans, task breakdowns, process logs, and verification evidence stay out of the request body and live in coordinator task cards and verification records.
+Creating, revising, and accepting a request all require explicit human confirmation. Execution plans, task breakdowns, process logs, and verification evidence stay out of the request body and live in Goal execution records and Judge verdicts.
 
 > [!WARNING]
 > **ANCOR coordinates AI agents that can execute commands, read and modify files, access external services, and change shared task state.**
@@ -35,211 +35,94 @@ Creating, revising, and accepting a request all require explicit human confirmat
 >
 > Run ANCOR only in environments and with credentials you are prepared to entrust to an AI agent. For untrusted repositories, documents, messages, or users, use a separate OS user, container, or virtual machine with least-privilege credentials. Keep backups and require independent review for production changes, financial actions, access-control changes, and destructive operations.
 
-## How it works
+## Architecture
 
-ANCOR divides the work across three roles.
+ANCOR runs as an independent coordination runtime with a standalone Web workbench and connected CLI entries.
 
-### Interactor
+- **Interactor** is the human-facing entry point in ANCOR Web or a connected CLI. It reads progress and proposes changes for human confirmation.
+- **Root** coordinates confirmed requests, manages recursive Goals, handles blockers and submits delivery.
+- **Goal** executes a bounded objective within its scope and budget. It can record an external job and wait without keeping a model session running.
+- **Judge** independently checks delivery against the current requirement. A passing verdict opens human acceptance; it does not accept on the human's behalf.
 
-The interactor is the user-facing role. It:
-
-- handles light work directly;
-- starts formal intake from ordinary conversation or `/ancor create`;
-- performs necessary intake and clarification;
-- records human answers, authorization, pause/resume/cancel requests, and final acceptance;
-- explains current state concisely.
-
-The interactor turns substantial or sustained work into a formal request when the intent is clear from ordinary conversation. Light work can still be handled directly, and `/ancor create` remains available as an optional explicit shortcut.
-
-### Coordinator
-
-The coordinator owns execution:
-
-- investigates and validates uncertain parts of the request;
-- turns the work into Kanban cards with explicit contracts;
-- coordinates multiple workers;
-- proposes confirmed request revisions when new information changes the commitment;
-- independently verifies delivery and sends completion notices.
-
-### Worker
-
-A worker handles one bounded task card at a time. It uses tools within the authorized scope, produces artifacts and evidence, and returns a clear result when it completes, becomes blocked, or needs input.
-
-This separation keeps human intent, execution freedom, and acceptance responsibility distinct:
+The deterministic daemon handles event wakes, process recovery, external-job watches, budgets and notification delivery. Codex is currently the only registered backend adapter. Named backend configurations, category routing, fallbacks and Web model presets remain configurable; additional adapters can be registered later. Role instructions are packaged in [`ancor/prompts/`](ancor/prompts/); environment knowledge lives in ANCOR memory.
 
 ```text
-User confirms request
-      ↓
-Coordinator plans and coordinates
-      ↓
-Workers execute bounded tasks
-      ↓
-Coordinator verifies delivery
-      ↓
-User accepts the result
+Human confirms request → Root coordinates → Goals execute
+                                            ↓
+Human accepts delivery ← Judge verifies ← Root submits
 ```
 
-### Reducing interruptions
+Request changes retain identity and immutable point history. Root reconciles affected Goals with the current generation. Resource accounting is shared across the Goal tree; it does not replace operating-system resource isolation.
 
-ANCOR does not escalate every retry, task switch, worker heartbeat, or intermediate check to the user. The interactor asks only about intake questions that change the outcome, scope, or authorization. During execution, the coordinator handles reversible technical choices, failure recovery, task ordering, and routine resource allocation. It asks a focused question only when continuing requires new authority, changes a tradeoff the user already established, or exposes a conflict that existing constraints cannot resolve.
+## Standalone installation
 
-The user does not need to watch every worker. `/ancor list` shows all open requests, their current state, and the actions that actually require the user; everything else can continue.
+Requires Python 3.11+ and a configured Codex CLI backend.
 
-### Coordinating resource conflicts
+```sh
+bash scripts/install.sh
+ancor doctor
+ancor init
+```
 
-When multiple requests run concurrently, the coordinator sees one Kanban and one set of authorized resources. It can reorder tasks, hold conflicting cards, and prevent incompatible work from simultaneously taking the same GPU, machine, mount, upload path, or external quota.
+Review `~/.ancor/config.yaml` and configure the desired backends, categories and notification sinks before starting services:
 
-A resource conflict does not need to interrupt the user when it can be resolved through queuing, splitting work, reducing concurrency, or changing dependencies. The coordinator asks the user only when resolving the conflict would exceed existing authorization, change priorities, or require a tradeoff between conflicting business goals. ANCOR does not create resources out of nowhere; it uses the resources already granted in a more coordinated and explainable way.
+```sh
+ancor daemon start
+ancor web
+```
 
-## Current implementation: a Hermes plugin
+`ancor web` serves the workbench on `127.0.0.1:8765` by default. It provides requests, progress, confirmation cards, delivery artifacts, conversation drafts, memory and runtime status. Drafts save automatically in the current browser. The current REST API is under `/api/web/`.
 
-ANCOR now provides a standalone daemon and Web workbench with Root, Goal and Judge roles, plus a Hermes plugin integration. The shared conventions and separate Root, Goal and Judge SOUL files are in [`ancor/prompts/`](ancor/prompts/); the Hermes Interactor skill and request-writing standard are in [`skills/ancor/`](skills/ancor/). The old separate Interactor, Coordinator and Worker role prompts have been removed.
+Use `ancor --help`, `ancor daemon --help`, and `ancor core --help` for commands. The machine-facing `ancor core` interface assumes authorization and confirmation have already been handled by its caller; it is not a substitute for user confirmation.
 
-## Installation
+This repository initializes the current database schema. It does not provide migration tools or automatically upgrade unsupported historical database layouts.
 
-Run `ancor --help` for the standalone runtime commands. The optional Hermes plugin installer is [`scripts/install_ancor.py`](scripts/install_ancor.py); it targets the owner profile and `ancor-exec`. Preview changes with `--dry-run` before using it against an existing Hermes installation.
+## Interaction entries and agent backends
 
-[SETUP.md](SETUP.md) describes the retired three-role Kanban deployment and is retained for historical reference. Do not execute it as an installation or upgrade guide for the current runtime.
+An entry owns user conversation, confirmation and notification routing. A backend runs the agent. These remain independent choices: selecting a backend or model preset inside Web keeps the conversation and confirmation in Web.
 
-## Usage
+| Mode | Instructions and tools | Confirmation |
+| --- | --- | --- |
+| Web-managed Codex | Injected by ANCOR for the hosted session | Web cards / review pages |
+| Native Codex with MCP | Installed skill plus registered tool connection | Pending proposals reviewed in Web |
 
-The interactor supports these commands:
+Codex is currently the only supported CLI entry and backend implementation. The adapter registry, installation target registry and configuration-driven selectors remain extensible. Multiple named configurations can use the Codex adapter with different models or settings.
+
+Managed Codex uses a separate MCP namespace and disables the installed native ANCOR connection for that launch. This tool separation does not by itself isolate Codex home, sessions or long-term memory from the user's CLI; credential reuse and state isolation require separate configuration work.
+
+Use `ancor install codex --connect` to install the skill and register the generic native MCP connection. Without `--connect`, installation generates `references/connection.json` and reports the registration command. `--uninstall --connect` explicitly removes the native MCP registration as well as the skill.
+
+Configure `web.public_url` for native review links. Notification sinks may declare `entry_point` to identify the receiving entry; command/webhook destinations remain explicit and never derive from the chosen backend. Shared business state does not imply shared agent conversation history.
+
+See [interaction architecture](docs/interaction-architecture.md) for the contracts and current capability limits.
+
+## Interactor skill
+
+`ancor install codex` explicitly installs the [`ancor` skill](ancor/assets/skills/ancor/SKILL.md) into the selected CLI. It supports ordinary-language requests and the following conversational shortcuts:
 
 | Command | Purpose |
 | --- | --- |
-| `/ancor create <request>` | Optional shortcut to start creating a formal request |
-| `/ancor revise <request> <change>` | Revise an existing request |
-| `/ancor list` | List all open requests and the next required actions |
-| `/ancor show <request>` | Show the current state of one request |
-| `/ancor answer <question> <reply>` | Answer an open coordinator question |
-| `/ancor accept <request>` | Accept the latest verified delivery |
-| `/ancor help` | Show command help |
+| `/ancor` | Show items needing human action |
+| `/ancor create <intent>` | Propose a request |
+| `/ancor revise <request> <change>` | Propose a revision |
+| `/ancor list` | List open requests |
+| `/ancor show <request>` | Read current progress |
+| `/ancor answer <question> <reply>` | Propose an answer |
+| `/ancor accept <request>` | Propose final acceptance |
+| `/ancor help` | Show available shortcuts |
 
-Pause, resume, cancel, grant, revoke, and general signals remain available through explicit natural-language instructions.
-
-### Complete example
-
-Suppose the user wants to clean a set of raw CSV files into a training-ready dataset and produce a quality report. At the same time, another ANCOR request is using the same processing machine and shared mount.
-
-#### 1. Request formal work
-
-```text
-Clean the 12 CSV files under /data/raw, deduplicate them, and generate a training-ready dataset and quality report. Do not modify the original data.
-```
-
-Ordinary conversation starts formal intake directly. `/ancor create` is an optional way to signal the same intent explicitly. Neither path creates the request without confirmation.
-
-#### 2. Interactor performs intake and clarification
-
-The interactor first resolves whatever can be established without asking, then asks only questions that change the result or authorization boundary:
-
-```text
-Three points need confirmation:
-1. Should the cleaned data be written to /data/clean/v1?
-2. Should duplicates be determined by exact row equality, or by user_id + timestamp?
-3. Should rejected records be stored separately for auditing?
-```
-
-Only after the user answers does the interactor organize the request.
-
-#### 3. Confirm the request
-
-The tool presents content close to the following and asks the user to confirm it through Hermes native `clarify`:
-
-```text
-Title: Clean 12 CSV files and generate training data and a quality report
-
-Outcome:
-- Clean and deduplicate the 12 CSV files under /data/raw and produce a training-ready dataset.
-- Produce a data-quality report covering input counts, retained counts, rejected counts, and rejection reasons.
-
-Constraints:
-- Original data is read-only and must not be modified.
-- Duplicate detection uses user_id + timestamp.
-- Rejected records are stored separately for auditing.
-
-Context:
-- Input: /data/raw
-- Output: /data/clean/v1
-- Rejected records: /data/clean/v1/rejected
-```
-
-The request is written to ANCOR storage only after the user confirms it.
-
-#### 4. Coordinator and workers execute
-
-The coordinator splits the work into bounded Kanban cards, for example:
-
-- validate the structure and encoding of all 12 CSV files;
-- implement cleaning, deduplication, and rejected-record capture;
-- generate the quality report;
-- independently verify the outputs and constraint coverage.
-
-Workers stay within their task cards and cannot expand the request authorization on their own.
-
-The coordinator then notices that another request is using the same processing machine and shared mount. It starts the non-conflicting validation and report preparation, queues the heavy cleaning work until the resource is released, and does not interrupt the user for this routine conflict. It would ask a specific priority question only if both requests had hard deadlines and no safe ordering existed.
-
-#### 5. Inspect progress and accept
-
-```text
-/ancor list
-```
-
-When the coordinator resolves the resource conflict automatically, the user sees:
-
-| | Request | Current state | What you need to do |
-|---|---|---|---|
-| 🟢 | Clean 12 CSV files (abc12345) | Waiting for the shared processor; queued automatically | No action |
-
-If execution discovers multiple `timestamp` formats that affect the definition of a duplicate, and the request does not cover that new ambiguity, the coordinator stops the affected work and asks only that necessary question:
-
-| | Request | Current state | What you need to do |
-|---|---|---|---|
-| ⏳ | Clean 12 CSV files (abc12345) | Waiting for the timestamp parsing rule | `/ancor answer <question ID> <reply>` |
-
-After delivery and coordinator verification:
-
-| | Request | Current state | What you need to do |
-|---|---|---|---|
-| 🔵 | Clean 12 CSV files (abc12345) | Awaiting acceptance | `/ancor accept abc12345` |
-
-The user can inspect the details and accept:
-
-```text
-/ancor show abc12345
-/ancor accept abc12345
-```
-
-Execution completion, coordinator verification, and human acceptance are three distinct stages. Only final acceptance marks the request as accepted.
-
-## Design principles
-
-- **A request is a commitment boundary, not a project diary.** Progress, task decomposition, and evidence belong in execution records.
-- **A command or chat request is not confirmation.** Either can start the workflow; formal submission still requires native `clarify`.
-- **Human authorization must be specific.** General preferences or chat agreement are never silently treated as permission.
-- **Execution and acceptance are separate.** Worker completion, coordinator verification, and human acceptance are three different events.
-- **Interrupt the user only at consequential points.** Routine retries, queuing, and resource conflicts belong to the coordinator; only new authority, tradeoffs, or material ambiguity require the user.
-- **Coordinate resource conflicts before escalating them.** Use ordering, queuing, and throttling within existing authority; ask for a decision only when crossing those boundaries.
-- **Expand context on demand.** Default state stays compact; full requirements, history, questions, and task evidence are loaded only when needed.
-
-## Documentation
-
-- [Historical Hermes / Kanban setup](SETUP.md)
-- [Request model and transaction semantics](docs/atomic-requests.md)
-- [Request authoring standard](skills/ancor/references/REQUEST_STANDARD.md)
-- [Plugin settings and interfaces](ancor/plugin.yaml)
-- [Isolated real-model trial](scripts/isolated_trial.py)
+These are skill-level conversational shortcuts, not shell subcommands. ANCOR Web uses confirmation cards. The native Codex MCP entry leaves proposals pending for human review in ANCOR Web.
 
 ## Development
 
-Run the tests from the repository root using a Python environment with `pytest` installed:
-
 ```sh
-env -u PYTHONPATH python3 -m pytest tests -q
+python -m pytest -q
+cd web
+npm ci
+npm run build
 ```
 
-Some native integration tests require a compatible Hermes checkout and its dependencies; they are skipped when those conditions are unavailable. Set `ANCOR_HERMES_SOURCE` to point to the Hermes source checkout.
+The Web build is published into `ancor/web/dist/`. Optional browser tests require Playwright and Chromium.
 
-## License
-
-ANCOR is licensed under the [MIT License](LICENSE).
+- [Versioned requests and confirmation](docs/atomic-requests.md)
+- [Request-writing standard](ancor/assets/skills/ancor/references/REQUEST_STANDARD.md)

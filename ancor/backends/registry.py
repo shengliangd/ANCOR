@@ -6,17 +6,11 @@ import time
 
 from ..config import AncorConfig, BackendConfig, CategoryRouteTarget
 from ..model_routing import CategoryError, DEFAULT_PROVIDER_COOLDOWN_SECONDS, normalize_category
-from .agy import AgyBackend
 from .base import ExecutionBackend, RoleName
 from .codex import CodexBackend
-from .dsh import DshBackend
-from .hermes import HermesBackend
 
 ADAPTER_CLASSES: dict[str, type[ExecutionBackend]] = {
-    'hermes': HermesBackend,
     'codex': CodexBackend,
-    'agy': AgyBackend,
-    'dsh': DshBackend,
 }
 
 
@@ -102,6 +96,8 @@ class BackendRouter:
         return float(self._clock()) < exp
 
     def _check_role_policy(self, role: RoleName, backend: ExecutionBackend) -> None:
+        if not backend.capabilities.supports_mcp:
+            raise PermissionError(f'backend {backend.name!r} cannot inject role-scoped ANCOR tools')
         policy = self.config.role_policy
         if role not in policy.require_readonly_fence_for:
             return
@@ -138,7 +134,7 @@ class BackendRouter:
                 be = self.registry.get(bound_backend)
                 self._check_role_policy(role, be)
                 return ResolvedRoute(backend=be, args=list(bound_args or []), category=category, fallback_used=False)
-            except KeyError:
+            except (KeyError, PermissionError):
                 pass
 
         eff_cat = normalize_category(category) or self.role_category(role)

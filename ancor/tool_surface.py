@@ -1,4 +1,4 @@
-"""Strict role-scoped tool surface for Interactor (default) and ancor-exec (root | goal | judge)."""
+"""Strict role-scoped tool surface for Interactor and execution agents (root | goal | judge)."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -61,9 +61,9 @@ GOAL_SPEC_PROPERTIES = {
     'budget': GENERIC_BUDGET_SCHEMA,
     'category': {
         'type': 'string',
-        'description': ('Optional semantic model category (an alias name from ancor-exec model_aliases, '
+        'description': ('Optional semantic model category (an alias name from configured categories, '
                         'e.g. research / coding / fast; see model_categories in your packet). '
-                        'Omit to use the ancor-exec default model. Unknown names are rejected.'),
+                        'Omit to use the configured default backend. Unknown names are rejected.'),
     },
 }
 
@@ -102,6 +102,40 @@ ROOT_MUTATION_TOOLS = frozenset({
     'ancor_delivery_submit',
 })
 
+
+
+HANDOFF_SCHEMA = {
+    'type': 'object',
+    'description': 'Bounded (<= 3KB) shift handoff ledger entry for the next fresh session.',
+    'properties': {
+        'verified_progress': {
+            'oneOf': [
+                {'type': 'string', 'minLength': 1},
+                {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
+            ]
+        },
+        'dead_ends': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
+        'next_step': {'type': 'string', 'minLength': 1},
+        'artifact_refs': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
+    },
+    'required': ['verified_progress', 'next_step'],
+    'additionalProperties': False,
+}
+CHECKLIST_SCHEMA = {
+    'type': 'array',
+    'items': {
+        'type': 'object',
+        'properties': {
+            'id': {'type': 'string', 'minLength': 1},
+            'item': {'type': 'string', 'minLength': 1},
+            'status': {'type': 'string', 'enum': ['pending', 'in_progress', 'done', 'skipped']},
+            'verify_hint': {'type': 'string'},
+            'evidence': {'type': 'string'},
+        },
+        'required': ['id', 'item', 'status'],
+        'additionalProperties': False,
+    },
+}
 
 def build_surface(*, role: str, methods: dict, change_properties: dict):
     """Return direct tool definitions and handlers for one ANCOR role."""
@@ -190,9 +224,16 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
                 'wake_at': {'type': 'number', 'exclusiveMinimum': 0},
                 'watch_path': OPTIONAL_TEXT,
                 'reason': OPTIONAL_TEXT,
+                'handoff': HANDOFF_SCHEMA, 'checklist': CHECKLIST_SCHEMA,
             },
             [],
             methods['goal_wait'],
+        )
+        add(
+            'ancor_goal_handoff',
+            'Persist continuation context and schedule a fresh session. End this turn after calling.',
+            {'handoff': HANDOFF_SCHEMA, 'checklist': CHECKLIST_SCHEMA}, ['handoff'],
+            methods['goal_handoff'],
         )
         add(
             'ancor_goal_update_budget',
@@ -261,7 +302,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
     if role not in {'interactor', 'root'}:
         return definitions, handlers
 
-    # Shared read-only surface for Interactor (default) and Root Agent (ancor-exec ANCOR_ROLE=root).
+    # Shared read-only surface for Interactor (default) and Root Agent.
     add(
         'ancor_overview',
         'Read the compact global ANCOR overview: open requests, active goals, resource usage, notifications and pending events.',
@@ -361,7 +402,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         )
         return definitions, handlers
 
-    # Root Agent (ancor-exec with ANCOR_ROLE=root): request-level orchestrator, zero code/training tools.
+    # Root Agent: request-level orchestrator, zero code/training tools.
     add(
         'ancor_event_get', 'Read one complete pending ANCOR event.',
         {'event_id': POSITIVE_INTEGER}, ['event_id'],
