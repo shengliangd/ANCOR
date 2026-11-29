@@ -85,10 +85,14 @@ else
   INSTALL_SRC="$SRC_DIR"
 fi
 
-# 2. Create isolated virtual environment & install ancor
+# 2. Create isolated virtual environment (reuse existing venv on upgrade so a running daemon on NAS is undisturbed)
 if command -v uv >/dev/null 2>&1; then
-  log "Creating isolated venv with uv at $VENV_DIR..."
-  uv venv --clear --python ">=3.11" "$VENV_DIR" >/dev/null 2>&1 || uv venv "$VENV_DIR"
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    log "Creating isolated venv with uv at $VENV_DIR..."
+    uv venv --python ">=3.11" "$VENV_DIR" >/dev/null 2>&1 || uv venv "$VENV_DIR"
+  else
+    log "Reusing existing venv at $VENV_DIR..."
+  fi
   log "Installing ancor into $VENV_DIR..."
   if [[ -n "$EDITABLE_PATH" ]]; then
     uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation -e "$INSTALL_SRC" 2>/dev/null \
@@ -106,8 +110,12 @@ else
     echo "Error: Python 3.11+ is required (found $("$PYTHON_BIN" --version 2>&1))." >&2
     exit 1
   }
-  log "Creating isolated venv with python3 -m venv at $VENV_DIR..."
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    log "Creating isolated venv with python3 -m venv at $VENV_DIR..."
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
+  else
+    log "Reusing existing venv at $VENV_DIR..."
+  fi
   log "Installing ancor into $VENV_DIR..."
   "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
   "$VENV_DIR/bin/pip" install -e "$INSTALL_SRC"
