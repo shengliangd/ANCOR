@@ -11,6 +11,7 @@ from __future__ import annotations
 from ..backends.base import cleanup_launch_files
 
 import asyncio
+from collections import deque
 from dataclasses import asdict, dataclass
 import json
 import logging
@@ -449,11 +450,14 @@ class ChatRelay:
                     t_out = asyncio.create_task(_pump(proc.stdout, False))
                     t_err = asyncio.create_task(_pump(proc.stderr, True))
                     eof_count = 0
+                    stderr_tail = deque(maxlen=20)
                     while eof_count < 2:
                         is_stderr, line = await queue.get()
                         if line is None:
                             eof_count += 1
                             continue
+                        if is_stderr:
+                            stderr_tail.append(line[-1000:])
                         for ev in backend.parse_chat_event(line, is_stderr=is_stderr):
                             if ev.kind == 'session' and ev.session_id:
                                 captured_sid = ev.session_id
@@ -477,6 +481,9 @@ class ChatRelay:
                     rc = await proc.wait()
                     if rc != 0 and not error_text and not final_message_text and not deltas:
                         error_text = f'{option.backend} 进程异常退出 (code={rc})'
+                        diagnostic = ''.join(stderr_tail).strip()[-2000:]
+                        if diagnostic:
+                            error_text += '\n' + diagnostic
                         buf.publish({'type': 'error', 'error': error_text})
                 except FileNotFoundError:
                     error_text = f'未找到本地命令 {backend.command!r}'

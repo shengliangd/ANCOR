@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import tomllib
 
 from .base import BackendCapabilities, ChatStreamEvent, ExecutionBackend, LaunchSpec, OutputEvent
 
@@ -27,7 +28,19 @@ class CodexBackend(ExecutionBackend):
 
     def _mcp_config_args(self, spec: LaunchSpec) -> list[str]:
         namespace = 'ancor_managed' if spec.entry_point else 'ancor'
-        disabled_native = ['-c', 'mcp_servers.ancor.enabled=false'] if spec.entry_point else []
+        disabled_native = []
+        if spec.entry_point:
+            env = self._base_env(spec)
+            codex_home = Path(env.get('CODEX_HOME') or (Path(env.get('HOME') or Path.home()) / '.codex'))
+            try:
+                with (codex_home / 'config.toml').open('rb') as config_file:
+                    native_servers = tomllib.load(config_file).get('mcp_servers', {})
+            except (OSError, ValueError):
+                native_servers = {}
+            # An override for an absent server creates a transport-less entry,
+            # which Codex rejects even when enabled=false.
+            if 'ancor' in native_servers:
+                disabled_native = ['-c', 'mcp_servers.ancor.enabled=false']
         # Web Interactor mutations are proposals guarded by the Web confirmation
         # card. Headless clients cannot answer a second MCP approval prompt.
         approval_args = (

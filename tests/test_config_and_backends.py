@@ -188,7 +188,9 @@ def test_codex_backend_command_mcp_injection_and_readonly_fence():
 
 @pytest.mark.parametrize('use_http', [False, True])
 @pytest.mark.parametrize('session_id', [None, 'existing-thread'])
-def test_codex_web_mcp_approval_is_scoped_and_keeps_readonly_fence(use_http, session_id):
+def test_codex_web_mcp_approval_is_scoped_and_keeps_readonly_fence(use_http, session_id, tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    (tmp_path / 'config.toml').write_text('[mcp_servers.ancor]\ncommand="ancor"\n')
     be = CodexBackend(name='codex', command='codex')
     transport = (
         {'mcp_url': 'http://127.0.0.1:8765/mcp/web_interactor/'}
@@ -212,6 +214,18 @@ def test_codex_web_mcp_approval_is_scoped_and_keeps_readonly_fence(use_http, ses
     default_cmd, _, _ = be.build_command(spec)
     assert approval not in default_cmd
     assert not any(arg.startswith('mcp_servers.') and '.ancor.' not in arg and '.ancor_managed.' not in arg for arg in cmd)
+
+
+@pytest.mark.parametrize('config', [None, 'model="example"\n', '[mcp_servers.other]\ncommand="other"\n'])
+def test_codex_managed_launch_does_not_create_native_server_without_transport(tmp_path, config):
+    if config is not None:
+        (tmp_path / 'config.toml').write_text(config)
+    backend = CodexBackend(name='codex', command='codex', env={'CODEX_HOME': str(tmp_path)})
+    spec = LaunchSpec(role='interactor', entry_point='web', prompt='Hello',
+                      mcp_command=['ancor', 'mcp'], mcp_auto_approve=True)
+    command, _, _ = backend.build_command(spec)
+    assert 'mcp_servers.ancor.enabled=false' not in command
+    assert 'mcp_servers.ancor_managed.command="ancor"' in command
 
 
 def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monkeypatch):

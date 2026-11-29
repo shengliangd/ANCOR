@@ -233,6 +233,24 @@ def test_deliverables_from_goal_results_can_be_previewed_and_downloaded(tmp_path
     assert client.get(url, params={'path': str(file)}).status_code == 404
 
 
+def test_chat_startup_failure_exposes_stderr_and_preserves_user_message(tmp_path):
+    executable = tmp_path / 'failing_codex.py'
+    executable.write_text(f'#!{sys.executable}\nimport sys\nprint("Error loading config.toml: invalid transport", file=sys.stderr)\nsys.exit(1)\n')
+    executable.chmod(executable.stat().st_mode | stat.S_IEXEC)
+    cfg = load_config(_write_test_config(tmp_path, codex_cmd=str(executable)))
+    with TestClient(create_serve_app(cfg)) as client:
+        thread = client.post('/api/web/chat/threads', json={}).json()
+        tid = thread['id']
+        response = client.post(f'/api/web/chat/threads/{tid}/messages',
+                               json={'content': 'How is it going?', 'client_message_id': 'startup-failed'})
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+        assert any('invalid transport' in event.get('error', '') for event in events)
+        messages = client.get(f'/api/web/chat/threads/{tid}/messages').json()['messages']
+        assert messages[0]['content'] == 'How is it going?'
+        assert 'invalid transport' in messages[-1]['content']
+
+
 def test_chat_relay_streams_cli_harness_resumes_and_switches_mid_thread(tmp_path):
     repo_root = str(Path(__file__).resolve().parents[1])
     trace_file = tmp_path / 'cli_trace.jsonl'
