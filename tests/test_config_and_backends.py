@@ -379,3 +379,22 @@ categories:
     route = daemon.router.resolve(role='goal', category='coding')
     assert route.backend.name == 'hermes' and route.args == ['-m', 'coding-v2']
     assert daemon.runner.rotation_policy.max_compactions_per_session == 4
+
+
+def test_daemon_background_start_is_idempotent_and_single_instance(tmp_path):
+    from ancor.daemon import daemon_status, start_daemon_background, stop_daemon_background
+
+    cfg = load_config(_write_config(tmp_path))
+    r1 = start_daemon_background(cfg)
+    try:
+        assert r1['started'] is True and r1['pid'] > 0
+        st = daemon_status(cfg)
+        assert st['running'] is True and st['pid'] == r1['pid']
+
+        # Second start must NOT launch a duplicate daemon
+        r2 = start_daemon_background(cfg)
+        assert r2['started'] is False and r2['already_running'] is True
+        assert r2['pid'] == r1['pid']
+    finally:
+        stop_daemon_background(cfg)
+        assert daemon_status(cfg)['running'] is False

@@ -11,6 +11,7 @@ Runs:
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -578,7 +579,14 @@ class AncorDaemon:
 
     async def run_forever(self) -> None:
         pid_path = self.config.effective_daemon_pid_path()
+        lock_path = pid_path.with_suffix('.lock')
         pid_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open('a', encoding='utf-8')
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.close()
+            raise RuntimeError(f'another ANCOR daemon is already running for {self.config.store_path}')
         pid_path.write_text(str(os.getpid()), encoding='utf-8')
         self._running = True
 
@@ -652,6 +660,11 @@ class AncorDaemon:
                     pid_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                lock_fh.close()
+            except OSError:
+                pass
 
 
 def daemon_status(config: AncorConfig) -> dict:
@@ -681,17 +694,18 @@ def daemon_status(config: AncorConfig) -> dict:
     }
 
 
-def start_daemon_background(config: AncorConfig) -> dict:
+def start_daemon_background(config: AncorConfig, *, startup_wait: float = 2.0) -> dict:
     st = daemon_status(config)
     if st['running']:
         return {'started': False, 'already_running': True, **st}
     log_path = config.runtime_dir / 'ancor-daemon.log'
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, '-m', 'ancor.cli.main', 'daemon', 'run']
+    cmd = [sys.executable, '-m', 'ancor.cli.main']
     if config.config_path is not None:
         cmd.extend(['--config', str(config.config_path)])
     else:
         cmd.extend(['--db', str(config.store_path)])
+    cmd.extend(['daemon', 'run'])
     with log_path.open('a', encoding='utf-8') as log_file:
         proc = subprocess.Popen(
             cmd,
@@ -700,7 +714,43 @@ def start_daemon_background(config: AncorConfig) -> dict:
             stderr=log_file,
             start_new_session=True,
         )
-    return {'started': True, 'pid': proc.pid, 'log_path': str(log_path), 'store_path': str(config.store_path)}
+    pid_path = config.effective_daemon_pid_path()
+    deadline = time.monotonic() + max(0.2, float(startup_wait))
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            tail = ''
+            try:
+                tail = '\n'.join(log_path.read_text(encoding='utf-8', errors='replace').splitlines()[-10:])
+            except OSError:
+                pass
+            return {
+                'started': False,
+                'pid': proc.pid,
+                'exit_code': rc,
+                'error': f'daemon exited immediately with code {rc}',
+                'log_tail': tail,
+                'log_path': str(log_path),
+                'store_path': str(config.store_path),
+            }
+        if pid_path.exists():
+            try:
+                if int(pid_path.read_text(encoding='utf-8').strip()) == proc.pid:
+                    return {
+                        'started': True,
+                        'pid': proc.pid,
+                        'log_path': str(log_path),
+                        'store_path': str(config.store_path),
+                    }
+            except (ValueError, OSError):
+                pass
+        time.sleep(0.05)
+    return {
+        'started': proc.poll() is None,
+        'pid': proc.pid,
+        'log_path': str(log_path),
+        'store_path': str(config.store_path),
+    }
 
 
 def stop_daemon_background(config: AncorConfig, *, timeout: float = 10.0) -> dict:

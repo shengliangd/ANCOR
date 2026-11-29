@@ -88,8 +88,9 @@ def _handle_daemon(args: argparse.Namespace) -> int:
         asyncio.run(daemon.run_forever())
         return 0
     if act == 'start':
-        print(json.dumps(start_daemon_background(cfg), ensure_ascii=False, indent=2))
-        return 0
+        res = start_daemon_background(cfg)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if (res.get('started') or res.get('already_running')) else 1
     if act == 'stop':
         print(json.dumps(stop_daemon_background(cfg), ensure_ascii=False, indent=2))
         return 0
