@@ -7,6 +7,7 @@ SQLite database — zero writes, zero LLM calls.
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -178,6 +179,13 @@ def render_text_tree(store_path: str | Path, *, request_id: str | None = None) -
     return '\n'.join(lines)
 
 
+def _brand_svg_b64(filename: str) -> str:
+    path = Path(__file__).resolve().parent / 'assets' / 'brand' / filename
+    if not path.is_file():
+        return ''
+    return base64.b64encode(path.read_bytes()).decode('ascii')
+
+
 def render_html(store_path: str | Path, *, request_id: str | None = None) -> str:
     """Render a self-contained interactive split-pane Tree + Detail HTML explorer."""
     snap = load_snapshot(store_path, request_id=request_id)
@@ -189,7 +197,11 @@ def render_html(store_path: str | Path, *, request_id: str | None = None) -> str
         v['shared_models'] = judge_shares_model(v, goals_by_req.get(v['request_id'], []))
 
     payload_json = json.dumps(snap, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
-    return _HTML_TEMPLATE.replace('__ANCOR_DATA_JSON__', payload_json)
+    html = _HTML_TEMPLATE.replace('__ANCOR_DATA_JSON__', payload_json)
+    html = html.replace('__ANCOR_FAVICON_B64__', _brand_svg_b64('ancor-favicon.svg'))
+    html = html.replace('__ANCOR_MARK_DARK_B64__', _brand_svg_b64('ancor-mark-dark.svg'))
+    html = html.replace('__ANCOR_MARK_LIGHT_B64__', _brand_svg_b64('ancor-mark-light.svg'))
+    return html
 
 
 _HTML_TEMPLATE = """<!DOCTYPE html>
@@ -198,6 +210,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ANCOR Explorer</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,__ANCOR_FAVICON_B64__">
 <style>
 :root {
   --bg: #0b0f14;
@@ -262,8 +275,11 @@ button, input { font: inherit; color: inherit; }
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; letter-spacing: .02em; white-space: nowrap; }
-.brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; letter-spacing: .04em; white-space: nowrap; }
+.brand-logo { width: 26px; height: 26px; display: block; flex-shrink: 0; }
+.brand-logo-light { display: none; }
+[data-theme="light"] .brand-logo-dark { display: none; }
+[data-theme="light"] .brand-logo-light { display: block; }
 .stats { display: flex; align-items: center; gap: 6px; margin-left: 4px; }
 .stat-pill {
   display: inline-flex; align-items: center; gap: 5px;
@@ -456,7 +472,11 @@ details.fold[open] summary { margin-bottom: 8px; }
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="brand-dot"></span>ANCOR Explorer</div>
+  <div class="brand">
+    <img class="brand-logo brand-logo-dark" src="data:image/svg+xml;base64,__ANCOR_MARK_DARK_B64__" alt="ANCOR">
+    <img class="brand-logo brand-logo-light" src="data:image/svg+xml;base64,__ANCOR_MARK_LIGHT_B64__" alt="ANCOR">
+    <span>ANCOR</span>
+  </div>
   <div class="stats" id="topStats"></div>
   <div class="spacer"></div>
   <input id="searchBox" class="search" type="search" placeholder="搜索需求 / Goal / 摘要…">

@@ -1,5 +1,13 @@
 [English](README.md) | **简体中文**
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ancor/assets/brand/ancor-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="ancor/assets/brand/ancor-logo-light.svg">
+    <img alt="ANCOR — 人–AI 协作系统" src="ancor/assets/brand/ancor-logo-light.svg" width="420">
+  </picture>
+</p>
+
 # ANCOR
 
 ANCOR（AI-Native Coordination Runtime）把长时间、跨步骤的工作，从一次性对话变成可确认、可追踪、可验收、自动调度执行的正式请求。

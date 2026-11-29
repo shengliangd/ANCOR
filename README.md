@@ -1,5 +1,13 @@
 **English** | [简体中文](README.zh-CN.md)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ancor/assets/brand/ancor-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="ancor/assets/brand/ancor-logo-light.svg">
+    <img alt="ANCOR — Human-AI Collaboration System" src="ancor/assets/brand/ancor-logo-light.svg" width="420">
+  </picture>
+</p>
+
 # ANCOR
 
 **ANCOR (AI-Native Coordination Runtime) turns long-running, multi-step work from a one-off chat into a formal request that is explicitly confirmed, traceable, reviewable, and automatically scheduled.**

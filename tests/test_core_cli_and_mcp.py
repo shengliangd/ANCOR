@@ -191,10 +191,16 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     app = create_serve_app(cfg)
     client = TestClient(app)
     assert client.get('/health').status_code == 200
+    assert client.get('/favicon.svg').status_code == 200
+    assert client.get('/favicon.ico').status_code == 200
+    assert client.get('/brand/ancor-mark-dark.svg').status_code == 200
     ov = client.get('/api/overview')
     assert ov.status_code == 200
     assert ov.json()['requests']['count'] == 1
-    assert client.get('/').status_code == 200
+    page = client.get('/')
+    assert page.status_code == 200
+    assert 'data:image/svg+xml;base64,' in page.text
+    assert 'brand-logo-dark' in page.text
 
     # Installer across hermes / codex / agy / dsh in isolated fake home
     fake_home = tmp_path / 'home'
