@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 
-from .backends import BackendRegistry, BackendRouter, LaunchSpec
+from .backends import BackendRegistry, BackendRouter, LaunchSpec, ensure_readonly_workspace
 from .config import AncorConfig, load_config
 from .goals import GoalStore, is_pid_alive, default_process_killer
 from .host import STALLED_COOLDOWN_SECONDS, find_stalled_active_requests, goal_summary
@@ -218,6 +218,7 @@ class AncorDaemon:
             extra_args=route.args,
             mcp_command=_default_mcp_command(self.config, 'root'),
             env={'ANCOR_STORE_PATH': str(self.config.store_path)},
+            cwd=ensure_readonly_workspace(self.config.runtime_dir),
             mcp_auto_approve=True,
         )
         cmd, env, files = route.backend.build_command(spec)
@@ -239,6 +240,7 @@ class AncorDaemon:
             extra_args=route.args,
             mcp_command=_default_mcp_command(self.config, 'judge'),
             env={'ANCOR_STORE_PATH': str(self.config.store_path)},
+            cwd=ensure_readonly_workspace(self.config.runtime_dir),
             mcp_auto_approve=True,
         )
         cmd, env, temp_files = route.backend.build_command(spec)

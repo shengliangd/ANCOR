@@ -63,6 +63,8 @@ Include, when relevant:
 
 Context should be structured as distinct facts, preferably one fact per point. Exact paths and inventories are not noise when they prevent the executor from guessing.
 
+Request content must be self-contained: do not reference the assistant's own confirmation drafts, draft file paths, or confirmation workflow, and do not instruct executors to consult prior drafts to fill in missing requirements. Retain only real data sources, delivery paths, and technical baselines needed for execution.
+
 Context must not become a chronological progress report. Separate durable state from transient activity:
 
 - Acceptable: `The source data is under /source and the target mount is /target; the registry currently has 24 rows.`

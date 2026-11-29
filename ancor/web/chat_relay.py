@@ -19,7 +19,7 @@ from pathlib import Path
 import sys
 from typing import Any, AsyncIterator
 
-from ..backends import BackendRegistry, ExecutionBackend, LaunchSpec
+from ..backends import BackendRegistry, ExecutionBackend, LaunchSpec, ensure_readonly_workspace
 from ..config import AncorConfig
 from ..prompt_loader import load_interactor_prompt
 from .chat_store import ChatStore
@@ -360,6 +360,8 @@ class ChatRelay:
                     error_text = str(ev['error'])
                     buf.publish({'type': 'error', 'error': error_text})
 
+            readonly_cwd = ensure_readonly_workspace(self.config.runtime_dir)
+
             # Try Warm Persistent Session first (registered warm-session adapters)
             warm = self.session_pool.get_or_create(
                 thread_id,
@@ -368,7 +370,10 @@ class ChatRelay:
                 extra_args=list(option.args),
                 mcp_url=self.mcp_url,
                 mcp_command=_mcp_command(self.config, 'web_interactor'),
-                env={'ANCOR_STORE_PATH': str(self.config.store_path)},
+                env={
+                    'ANCOR_STORE_PATH': str(self.config.store_path),
+                    'ANCOR_LAUNCH_CWD': str(readonly_cwd),
+                },
             )
             used_warm = False
             if warm is not None:
@@ -410,6 +415,7 @@ class ChatRelay:
                     mcp_command=_mcp_command(self.config, 'web_interactor'),
                     mcp_url=self.mcp_url,
                     env={'ANCOR_STORE_PATH': str(self.config.store_path)},
+                    cwd=readonly_cwd,
                     mcp_auto_approve=True,
                 )
                 cmd, env, temp_files = backend.build_command(spec)

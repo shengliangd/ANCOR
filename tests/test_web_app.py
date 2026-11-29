@@ -369,7 +369,7 @@ def test_warm_codex_app_server_reuses_single_process_and_streams_deltas(tmp_path
 import json, os, sys
 
 with open({str(trace_file)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"pid": os.getpid(), "argv": sys.argv[1:]}}) + "\\n")
+    fh.write(json.dumps({{"pid": os.getpid(), "argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME")}}) + "\\n")
 
 turn_no = 0
 for raw in sys.stdin:
@@ -436,6 +436,7 @@ backends:
     spawns = [json.loads(line) for line in trace_file.read_text(encoding='utf-8').splitlines()]
     assert len(spawns) == 1
     assert spawns[0]['argv'][0] == 'app-server'
+    assert spawns[0]['codex_home'] == str((tmp_path / 'codex-home').resolve())
     assert 'mcp_servers.ancor_managed.default_tools_approval_mode="approve"' in spawns[0]['argv']
 
     # LiveTurnBuffer replays buffered events to late subscribers

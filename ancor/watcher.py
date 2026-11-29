@@ -523,7 +523,7 @@ class GoalRunner:
                 self.goal_store.bind_session(goal_id, session_id)
 
     def _build_backend_launch(self, goal: dict, signals: list[dict]):
-        from .backends.base import LaunchSpec
+        from .backends.base import LaunchSpec, resolve_goal_workspace
         router = self.backend_router
         policy = self.rotation_policy or SessionRotationPolicy()
         now = float(self.goal_store.clock())
@@ -575,6 +575,8 @@ class GoalRunner:
             shift_seq=shift['shift_seq'], rotation_reason=rotation_reason,
         )
         mcp_cmd = self.mcp_command_builder('goal', goal['goal_id']) if self.mcp_command_builder else []
+        runtime_dir = Path(self.goal_store.store.path).expanduser().resolve().parent
+        workspace_cwd, extra_dirs = resolve_goal_workspace(goal, runtime_dir)
         spec = LaunchSpec(
             role='goal',
             entry_point='runtime',
@@ -586,6 +588,8 @@ class GoalRunner:
             extra_args=route.args,
             mcp_command=mcp_cmd,
             env={'ANCOR_STORE_PATH': self.goal_store.store.path},
+            cwd=workspace_cwd,
+            writable_dirs=extra_dirs,
             mcp_auto_approve=True,
         )
         cmd, env, temp_files = route.backend.build_command(spec)

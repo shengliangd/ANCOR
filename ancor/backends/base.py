@@ -5,11 +5,68 @@ import asyncio
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 from typing import Any, Literal
 
 RoleName = Literal['root', 'goal', 'judge', 'interactor']
+_SAFE_DIR_RE = re.compile(r'[^A-Za-z0-9._-]+')
+
+
+def ensure_readonly_workspace(runtime_dir: Path) -> Path:
+    """Return a clean, isolated directory for read-only roles (root/judge/interactor)."""
+    path = Path(runtime_dir).expanduser().resolve() / 'workspaces' / '_readonly'
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def resolve_goal_workspace(goal: dict[str, Any], runtime_dir: Path) -> tuple[Path, list[Path]]:
+    """Resolve primary cwd and extra writable dirs for a goal without inheriting daemon cwd.
+
+    Priority:
+      1. Existing directories (or parent dirs of existing files) declared in
+         ``scope.writable_paths`` / ``budget.allowed.writable_paths``.
+      2. Isolated per-goal fallback directory ``<runtime_dir>/workspaces/<goal_id>/``.
+    """
+    raw_paths: list[str] = []
+    scope = goal.get('scope')
+    if isinstance(scope, dict):
+        wp = scope.get('writable_paths')
+        if isinstance(wp, list):
+            raw_paths.extend(p for p in wp if isinstance(p, str) and p.strip())
+    budget = goal.get('budget')
+    if isinstance(budget, dict):
+        allowed = budget.get('allowed')
+        if isinstance(allowed, dict):
+            wp = allowed.get('writable_paths')
+            if isinstance(wp, list):
+                raw_paths.extend(p for p in wp if isinstance(p, str) and p.strip())
+
+    resolved_dirs: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        candidate = Path(raw.strip()).expanduser()
+        if not candidate.is_absolute():
+            continue
+        candidate = candidate.resolve()
+        target: Path | None = None
+        if candidate.is_dir():
+            target = candidate
+        elif candidate.is_file():
+            target = candidate.parent
+        if target is not None and target not in seen:
+            seen.add(target)
+            resolved_dirs.append(target)
+
+    if resolved_dirs:
+        return resolved_dirs[0], resolved_dirs[1:]
+
+    raw_id = str(goal.get('goal_id') or 'default').strip()
+    safe_id = _SAFE_DIR_RE.sub('_', raw_id).strip('._') or 'default'
+    fallback = Path(runtime_dir).expanduser().resolve() / 'workspaces' / safe_id
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback, []
 
 
 def cleanup_launch_files(paths: list[Path]) -> None:
@@ -66,6 +123,7 @@ class LaunchSpec:
     mcp_url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     cwd: Path | None = None
+    writable_dirs: list[Path] = field(default_factory=list)
     mcp_auto_approve: bool = False
     # The interaction owner is independent of the CLI used to run the agent.
     entry_point: Literal['web', 'runtime'] | None = None
@@ -184,6 +242,8 @@ class ExecutionBackend:
                 merged.pop(key, None)
         merged.update(self.env)
         merged.update(spec.env)
+        if spec.cwd is not None and not merged.get('ANCOR_LAUNCH_CWD'):
+            merged['ANCOR_LAUNCH_CWD'] = str(spec.cwd)
         merged['ANCOR_ROLE'] = spec.role
         if spec.entry_point:
             merged['ANCOR_ENTRY_POINT'] = spec.entry_point

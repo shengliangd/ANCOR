@@ -27,8 +27,11 @@ def test_launches_receive_only_their_role_instructions(role):
         role=role, goal_id='g1' if role == 'goal' else None,
         prompt='continue', system_prompt=augmented,
     ))
-    assert augmented in cmd[-1]
-    assert cmd[-1].endswith('continue')
+    import json
+    expected_cfg = f'developer_instructions={json.dumps(augmented.strip(), ensure_ascii=False)}'
+    assert expected_cfg in cmd
+    assert cmd[cmd.index(expected_cfg) - 1] == '-c'
+    assert cmd[-1] == 'continue'
 
 
 def test_unknown_execution_role_is_rejected():

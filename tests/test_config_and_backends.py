@@ -180,10 +180,94 @@ def test_codex_backend_command_mcp_injection_and_readonly_fence():
         mcp_command=mcp_cmd,
     ))
     assert rcmd[:3] == ['codex', 'exec', 'resume']
+    assert '--dangerously-bypass-approvals-and-sandbox' not in rcmd
+    assert '--approve-for-me' not in rcmd
     assert rcmd[-2:] == ['thread-abc', 'continue work']
 
     ev = be.parse_output_line(json.dumps({'type': 'thread.started', 'thread_id': 'thread-xyz'}))
     assert ev is not None and ev.kind == 'session' and ev.session_id == 'thread-xyz'
+
+
+def test_codex_backend_goal_defaults_to_approve_for_me_with_explicit_overrides():
+    mcp_cmd = [sys.executable, '-m', 'ancor.cli.main', 'mcp', '--role', 'goal']
+
+    default_be = CodexBackend(name='codex', command='codex')
+    cmd, _, _ = default_be.build_command(LaunchSpec(
+        role='goal', goal_id='g1', prompt='implement feature', mcp_command=mcp_cmd,
+    ))
+    assert '--approve-for-me' in cmd
+    assert '--dangerously-bypass-approvals-and-sandbox' not in cmd
+    assert '-s' not in cmd
+
+    bypass_be = CodexBackend(name='codex', command='codex', extra={'bypass_sandbox': True})
+    bcmd, _, _ = bypass_be.build_command(LaunchSpec(
+        role='goal', goal_id='g1', prompt='implement feature', mcp_command=mcp_cmd,
+    ))
+    assert '--dangerously-bypass-approvals-and-sandbox' in bcmd
+    assert '--approve-for-me' not in bcmd
+
+    brcmd, _, _ = bypass_be.build_command(LaunchSpec(
+        role='goal', goal_id='g1', session_id='thread-1', prompt='continue', mcp_command=mcp_cmd,
+    ))
+    assert '--dangerously-bypass-approvals-and-sandbox' in brcmd
+
+    sandbox_be = CodexBackend(name='codex', command='codex', extra={'sandbox': 'workspace-write'})
+    scmd, _, _ = sandbox_be.build_command(LaunchSpec(
+        role='goal', goal_id='g1', prompt='implement feature', mcp_command=mcp_cmd,
+    ))
+    assert scmd[scmd.index('-s') + 1] == 'workspace-write'
+    assert '--approve-for-me' not in scmd
+    assert '--dangerously-bypass-approvals-and-sandbox' not in scmd
+
+
+def test_workspace_resolution_and_codex_add_dir(tmp_path):
+    from ancor.backends import ensure_readonly_workspace, resolve_goal_workspace
+
+    runtime_dir = tmp_path / 'runtime'
+    ro_dir = ensure_readonly_workspace(runtime_dir)
+    assert ro_dir == (runtime_dir / 'workspaces' / '_readonly').resolve()
+    assert ro_dir.is_dir()
+
+    # Fallback creates isolated per-goal directory when no writable_paths exist.
+    fallback_cwd, fallback_extras = resolve_goal_workspace({'goal_id': 'goal-42'}, runtime_dir)
+    assert fallback_cwd == (runtime_dir / 'workspaces' / 'goal-42').resolve()
+    assert fallback_cwd.is_dir()
+    assert fallback_extras == []
+
+    # Existing writable_paths map first dir to cwd, rest to writable_dirs (files map to parent).
+    repo_a = tmp_path / 'repo_a'
+    repo_b = tmp_path / 'repo_b'
+    repo_a.mkdir()
+    repo_b.mkdir()
+    file_in_b = repo_b / 'notes.md'
+    file_in_b.write_text('hi')
+    missing = tmp_path / 'does_not_exist'
+
+    goal = {
+        'goal_id': 'goal-99',
+        'scope': {'writable_paths': [str(missing), 'relative/path', str(repo_a), str(file_in_b)]},
+        'budget': {'allowed': {'writable_paths': [str(repo_a), str(repo_b)]}},
+    }
+    cwd, extras = resolve_goal_workspace(goal, runtime_dir)
+    assert cwd == repo_a.resolve()
+    assert extras == [repo_b.resolve()]
+
+    # CodexBackend passes -C, --add-dir, and ANCOR_LAUNCH_CWD for goal; never --add-dir for readonly roles.
+    be = CodexBackend(name='codex', command='codex')
+    cmd, env, _ = be.build_command(LaunchSpec(
+        role='goal', goal_id='goal-99', prompt='work', cwd=cwd, writable_dirs=[cwd, *extras],
+    ))
+    assert cmd[cmd.index('-C') + 1] == str(cwd)
+    add_dirs = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == '--add-dir']
+    assert add_dirs == [str(repo_b.resolve())]
+    assert env['ANCOR_LAUNCH_CWD'] == str(cwd)
+
+    ro_cmd, ro_env, _ = be.build_command(LaunchSpec(
+        role='judge', prompt='review', cwd=ro_dir, writable_dirs=[repo_a],
+    ))
+    assert ro_cmd[ro_cmd.index('-C') + 1] == str(ro_dir)
+    assert '--add-dir' not in ro_cmd
+    assert ro_env['ANCOR_LAUNCH_CWD'] == str(ro_dir)
 
 
 @pytest.mark.parametrize('use_http', [False, True])
@@ -226,6 +310,84 @@ def test_codex_managed_launch_does_not_create_native_server_without_transport(tm
     command, _, _ = backend.build_command(spec)
     assert 'mcp_servers.ancor.enabled=false' not in command
     assert 'mcp_servers.ancor_managed.command="ancor"' in command
+
+
+def test_codex_isolated_codex_home_syncs_auth_and_config_and_respects_overrides(tmp_path, monkeypatch):
+    import os
+
+    user_codex = tmp_path / 'user_codex'
+    user_codex.mkdir()
+    src_auth = user_codex / 'auth.json'
+    src_auth.write_text('{"token":"v1"}', encoding='utf-8')
+    src_cfg = user_codex / 'config.toml'
+    src_cfg.write_text('model = "gpt-5.3-codex"\n[mcp_servers.ancor]\ncommand = "ancor"\n', encoding='utf-8')
+    (user_codex / 'models.json').write_text('{"models":[]}', encoding='utf-8')
+    (user_codex / 'sessions').mkdir()
+    (user_codex / 'sessions' / 'user-session.jsonl').write_text('{}\n', encoding='utf-8')
+    (user_codex / 'state_5.sqlite').write_text('not-synced', encoding='utf-8')
+
+    monkeypatch.setenv('CODEX_HOME', str(user_codex))
+    store_path = tmp_path / 'ancor_runtime' / 'ancor.db'
+
+    be = CodexBackend(name='codex', command='codex')
+    spec = LaunchSpec(
+        role='interactor',
+        entry_point='web',
+        prompt='hello',
+        mcp_command=['ancor', 'mcp'],
+        env={'ANCOR_STORE_PATH': str(store_path)},
+        mcp_auto_approve=True,
+    )
+    cmd, env, _ = be.build_command(spec)
+
+    isolated = (store_path.parent / 'codex-home').resolve()
+    assert env['CODEX_HOME'] == str(isolated)
+    assert (isolated / 'auth.json').read_text(encoding='utf-8') == '{"token":"v1"}'
+    assert (isolated / 'config.toml').read_text(encoding='utf-8') == src_cfg.read_text(encoding='utf-8')
+    assert (isolated / 'models.json').read_text(encoding='utf-8') == '{"models":[]}'
+    assert not (isolated / 'sessions').exists()
+    assert not (isolated / 'state_5.sqlite').exists()
+    assert 'mcp_servers.ancor.enabled=false' in cmd
+
+    # A fresher refreshed auth.json inside isolated CODEX_HOME is preserved.
+    dst_auth = isolated / 'auth.json'
+    dst_auth.write_text('{"token":"refreshed"}', encoding='utf-8')
+    src_stat = src_auth.stat()
+    os.utime(dst_auth, ns=(src_stat.st_atime_ns + 5_000_000_000, src_stat.st_mtime_ns + 5_000_000_000))
+    # User config.toml updates still propagate.
+    src_cfg.write_text('model = "gpt-5.4"\n', encoding='utf-8')
+
+    cmd2, env2, _ = be.build_command(spec)
+    assert env2['CODEX_HOME'] == str(isolated)
+    assert dst_auth.read_text(encoding='utf-8') == '{"token":"refreshed"}'
+    assert (isolated / 'config.toml').read_text(encoding='utf-8') == 'model = "gpt-5.4"\n'
+    assert 'mcp_servers.ancor.enabled=false' not in cmd2
+
+    # A newer source auth.json (e.g. after `codex login`) overwrites the older isolated copy.
+    src_auth.write_text('{"token":"relogin"}', encoding='utf-8')
+    dst_stat = dst_auth.stat()
+    os.utime(src_auth, ns=(dst_stat.st_atime_ns + 5_000_000_000, dst_stat.st_mtime_ns + 5_000_000_000))
+    be.build_command(spec)
+    assert dst_auth.read_text(encoding='utf-8') == '{"token":"relogin"}'
+
+    # Opt-out via isolate_codex_home=False keeps user's CODEX_HOME.
+    shared_be = CodexBackend(name='codex', command='codex', extra={'isolate_codex_home': False})
+    _, shared_env, _ = shared_be.build_command(spec)
+    assert shared_env['CODEX_HOME'] == str(user_codex)
+
+    # Custom isolated path via extra.codex_home.
+    custom_dir = tmp_path / 'custom_isolated'
+    custom_be = CodexBackend(name='codex', command='codex', extra={'codex_home': str(custom_dir)})
+    _, custom_env, _ = custom_be.build_command(spec)
+    assert custom_env['CODEX_HOME'] == str(custom_dir.resolve())
+    assert (custom_dir / 'auth.json').read_text(encoding='utf-8') == '{"token":"relogin"}'
+
+    # Explicit backend env CODEX_HOME is respected without syncing.
+    explicit_dir = tmp_path / 'explicit_codex'
+    explicit_be = CodexBackend(name='codex', command='codex', env={'CODEX_HOME': str(explicit_dir)})
+    _, explicit_env, _ = explicit_be.build_command(spec)
+    assert explicit_env['CODEX_HOME'] == str(explicit_dir)
+    assert not explicit_dir.exists()
 
 
 def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monkeypatch):

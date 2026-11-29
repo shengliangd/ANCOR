@@ -150,8 +150,8 @@ class CodexAppServerSession(WarmSession):
             mcp_auto_approve=True,
         )
         assert isinstance(self.backend, CodexBackend)
-        mcp_args = self.backend._mcp_config_args(spec)
-        merged_env = self.backend._base_env(spec)
+        merged_env = self.backend.prepare_env(spec)
+        mcp_args = self.backend._mcp_config_args(spec, env=merged_env)
         cmd = [
             self.backend.command,
             'app-server',

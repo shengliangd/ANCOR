@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from pathlib import Path
+import tempfile
 import tomllib
 
 from .base import BackendCapabilities, ChatStreamEvent, ExecutionBackend, LaunchSpec, OutputEvent
+
+log = logging.getLogger(__name__)
 
 
 def _toml_str(value: str) -> str:
@@ -14,6 +19,80 @@ def _toml_str(value: str) -> str:
 
 def _toml_str_list(values: list[str]) -> str:
     return '[' + ', '.join(_toml_str(v) for v in values) + ']'
+
+
+def _atomic_write_bytes(
+    dst: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    mtime_ns: tuple[int, int] | None = None,
+) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.name}.', suffix='.tmp', dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        if mtime_ns is not None:
+            os.utime(tmp_path, ns=mtime_ns)
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _sync_isolated_codex_home(source_home: Path, target_home: Path) -> None:
+    """Prepare an isolated CODEX_HOME with auth/config synced from the user's Codex dir.
+
+    Session histories, SQLite state, and daemon sockets remain strictly inside
+    ``target_home`` so ANCOR sessions never appear in the user's Codex UI.
+    """
+    target_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if source_home == target_home or not source_home.is_dir():
+        return
+
+    # Sync auth.json only when missing or source is newer so OAuth token refreshes
+    # written inside target_home are not overwritten by an older copy.
+    src_auth = source_home / 'auth.json'
+    dst_auth = target_home / 'auth.json'
+    try:
+        if src_auth.is_file():
+            src_stat = src_auth.stat()
+            need_copy = not dst_auth.is_file()
+            if not need_copy:
+                dst_stat = dst_auth.stat()
+                need_copy = src_stat.st_mtime_ns > dst_stat.st_mtime_ns
+            if need_copy:
+                _atomic_write_bytes(
+                    dst_auth,
+                    src_auth.read_bytes(),
+                    mode=0o600,
+                    mtime_ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns),
+                )
+    except OSError as exc:
+        log.debug('Failed to sync auth.json into isolated CODEX_HOME %s: %s', target_home, exc)
+
+    # Sync config.toml and models.json whenever content changes so model/provider/MCP
+    # updates in the user's Codex config take effect immediately.
+    for filename in ('config.toml', 'models.json'):
+        src_file = source_home / filename
+        dst_file = target_home / filename
+        try:
+            if not src_file.is_file():
+                continue
+            src_bytes = src_file.read_bytes()
+            if dst_file.is_file():
+                try:
+                    if dst_file.read_bytes() == src_bytes:
+                        continue
+                except OSError:
+                    pass
+            mode = src_file.stat().st_mode & 0o777
+            _atomic_write_bytes(dst_file, src_bytes, mode=mode)
+        except OSError as exc:
+            log.debug('Failed to sync %s into isolated CODEX_HOME %s: %s', filename, target_home, exc)
 
 
 class CodexBackend(ExecutionBackend):
@@ -26,12 +105,37 @@ class CodexBackend(ExecutionBackend):
         supports_model_telemetry=True,
     )
 
-    def _mcp_config_args(self, spec: LaunchSpec) -> list[str]:
+    def _resolve_isolated_codex_home(self, spec: LaunchSpec, merged_env: dict[str, str]) -> Path | None:
+        if self.extra.get('isolate_codex_home') is False:
+            return None
+        if self.env.get('CODEX_HOME') or spec.env.get('CODEX_HOME'):
+            return None
+        explicit = self.extra.get('codex_home')
+        if explicit:
+            return Path(str(explicit)).expanduser().resolve()
+        store_path = merged_env.get('ANCOR_STORE_PATH')
+        if store_path:
+            return Path(store_path).expanduser().resolve().parent / 'codex-home'
+        return None
+
+    def prepare_env(self, spec: LaunchSpec) -> dict[str, str]:
+        env = self._base_env(spec)
+        target_home = self._resolve_isolated_codex_home(spec, env)
+        if target_home is None:
+            return env
+        source_home = Path(
+            env.get('CODEX_HOME') or (Path(env.get('HOME') or Path.home()) / '.codex')
+        ).expanduser().resolve()
+        _sync_isolated_codex_home(source_home, target_home)
+        env['CODEX_HOME'] = str(target_home)
+        return env
+
+    def _mcp_config_args(self, spec: LaunchSpec, *, env: dict[str, str] | None = None) -> list[str]:
         namespace = 'ancor_managed' if spec.entry_point else 'ancor'
         disabled_native = []
         if spec.entry_point:
-            env = self._base_env(spec)
-            codex_home = Path(env.get('CODEX_HOME') or (Path(env.get('HOME') or Path.home()) / '.codex'))
+            eff_env = env if env is not None else self.prepare_env(spec)
+            codex_home = Path(eff_env.get('CODEX_HOME') or (Path(eff_env.get('HOME') or Path.home()) / '.codex'))
             try:
                 with (codex_home / 'config.toml').open('rb') as config_file:
                     native_servers = tomllib.load(config_file).get('mcp_servers', {})
@@ -68,11 +172,13 @@ class CodexBackend(ExecutionBackend):
         return [*disabled_native, *out, *approval_args]
 
     def build_command(self, spec: LaunchSpec) -> tuple[list[str], dict[str, str], list[Path]]:
-        env = self._base_env(spec)
-        mcp_args = self._mcp_config_args(spec)
+        env = self.prepare_env(spec)
+        mcp_args = self._mcp_config_args(spec, env=env)
         prompt = spec.prompt
-        if spec.system_prompt and (not spec.session_id or spec.entry_point):
-            prompt = f'{spec.system_prompt.strip()}\n\n---\n\n{spec.prompt}'
+        instructions_args = (
+            ['-c', f'developer_instructions={_toml_str(spec.system_prompt.strip())}']
+            if spec.system_prompt and spec.system_prompt.strip() else []
+        )
 
         if spec.session_id:
             cmd = [
@@ -80,12 +186,13 @@ class CodexBackend(ExecutionBackend):
                 'exec', 'resume',
                 '--json',
                 '--skip-git-repo-check',
+                *instructions_args,
                 *mcp_args,
                 *self.default_args,
                 *spec.extra_args,
             ]
             if spec.role == 'goal' and '--dangerously-bypass-approvals-and-sandbox' not in cmd:
-                if self.extra.get('bypass_sandbox', True):
+                if self.extra.get('bypass_sandbox', False):
                     cmd.append('--dangerously-bypass-approvals-and-sandbox')
             cmd.extend([spec.session_id, prompt])
             return cmd, env, []
@@ -100,14 +207,23 @@ class CodexBackend(ExecutionBackend):
             cmd.extend(['-s', 'read-only'])
         elif self.extra.get('sandbox'):
             cmd.extend(['-s', str(self.extra['sandbox'])])
-        elif self.extra.get('bypass_sandbox', True):
+        elif self.extra.get('bypass_sandbox', False):
             cmd.append('--dangerously-bypass-approvals-and-sandbox')
         else:
-            cmd.extend(['-s', 'workspace-write'])
+            cmd.append('--approve-for-me')
 
         if spec.cwd is not None:
             cmd.extend(['-C', str(spec.cwd)])
+        if spec.role not in {'root', 'judge', 'interactor'} and spec.writable_dirs:
+            cwd_resolved = spec.cwd.resolve() if spec.cwd is not None else None
+            seen_dirs: set[Path] = {cwd_resolved} if cwd_resolved is not None else set()
+            for extra_dir in spec.writable_dirs:
+                resolved = extra_dir.resolve()
+                if resolved not in seen_dirs:
+                    seen_dirs.add(resolved)
+                    cmd.extend(['--add-dir', str(extra_dir)])
 
+        cmd.extend(instructions_args)
         cmd.extend(self.default_args)
         cmd.extend(spec.extra_args)
         cmd.extend(mcp_args)

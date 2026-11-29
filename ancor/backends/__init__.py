@@ -1,5 +1,13 @@
 """Pluggable CLI execution backends for ANCOR; currently ships the Codex adapter."""
-from .base import BackendCapabilities, ChatStreamEvent, ExecutionBackend, LaunchSpec, OutputEvent
+from .base import (
+    BackendCapabilities,
+    ChatStreamEvent,
+    ExecutionBackend,
+    LaunchSpec,
+    OutputEvent,
+    ensure_readonly_workspace,
+    resolve_goal_workspace,
+)
 from .codex import CodexBackend
 from .registry import BackendRegistry, BackendRouter, ResolvedRoute
 
@@ -13,4 +21,6 @@ __all__ = [
     'LaunchSpec',
     'OutputEvent',
     'ResolvedRoute',
+    'ensure_readonly_workspace',
+    'resolve_goal_workspace',
 ]
