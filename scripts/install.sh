@@ -124,12 +124,13 @@ log "Verification passed."
 # 5. If an ANCOR daemon is already running, prompt whether to restart (default: No)
 if "$BIN_DIR/ancor" daemon status 2>/dev/null \
     | "$VENV_DIR/bin/python" -c 'import json, sys; sys.exit(0 if json.load(sys.stdin).get("running") else 1)' 2>/dev/null; then
-  if [[ -r /dev/tty && -w /dev/tty ]]; then
+  if (: </dev/tty >/dev/tty) 2>/dev/null; then
     reply=""
     printf '\n[ancor-install] An ANCOR daemon is currently running. Restart it now? [y/N] ' >/dev/tty
     IFS= read -r reply </dev/tty || reply=""
+    reply="$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     case "$reply" in
-      y|Y|yes|YES)
+      y|yes)
         log "Restarting ANCOR daemon..."
         "$BIN_DIR/ancor" daemon restart
         ;;
