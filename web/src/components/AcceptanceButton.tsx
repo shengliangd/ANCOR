@@ -37,7 +37,22 @@ export function AcceptanceButton({ requestId, title, summary, artifacts, onAccep
         {Icons.check} 验收交付
       </button>
       {open && (
-        <dialog ref={dialog} className="workbench-dialog" aria-labelledby={`accept-title-${requestId}`} onCancel={(event) => { if (busy) event.preventDefault(); }} onClose={() => setOpen(false)}>
+        <dialog
+          ref={dialog}
+          className="workbench-dialog"
+          aria-labelledby={`accept-title-${requestId}`}
+          onClick={(e) => {
+            if (busy) return;
+            const el = dialog.current;
+            if (!el || e.target !== el) return;
+            const rect = el.getBoundingClientRect();
+            if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+              el.close();
+            }
+          }}
+          onCancel={(event) => { if (busy) event.preventDefault(); }}
+          onClose={() => setOpen(false)}
+        >
           <h3 id={`accept-title-${requestId}`}>确认验收此需求？</h3>
           <strong>{title}</strong>
           {summary && <p>{summary}</p>}

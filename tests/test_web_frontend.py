@@ -160,6 +160,8 @@ def test_delivery_preview_download_and_explicit_acceptance(tmp_path, monkeypatch
             if entry == 'request':
                 nav.get_by_role('button', name='需求', exact=True).click()
                 playwright.expect(page.get_by_role('heading', name='交付成果', exact=True)).to_be_visible()
+            else:
+                page.locator('.disclosure-row').first.click()
             playwright.expect(page.get_by_text('今日待办.md', exact=True)).to_be_visible()
             page.get_by_role('button', name='预览内容', exact=True).click()
             preview = page.get_by_role('dialog', name='交付成果预览')

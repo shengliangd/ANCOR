@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type {
+  ChangeRecord,
   FieldKey,
   GoalItem,
   RequestDetailPayload,
@@ -22,6 +23,13 @@ const FIELD_ORDER: Array<{ key: FieldKey; label: string }> = [
   { key: 'context', label: '背景' },
 ];
 
+const FIELD_LABEL: Record<string, string> = {
+  outcome: '目标',
+  constraint: '约束',
+  advice: '建议',
+  context: '背景',
+};
+
 const STATUS_META: Record<string, { label: string; cls: string; dot: string }> = {
   active: { label: '推进中', cls: 'badge-ok', dot: 'var(--ok)' },
   awaiting_acceptance: { label: '待验收', cls: 'badge-review', dot: 'var(--review)' },
@@ -35,6 +43,29 @@ const STATUS_META: Record<string, { label: string; cls: string; dot: string }> =
   blocked: { label: '阻塞', cls: 'badge-err', dot: 'var(--err)' },
   infeasible: { label: '不可行', cls: 'badge-err', dot: 'var(--err)' },
 };
+
+function resolveRequestBadge(status: string, openQuestionsCount: number, runningGoalsCount: number) {
+  if (status === 'active' && openQuestionsCount > 0 && runningGoalsCount === 0) {
+    return {
+      primary: { label: '等待确认', cls: 'badge-warn', dot: 'var(--warn)' },
+      showPendingTag: false,
+    };
+  }
+  return {
+    primary: STATUS_META[status] || STATUS_META.active,
+    showPendingTag: status === 'active' && openQuestionsCount > 0 && runningGoalsCount > 0,
+  };
+}
+
+function goalTimestamp(g: GoalItem): number {
+  const shifts = g.shifts || [];
+  let latest = 0;
+  for (const s of shifts) {
+    latest = Math.max(latest, s.finished_at || 0, s.started_at || 0);
+  }
+  const raw = g as any;
+  return Math.max(latest, Number(raw.updated_at) || 0, Number(raw.created_at) || 0);
+}
 
 function fmtTime(ts?: number | null): string {
   if (!ts) return '';
@@ -54,7 +85,230 @@ function summarizeChange(ops: Array<Record<string, any>>): string {
   if (first === 'cancel') return '取消需求';
   if (first === 'request_changes') return '退回修改';
   if (first === 'reply' || first === 'resolve_question') return '回复待确认问题';
+  if (first === 'title') return '修改需求标题';
   return `修订了 ${ops.length} 项需求内容`;
+}
+
+function describeOp(op: Record<string, any>): { tag: string; cls: string; text: string } {
+  const kind = op.op;
+  const fieldLbl = op.field ? FIELD_LABEL[op.field] || op.field : '';
+  if (kind === 'create') return { tag: '创建', cls: 'badge-ok', text: op.title || '初始化需求内容' };
+  if (kind === 'append') return { tag: `新增${fieldLbl ? `·${fieldLbl}` : ''}`, cls: 'badge-ok', text: op.body || '' };
+  if (kind === 'replace') return { tag: `修改${fieldLbl ? `·${fieldLbl}` : ''}`, cls: 'badge-warn', text: op.body || '' };
+  if (kind === 'invalidate') return { tag: '移除条目', cls: 'badge-err', text: op.old_body || `版本 ${(op.version_id || '').slice(0, 8)}` };
+  if (kind === 'title') return { tag: '标题', cls: 'badge-ai', text: op.title || '' };
+  if (kind === 'request_changes') return { tag: '退回修改', cls: 'badge-warn', text: op.feedback || '' };
+  if (kind === 'accept') return { tag: '验收', cls: 'badge-ok', text: '验收通过并结项' };
+  if (kind === 'pause') return { tag: '暂停', cls: 'badge-warn', text: op.reason || '暂停推进' };
+  if (kind === 'resume') return { tag: '恢复', cls: 'badge-ok', text: op.reason || '恢复推进' };
+  if (kind === 'cancel') return { tag: '取消', cls: 'badge-err', text: op.reason || '取消需求' };
+  return { tag: kind || '变更', cls: '', text: op.body || op.reason || '' };
+}
+
+interface SpecVersionSnapshot {
+  generation: number;
+  changeId: string;
+  actor: string;
+  timestamp: number;
+  title: string;
+  summary: string;
+  fields: Record<FieldKey, string[]>;
+  ops: Array<{ tag: string; cls: string; text: string }>;
+  isApproximate: boolean;
+}
+
+const CONTENT_OPS = new Set(['create', 'append', 'replace', 'invalidate', 'title']);
+
+function buildSpecVersions(detail: RequestDetailPayload): SpecVersionSnapshot[] {
+  const chrono = [...(detail.changes || [])].reverse();
+  const snapshots: SpecVersionSnapshot[] = [];
+  let fields: Record<FieldKey, string[]> = { outcome: [], constraint: [], advice: [], context: [] };
+  let title = detail.request.title;
+  let approx = false;
+
+  for (const c of chrono) {
+    const ops = c.operations || [];
+    const touchesContent = ops.some((o) => CONTENT_OPS.has(o.op)) || Boolean((c.result as any)?.content_changed);
+    if (!touchesContent) continue;
+
+    const nextFields: Record<FieldKey, string[]> = {
+      outcome: [...fields.outcome],
+      constraint: [...fields.constraint],
+      advice: [...fields.advice],
+      context: [...fields.context],
+    };
+
+    for (const op of ops) {
+      if (op.op === 'create') {
+        if (op.title) title = op.title;
+        const f = op.fields || {};
+        for (const k of ['outcome', 'constraint', 'advice', 'context'] as FieldKey[]) {
+          nextFields[k] = Array.isArray(f[k]) ? [...f[k]] : [];
+        }
+      } else if (op.op === 'append' && op.field && op.body) {
+        const k = op.field as FieldKey;
+        if (nextFields[k]) nextFields[k].push(op.body);
+      } else if (op.op === 'replace') {
+        approx = true;
+        const k = (op.field as FieldKey) || 'outcome';
+        if (op.body && nextFields[k] && !nextFields[k].includes(op.body)) {
+          nextFields[k].push(op.body);
+        }
+      } else if (op.op === 'invalidate') {
+        approx = true;
+      } else if (op.op === 'title' && op.title) {
+        title = op.title;
+      }
+    }
+
+    fields = nextFields;
+    const gen = c.result?.generation || (snapshots.length ? snapshots[snapshots.length - 1].generation + 1 : 1);
+    const existingIdx = snapshots.findIndex((s) => s.generation === gen);
+    const snap: SpecVersionSnapshot = {
+      generation: gen,
+      changeId: c.id,
+      actor: c.actor === 'web-user' ? '你' : c.actor,
+      timestamp: c.committed_at || c.created_at,
+      title,
+      summary: summarizeChange(ops),
+      fields: nextFields,
+      ops: ops.map(describeOp),
+      isApproximate: approx,
+    };
+    if (existingIdx >= 0) {
+      snapshots[existingIdx] = snap;
+    } else {
+      snapshots.push(snap);
+    }
+  }
+
+  // Ensure current generation is always represented accurately
+  const curGen = detail.request.generation || 1;
+  const curFields: Record<FieldKey, string[]> = {
+    outcome: (detail.fields.outcome || []).map((p) => p.body),
+    constraint: (detail.fields.constraint || []).map((p) => p.body),
+    advice: (detail.fields.advice || []).map((p) => p.body),
+    context: (detail.fields.context || []).map((p) => p.body),
+  };
+  const curIdx = snapshots.findIndex((s) => s.generation === curGen);
+  if (curIdx >= 0) {
+    snapshots[curIdx] = {
+      ...snapshots[curIdx],
+      title: detail.request.title,
+      fields: curFields,
+      isApproximate: false,
+    };
+  } else {
+    snapshots.push({
+      generation: curGen,
+      changeId: 'current',
+      actor: '当前',
+      timestamp: 0,
+      title: detail.request.title,
+      summary: '当前版本',
+      fields: curFields,
+      ops: [],
+      isApproximate: false,
+    });
+  }
+
+  return snapshots.sort((a, b) => b.generation - a.generation);
+}
+
+interface DeliveryRound {
+  id: string;
+  label: string;
+  roundNum: number;
+  timestamp: number;
+  summary: string;
+  decision?: 'accept' | 'reject' | 'escalate';
+  items: RequestDetailPayload['artifacts'];
+}
+
+function buildDeliveryVersions(detail: RequestDetailPayload): DeliveryRound[] {
+  const byPath = new Map(detail.artifacts.map((a) => [a.path, a]));
+  const resolveItems = (raw: Array<{ path?: string; desc?: string }>): RequestDetailPayload['artifacts'] => {
+    const out: RequestDetailPayload['artifacts'] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      const p = typeof item === 'string' ? item : item?.path;
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      const known = byPath.get(p);
+      if (known) {
+        out.push({ ...known, desc: (typeof item === 'object' && item?.desc) || known.desc });
+      }
+    }
+    return out;
+  };
+
+  const rawRounds: Array<{
+    id: string;
+    timestamp: number;
+    summary: string;
+    decision?: 'accept' | 'reject' | 'escalate';
+    items: RequestDetailPayload['artifacts'];
+  }> = [];
+
+  // 1. Collect rounds from Judge verdicts (each verdict represents a submitted delivery round)
+  for (const v of detail.judge_verdicts || []) {
+    const rawList: Array<{ path?: string; desc?: string }> =
+      v.artifacts && v.artifacts.length > 0
+        ? v.artifacts
+        : (v.evidence?.artifacts || []).map((p) => ({ path: p }));
+    const items = resolveItems(rawList);
+    if (items.length > 0) {
+      rawRounds.push({
+        id: `verdict:${v.id}`,
+        timestamp: v.created_at || 0,
+        summary: v.decision === 'accept' ? '核验通过' : v.decision === 'reject' ? '核验退回' : '升级待确认',
+        decision: v.decision,
+        items,
+      });
+    }
+  }
+
+  // 2. Collect rounds from completed goals that produced artifacts (if not identical to an existing round)
+  const existingKeys = new Set(rawRounds.map((r) => r.items.map((i) => i.path).sort().join('|')));
+  for (const g of detail.goals || []) {
+    const gArtifacts = ((g as any).result?.artifacts || []) as Array<{ path?: string; desc?: string }>;
+    const items = resolveItems(gArtifacts);
+    if (items.length === 0) continue;
+    const key = items.map((i) => i.path).sort().join('|');
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    rawRounds.push({
+      id: `goal:${g.goal_id}`,
+      timestamp: goalTimestamp(g),
+      summary: g.status === 'completed' ? '阶段交付' : '产出文件',
+      items,
+    });
+  }
+
+  // Fallback: single round with all current artifacts
+  if (rawRounds.length === 0 && detail.artifacts.length > 0) {
+    rawRounds.push({
+      id: 'all',
+      timestamp: 0,
+      summary: '当前交付',
+      items: detail.artifacts,
+    });
+  }
+
+  // Sort oldest-first to assign round numbers, then return newest-first
+  rawRounds.sort((a, b) => a.timestamp - b.timestamp);
+  const numbered: DeliveryRound[] = rawRounds.map((r, idx) => ({
+    ...r,
+    roundNum: idx + 1,
+    label: `第 ${idx + 1} 版`,
+  }));
+  return numbered.reverse();
+}
+
+interface ActiveChatContext {
+  requestId?: string | null;
+  questionId?: string | null;
+  kind?: string;
 }
 
 interface Props {
@@ -65,9 +319,12 @@ interface Props {
   detail: RequestDetailPayload | null;
   detailError: string | null;
   detailLoading: boolean;
+  activeChatContext?: ActiveChatContext | null;
+  isCreatingRequest?: boolean;
+  justUpdatedToken?: number | null;
   onRetryDetail: () => void;
   mobileDetailOpen: boolean;
-  onSelectRequest: (id: string) => void;
+  onSelectRequest: (id: string | null) => void;
   onMobileBack: () => void;
   onRefresh: () => void;
   onNewRequest: () => void;
@@ -85,6 +342,9 @@ export function RequestsView({
   detail,
   detailError,
   detailLoading,
+  activeChatContext,
+  isCreatingRequest = false,
+  justUpdatedToken,
   onRetryDetail,
   mobileDetailOpen,
   onSelectRequest,
@@ -101,7 +361,11 @@ export function RequestsView({
     requests.some((r) => !['accepted', 'cancelled', 'invalidated'].includes(r.status)) ? 'open' : 'all'
   );
   const [query, setQuery] = useState('');
-  const [subTab, setSubTab] = useState<'spec' | 'progress' | 'goals' | 'judge' | 'audit'>('spec');
+  const [subTab, setSubTab] = useState<'spec' | 'artifacts' | 'progress' | 'goals' | 'judge' | 'audit'>('spec');
+  const [viewingGen, setViewingGen] = useState<number | null>(null);
+  const [viewingDeliveryId, setViewingDeliveryId] = useState<string | null>(null);
+  const lastInitializedReq = useRef<string | null>(null);
+
   const draft = useDraft(`request:${selectedReqId}`, {
     stagingOps: [] as StagingOp[], editingVersionId: null as string | null, editingText: '',
     addDrafts: {} as Record<string, string>, addingField: null as FieldKey | null,
@@ -114,15 +378,55 @@ export function RequestsView({
   const [addingField, setAddingField] = useDraftField(draft, 'addingField');
   const [showDiffModal, setShowDiffModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [expandedQuestionId, setExpandedQuestionId] = useState<string | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const req = detail?.request.id === selectedReqId ? detail.request : undefined;
+  const artifactsCount = (detail?.artifacts || []).length;
+
+  // When switching to a different request, choose the most relevant default tab:
+  // delivered/accepted requests with artifacts open to Deliverables; active requests open to Spec.
+  useEffect(() => {
+    if (!req) return;
+    if (lastInitializedReq.current === req.id) return;
+    lastInitializedReq.current = req.id;
+    setViewingGen(null);
+    setViewingDeliveryId(null);
+    if ((req.status === 'awaiting_acceptance' || req.status === 'accepted') && artifactsCount > 0) {
+      setSubTab('artifacts');
+    } else {
+      setSubTab('spec');
+    }
+  }, [req?.id, req?.status, artifactsCount]);
+
+  // When right-side chat commits a change to this request, jump to latest spec view
+  useEffect(() => {
+    if (!justUpdatedToken) return;
+    setViewingGen(null);
+    setSubTab('spec');
+  }, [justUpdatedToken]);
+
   const effectiveTab = useMemo(() => {
+    if (subTab === 'artifacts' && artifactsCount === 0) return 'spec';
     if (!isAdv) {
-      return subTab === 'progress' ? 'progress' : 'spec';
+      if (subTab === 'progress' || subTab === 'artifacts') return subTab;
+      return 'spec';
     }
     return subTab === 'progress' ? 'goals' : subTab;
-  }, [isAdv, subTab]);
+  }, [isAdv, subTab, artifactsCount]);
+
+  const specVersions = useMemo(() => (detail ? buildSpecVersions(detail) : []), [detail]);
+  const deliveryVersions = useMemo(() => (detail ? buildDeliveryVersions(detail) : []), [detail]);
+  const activeDeliveryRound = useMemo(() => {
+    if (!deliveryVersions.length) return null;
+    if (viewingDeliveryId === 'all') return null;
+    return deliveryVersions.find((r) => r.id === viewingDeliveryId) || deliveryVersions[0];
+  }, [deliveryVersions, viewingDeliveryId]);
+  const activeVersion = useMemo(() => {
+    if (!req || viewingGen === null || viewingGen === req.generation) return null;
+    return specVersions.find((v) => v.generation === viewingGen) || null;
+  }, [req, viewingGen, specVersions]);
 
   const filteredRequests = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -136,8 +440,20 @@ export function RequestsView({
     });
   }, [requests, filter, query, isAdv]);
 
-  function handleSelect(id: string) {
+  // Clear selection when filter/search hides the currently selected request
+  const prevFilterRef = useRef({ filter, query });
+  useEffect(() => {
+    const changed = prevFilterRef.current.filter !== filter || prevFilterRef.current.query !== query;
+    prevFilterRef.current = { filter, query };
+    if (!changed || !selectedReqId) return;
+    if (!filteredRequests.some((r) => r.id === selectedReqId)) {
+      onSelectRequest(null);
+    }
+  }, [filter, query, filteredRequests, selectedReqId, onSelectRequest]);
+
+  function handleSelect(id: string | null) {
     setSelectedGoalId(null);
+    setViewingGen(null);
     onSelectRequest(id);
   }
 
@@ -179,10 +495,13 @@ export function RequestsView({
 
   function rememberBase() {
     if (!detail) return;
-    const req = detail.request;
-    draft.set((current) => ({ ...current, base: current.stagingOps.length && current.base ? current.base : {
-      generation: req.generation, title_version: req.title_version, control_version: req.control_version,
-    } }));
+    const r = detail.request;
+    draft.set((current) => ({
+      ...current,
+      base: current.stagingOps.length && current.base ? current.base : {
+        generation: r.generation, title_version: r.title_version, control_version: r.control_version,
+      },
+    }));
   }
 
   async function commitStaged() {
@@ -205,7 +524,6 @@ export function RequestsView({
         },
       });
       await api.commitChange(prop.id);
-      // Preserve text typed or edits made while the submitted changes were in flight.
       const submitted = new Set(stagingOps.map((op) => JSON.stringify(op)));
       setStagingOps((current) => current.filter((op) => !submitted.has(JSON.stringify(op))));
       setShowDiffModal(false);
@@ -249,25 +567,56 @@ export function RequestsView({
   const showRoster = !isMobile || !mobileDetailOpen;
   const showDetail = !isMobile || mobileDetailOpen;
 
-  const req = detail?.request.id === selectedReqId ? detail.request : undefined;
-  const openQs = (detail?.questions || []).filter((q) => q.state === 'open');
+  const allOpenQs = (detail?.questions || []).filter((q) => q.state === 'open');
+  const openQs = allOpenQs.filter((q) => (q.replies || []).length === 0);
+  const repliedQs = allOpenQs.filter((q) => (q.replies || []).length > 0);
+  const runningGoalsCount = (detail?.goals || []).filter((g) => g.status === 'running').length;
   const latestVerdict = detail?.judge_verdicts?.[0];
-  const st = req ? STATUS_META[req.status] || STATUS_META.active : STATUS_META.active;
+  const headerBadge = req
+    ? resolveRequestBadge(req.status, openQs.length, runningGoalsCount)
+    : { primary: STATUS_META.active, showPendingTag: false };
+  const st = headerBadge.primary;
 
-  const tabs: Array<{ key: typeof subTab; label: string }> = isAdv
+  const tabs: Array<{ key: typeof subTab; label: string; count?: number; countTone?: 'ok' | 'warn' }> = isAdv
     ? [
         { key: 'spec', label: '需求内容' },
-        { key: 'goals', label: '执行树 Goals' },
+        ...(artifactsCount > 0 ? [{ key: 'artifacts' as const, label: '交付成果', count: artifactsCount, countTone: 'ok' as const }] : []),
+        { key: 'goals', label: '执行树 Goals', count: openQs.length > 0 ? openQs.length : undefined, countTone: 'warn' as const },
         { key: 'judge', label: '核验 Judge' },
         { key: 'audit', label: '审计 Audit' },
       ]
     : [
         { key: 'spec', label: '需求内容' },
-        { key: 'progress', label: '推进进展' },
+        { key: 'progress', label: '推进进展', count: openQs.length > 0 ? openQs.length : undefined, countTone: 'warn' as const },
+        ...(artifactsCount > 0 ? [{ key: 'artifacts' as const, label: '交付成果', count: artifactsCount, countTone: 'ok' as const }] : []),
       ];
 
   const selectedGoal: GoalItem | undefined =
     detail?.goals.find((g) => g.goal_id === selectedGoalId) || detail?.goals[0];
+
+  const editable =
+    !!req && !activeVersion && req.status !== 'accepted' && req.status !== 'cancelled' && !req.target_status;
+
+  const emptyFields = useMemo(() => {
+    if (!detail || activeVersion) return [];
+    return FIELD_ORDER.filter(({ key }) => {
+      const pts = detail.fields[key] || [];
+      const appended = stagingOps.filter((o) => o.op === 'append' && o.field === key);
+      return pts.length === 0 && appended.length === 0 && addingField !== key;
+    });
+  }, [detail, activeVersion, stagingOps, addingField]);
+
+  const visibleFields = useMemo(() => {
+    if (!detail) return [];
+    if (activeVersion) {
+      return FIELD_ORDER.filter(({ key }) => (activeVersion.fields[key] || []).length > 0);
+    }
+    return FIELD_ORDER.filter(({ key }) => {
+      const pts = detail.fields[key] || [];
+      const appended = stagingOps.filter((o) => o.op === 'append' && o.field === key);
+      return pts.length > 0 || appended.length > 0 || addingField === key;
+    });
+  }, [detail, activeVersion, stagingOps, addingField]);
 
   return (
     <>
@@ -300,9 +649,18 @@ export function RequestsView({
             </div>
           </div>
 
-          <div className="scroll-area" style={{ flex: 1, padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div
+            className="scroll-area"
+            style={{ flex: 1, padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget && selectedReqId) {
+                handleSelect(null);
+              }
+            }}
+          >
             {filteredRequests.map((item) => {
-              const ist = STATUS_META[item.status] || STATUS_META.active;
+              const badge = resolveRequestBadge(item.status, item.open_questions_count, item.running_goals_count);
+              const ist = badge.primary;
               const active = item.id === selectedReqId && (!isMobile || mobileDetailOpen);
               return (
                 <div
@@ -317,13 +675,18 @@ export function RequestsView({
                     transition: 'all 140ms ease',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4, flexWrap: 'wrap' }}>
                     <span className={`badge ${ist.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
                       {ist.label}
                     </span>
-                    {item.open_questions_count > 0 && (
+                    {badge.showPendingTag && (
                       <span className="badge badge-warn" style={{ fontSize: 11, padding: '1px 7px' }}>
                         待确认
+                      </span>
+                    )}
+                    {activeChatContext?.requestId === item.id && (
+                      <span className="badge badge-ai" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                        对话中
                       </span>
                     )}
                     {isAdv && (
@@ -332,7 +695,7 @@ export function RequestsView({
                       </span>
                     )}
                   </div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.4 }}>{item.title}</div>
+                  <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.4, overflowWrap: 'anywhere' }}>{item.title}</div>
                 </div>
               );
             })}
@@ -350,11 +713,11 @@ export function RequestsView({
           {!detail || !req ? (
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, color: 'var(--fg-muted)', padding: 24 }}>
               <div role={detailError ? 'alert' : 'status'} style={{ fontSize: 15, fontWeight: 600, color: 'var(--fg-secondary)' }}>
-                {detailError || (detailLoading ? '正在加载需求详情…' : '暂无选中的需求')}
+                {detailError || (detailLoading ? '正在加载需求详情…' : isCreatingRequest ? '正在右侧与 AI 起草新需求' : '选择左侧需求查看详情')}
               </div>
               {detailError ? (
                 <button type="button" className="btn" disabled={detailLoading} onClick={onRetryDetail}>重新加载</button>
-              ) : !detailLoading && (
+              ) : !detailLoading && !isCreatingRequest && (
                 <button type="button" className="btn btn-human" onClick={onNewRequest}>
                   {Icons.plus} 和 AI 一起创建新需求
                 </button>
@@ -362,9 +725,9 @@ export function RequestsView({
             </div>
           ) : (
             <>
-              <header style={{ padding: '16px 24px', borderBottom: '1px solid var(--border-subtle)', background: 'var(--bg-surface)', flexShrink: 0 }}>
+              <header className="req-detail-header">
                 <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ minWidth: 0, flex: '1 1 220px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
                       {isMobile && (
                         <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onMobileBack}>
@@ -372,6 +735,9 @@ export function RequestsView({
                         </button>
                       )}
                       <span className={`badge ${st.cls}`}>{st.label}</span>
+                      {headerBadge.showPendingTag && (
+                        <span className="badge badge-warn">待确认</span>
+                      )}
                       {req.target_status && (
                         <span className="badge badge-warn">切换中 → {STATUS_META[req.target_status]?.label || req.target_status}</span>
                       )}
@@ -381,7 +747,7 @@ export function RequestsView({
                         </span>
                       )}
                     </div>
-                    <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, lineHeight: 1.35, letterSpacing: '-0.015em' }}>
+                    <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, lineHeight: 1.35, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
                       {req.title}
                     </h2>
                   </div>
@@ -413,13 +779,16 @@ export function RequestsView({
                     className={`sub-tab ${effectiveTab === t.key ? 'active' : ''}`}
                     onClick={() => setSubTab(t.key)}
                   >
-                    {t.label}
+                    <span>{t.label}</span>
+                    {t.count !== undefined && (
+                      <span className={`sub-tab-count ${t.countTone === 'warn' ? 'warn' : ''}`}>{t.count}</span>
+                    )}
                   </button>
                 ))}
               </div>
 
               <div className="page-pad scroll-area">
-                <div className="page-inner">
+                <div className={`page-inner ${effectiveTab === 'spec' || effectiveTab === 'artifacts' ? 'spec-wide' : ''}`}>
                   {detail.pending_proposals.map((p) => (
                     <div key={p.id} className="card" style={{ padding: '4px 16px 16px' }}>
                       <ProposalCard
@@ -431,362 +800,642 @@ export function RequestsView({
                     </div>
                   ))}
 
-                  {openQs.length > 0 && effectiveTab === 'spec' && (
-                    <div
-                      className="card"
-                      style={{
-                        padding: 16,
-                        background: 'var(--warn-soft)',
-                        borderColor: 'transparent',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--warn)', marginBottom: 2 }}>
-                          需要你确认
-                        </div>
-                        <div style={{ fontSize: 13.5 }}>{openQs[0].body}</div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-human"
-                        onClick={() => onDiscussQuestion(req.id, openQs[0].id, req.title, openQs[0].body)}
-                      >
-                        和 AI 处理
-                      </button>
+                  {openQs.length > 0 && (effectiveTab === 'progress' || effectiveTab === 'goals') && (
+                    <div className="card disclosure-card disclosure-warn">
+                      {openQs.map((q) => {
+                        const isOpen = expandedQuestionId === q.id;
+                        const isChatting = activeChatContext?.questionId === q.id;
+                        return (
+                          <div key={q.id} className={`disclosure-item ${isChatting ? 'chat-focus-ring' : ''}`}>
+                            <div
+                              className="disclosure-row"
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={isOpen}
+                              onClick={() => setExpandedQuestionId(isOpen ? null : q.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setExpandedQuestionId(isOpen ? null : q.id);
+                                }
+                              }}
+                            >
+                              <div className="disclosure-summary">
+                                <span className="badge badge-warn">需要你确认</span>
+                                {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px' }}>对话中</span>}
+                                <span className="disclosure-title">{req.title}</span>
+                              </div>
+                              <div className="disclosure-right">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-human"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onDiscussQuestion(req.id, q.id, req.title, q.body);
+                                  }}
+                                >
+                                  和 AI 处理
+                                </button>
+                                <span className={`disclosure-chevron ${isOpen ? 'open' : ''}`} aria-hidden="true">▾</span>
+                              </div>
+                            </div>
+                            {isOpen && (
+                              <div className="disclosure-body">
+                                <p className="progress-text" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65 }}>
+                                  {q.body}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
-                  {req.status === 'awaiting_acceptance' && effectiveTab === 'spec' && (
-                    <div
-                      className="card"
-                      style={{
-                        padding: 16,
-                        background: 'var(--review-soft)',
-                        borderColor: 'transparent',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--review)', marginBottom: 2 }}>
-                          已交付，等待你的最终验收
-                        </div>
-                        <div style={{ fontSize: 13.5, color: 'var(--fg-secondary)' }}>
-                          {latestVerdict?.summary || '交付已核验完毕，请确认是否验收通过。'}
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 8 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => onDiscussAcceptanceFeedback(req.id, req.title)}
+                  {req.status === 'awaiting_acceptance' && (effectiveTab === 'progress' || effectiveTab === 'goals' || effectiveTab === 'artifacts') && (() => {
+                    const accOpen = expandedQuestionId === `acc-banner:${req.id}`;
+                    return (
+                      <div className="card disclosure-card" style={{ background: 'var(--review-soft)', borderColor: 'transparent' }}>
+                        <div
+                          className="disclosure-row"
+                          role="button"
+                          tabIndex={0}
+                          aria-expanded={accOpen}
+                          onClick={() => setExpandedQuestionId(accOpen ? null : `acc-banner:${req.id}`)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setExpandedQuestionId(accOpen ? null : `acc-banner:${req.id}`);
+                            }
+                          }}
                         >
-                          聊修改意见
-                        </button>
-                        <AcceptanceButton requestId={req.id} title={req.title} summary={latestVerdict?.summary}
-                          artifacts={detail.artifacts || []} onAccepted={onRefresh} onToast={onToast} />
+                          <div className="disclosure-summary">
+                            <span className="badge badge-review">待验收</span>
+                            <span className="disclosure-title">已交付，等待你的最终验收</span>
+                          </div>
+                          <div className="disclosure-right">
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDiscussAcceptanceFeedback(req.id, req.title);
+                              }}
+                            >
+                              聊修改意见
+                            </button>
+                            <span onClick={(e) => e.stopPropagation()}>
+                              <AcceptanceButton requestId={req.id} title={req.title} summary={latestVerdict?.summary}
+                                artifacts={detail.artifacts || []} onAccepted={onRefresh} onToast={onToast} />
+                            </span>
+                            {latestVerdict?.summary && (
+                              <span className={`disclosure-chevron ${accOpen ? 'open' : ''}`} aria-hidden="true">▾</span>
+                            )}
+                          </div>
+                        </div>
+                        {accOpen && latestVerdict?.summary && (
+                          <div className="disclosure-body">
+                            <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)', lineHeight: 1.65 }}>
+                              {latestVerdict.summary}
+                            </p>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
-                  {(detail.artifacts || []).length > 0 && (
-                    <section className="card delivery-section">
-                      <div className="delivery-heading">
-                        <h3>交付成果</h3>
-                        <span className="badge badge-ok">{detail.artifacts.length} 个文件</span>
+                  {/* TAB: ARTIFACTS */}
+                  {effectiveTab === 'artifacts' && (detail.artifacts || []).length > 0 && (() => {
+                    const isAll = viewingDeliveryId === 'all';
+                    const latestRound = deliveryVersions[0];
+                    const shownItems = isAll ? detail.artifacts : (activeDeliveryRound?.items || detail.artifacts);
+                    const isHistorical = !isAll && activeDeliveryRound && latestRound && activeDeliveryRound.id !== latestRound.id;
+                    return (
+                      <div className="spec-layout">
+                        <section className="card delivery-section" style={{ flex: 1, minWidth: 0 }}>
+                          {isHistorical && activeDeliveryRound && (
+                            <div className="spec-history-banner" style={{ margin: '-18px -18px 4px', borderRadius: 'var(--radius-lg) var(--radius-lg) 0 0' }}>
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <strong>正在查看历史交付 {activeDeliveryRound.label}</strong>
+                                <span style={{ color: 'var(--fg-secondary)', marginLeft: 8 }}>
+                                  {activeDeliveryRound.summary}{activeDeliveryRound.timestamp ? ` · ${fmtTime(activeDeliveryRound.timestamp)}` : ''}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ai"
+                                onClick={() => setViewingDeliveryId(null)}
+                              >
+                                返回最新交付
+                              </button>
+                            </div>
+                          )}
+                          <div className="delivery-heading">
+                            <h3>交付成果</h3>
+                            <span className="badge badge-ok">{shownItems.length} 个文件</span>
+                          </div>
+                          <Artifacts requestId={req.id} items={shownItems} onToast={onToast} />
+                        </section>
+
+                        <aside className="spec-version-rail" aria-label="交付版本历史">
+                          <div className="spec-rail-heading">
+                            <span>交付版本</span>
+                            <span className="spec-section-count">{deliveryVersions.length}</span>
+                          </div>
+                          <div className="spec-rail-list">
+                            {deliveryVersions.map((round, idx) => {
+                              const isLatest = idx === 0;
+                              const isSelected = !isAll && activeDeliveryRound?.id === round.id;
+                              return (
+                                <button
+                                  key={round.id}
+                                  type="button"
+                                  className={`spec-ver-item ${isSelected ? 'active' : ''}`}
+                                  onClick={() => setViewingDeliveryId(isLatest ? null : round.id)}
+                                >
+                                  <span className="spec-ver-dot" />
+                                  <div className="spec-ver-meta">
+                                    <div className="spec-ver-top">
+                                      <span className="spec-ver-num mono">{round.label}</span>
+                                      {isLatest && <span className="spec-ver-cur">最新</span>}
+                                    </div>
+                                    <div className="spec-ver-summary">
+                                      {round.summary} · {round.items.length} 个文件
+                                    </div>
+                                    {round.timestamp > 0 && (
+                                      <div className="spec-ver-time">{fmtTime(round.timestamp)}</div>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                            {deliveryVersions.length > 1 && (
+                              <button
+                                type="button"
+                                className={`spec-ver-item ${isAll ? 'active' : ''}`}
+                                onClick={() => setViewingDeliveryId('all')}
+                              >
+                                <span className="spec-ver-dot" />
+                                <div className="spec-ver-meta">
+                                  <div className="spec-ver-top">
+                                    <span className="spec-ver-num">全部文件</span>
+                                  </div>
+                                  <div className="spec-ver-summary">汇总共 {detail.artifacts.length} 个文件</div>
+                                </div>
+                              </button>
+                            )}
+                          </div>
+                        </aside>
                       </div>
-                      <Artifacts requestId={req.id} items={detail.artifacts} onToast={onToast} />
-                    </section>
-                  )}
+                    );
+                  })()}
 
                   {/* TAB: SPEC */}
-                  <DraftStatus active={stagingOps.length > 0 || !!editingVersionId || !!addingField || Object.values(addDrafts).some(Boolean)} saved={draft.saved} />
                   {effectiveTab === 'spec' && (
                     <>
+                      <DraftStatus active={stagingOps.length > 0 || !!editingVersionId || !!addingField || Object.values(addDrafts).some(Boolean)} saved={draft.saved} />
+
                       {detail.content_mode === 'legacy' ? (
-                        <section className="card" style={{ padding: 20 }}>
-                          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit', fontSize: 14 }}>
+                        <section className="card" style={{ padding: 18 }}>
+                          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'inherit', fontSize: 14 }}>
                             {req.brief}
                           </pre>
                         </section>
                       ) : (
-                        FIELD_ORDER.map(({ key, label }) => {
-                          const pts = detail.fields[key] || [];
-                          const appended = stagingOps.filter((o) => o.op === 'append' && o.field === key);
-                          const editable =
-                            req.status !== 'accepted' && req.status !== 'cancelled' && !req.target_status;
-                          return (
-                            <section key={key} className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                                <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>{label}</h3>
-                                {editable && (
+                        <div className="spec-layout">
+                          <section className={`card spec-sheet ${justUpdatedToken ? 'spec-just-updated' : ''}`}>
+                            {/* Historical version read-only banner */}
+                            {activeVersion && (
+                              <div className="spec-history-banner">
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <strong>正在查看历史版本 v{activeVersion.generation}</strong>
+                                  <span style={{ color: 'var(--fg-secondary)', marginLeft: 8 }}>
+                                    {activeVersion.actor}{activeVersion.timestamp ? ` · ${fmtTime(activeVersion.timestamp)}` : ''} · {activeVersion.summary}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ai"
+                                  onClick={() => setViewingGen(null)}
+                                >
+                                  返回当前版本
+                                </button>
+                              </div>
+                            )}
+
+                          {/* Unified compact field sections */}
+                          <div className="spec-sections">
+                            {visibleFields.map(({ key, label }) => {
+                              if (activeVersion) {
+                                const items = activeVersion.fields[key] || [];
+                                return (
+                                  <div key={key} className="spec-section">
+                                    <div className="spec-section-head">
+                                      <h3 className="spec-section-title">{label}</h3>
+                                      <span className="spec-section-count">{items.length}</span>
+                                    </div>
+                                    <ul className="spec-list">
+                                      {items.map((body, idx) => (
+                                        <li key={idx} className="spec-row readonly">
+                                          <span className="spec-dot" />
+                                          <span className="spec-text">{body}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                );
+                              }
+
+                              const pts = detail.fields[key] || [];
+                              const appended = stagingOps.filter((o) => o.op === 'append' && o.field === key);
+                              return (
+                                <div key={key} className="spec-section">
+                                  <div className="spec-section-head">
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                      <h3 className="spec-section-title">{label}</h3>
+                                      <span className="spec-section-count">{pts.length + appended.length}</span>
+                                    </div>
+                                    {editable && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-ghost spec-add-btn"
+                                        aria-label={`补充${label}`}
+                                        aria-expanded={addingField === key}
+                                        aria-controls={`append-${key}`}
+                                        onClick={() => setAddingField(key)}
+                                      >
+                                        {Icons.plus} 补充
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <div className="spec-list">
+                                    {pts.map((pt) => {
+                                      const sr = stagingOps.find((o) => o.op === 'replace' && o.version_id === pt.version_id);
+                                      const sd = stagingOps.find((o) => o.op === 'invalidate' && o.version_id === pt.version_id);
+                                      if (editingVersionId === pt.version_id) {
+                                        return (
+                                          <div key={pt.version_id} className="spec-edit-box">
+                                            <textarea
+                                              rows={2}
+                                              className="textarea"
+                                              style={{ background: 'var(--bg-surface)', fontSize: 13.5 }}
+                                              value={editingText}
+                                              onChange={(e) => setEditingText(e.target.value)}
+                                            />
+                                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-ghost"
+                                                onClick={() => setEditingVersionId(null)}
+                                              >
+                                                取消
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-human"
+                                                onClick={() => stageReplace(key, pt.version_id, pt.body, editingText)}
+                                              >
+                                                暂存
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      }
+                                      return (
+                                        <div
+                                          key={pt.version_id}
+                                          className={`spec-row ${sd ? 'is-del' : sr ? 'is-mod' : ''}`}
+                                        >
+                                          <span className="spec-dot" />
+                                          <p className="spec-text">{sr ? sr.new_body : pt.body}</p>
+                                          {editable && (
+                                            <div className="spec-row-actions">
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-ghost btn-icon"
+                                                title="编辑"
+                                                onClick={() => {
+                                                  setEditingVersionId(pt.version_id);
+                                                  setEditingText(sr ? sr.new_body || pt.body : pt.body);
+                                                }}
+                                              >
+                                                {Icons.edit}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-ghost btn-icon"
+                                                title="移除"
+                                                onClick={() => stageInvalidate(key, pt.version_id, pt.body)}
+                                              >
+                                                {Icons.trash}
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+
+                                    {appended.map((o) => (
+                                      <div key={o.id} className="spec-row is-add">
+                                        <span className="spec-dot" />
+                                        <span className="spec-text">+ {o.new_body}</span>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost btn-icon"
+                                          onClick={() => setStagingOps((prev) => prev.filter((x) => x.id !== o.id))}
+                                        >
+                                          {Icons.x}
+                                        </button>
+                                      </div>
+                                    ))}
+
+                                    {editable && addingField === key && (
+                                      <form
+                                        id={`append-${key}`}
+                                        className="spec-edit-box"
+                                        onSubmit={(e) => {
+                                          e.preventDefault();
+                                          stageAppend(key);
+                                        }}
+                                      >
+                                        <input
+                                          autoFocus
+                                          className="input"
+                                          style={{ padding: '7px 11px', fontSize: 13 }}
+                                          aria-label={`补充${label}内容`}
+                                          placeholder={`补充一条${label}，回车暂存…`}
+                                          value={addDrafts[key] || ''}
+                                          onChange={(e) => setAddDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Escape') {
+                                              e.preventDefault();
+                                              cancelAppend(key);
+                                            } else if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              if (!e.nativeEvent.isComposing) stageAppend(key);
+                                            }
+                                          }}
+                                        />
+                                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                          <button type="button" className="btn btn-sm btn-ghost" onClick={() => cancelAppend(key)}>
+                                            取消
+                                          </button>
+                                          <button type="submit" className="btn btn-sm btn-human" disabled={!addDrafts[key]?.trim()}>
+                                            暂存
+                                          </button>
+                                        </div>
+                                      </form>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+
+                            {/* Compact inline add buttons for empty fields */}
+                            {editable && emptyFields.length > 0 && (
+                              <div className="spec-empty-adds">
+                                <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>补充其他栏目：</span>
+                                {emptyFields.map(({ key, label }) => (
                                   <button
+                                    key={key}
                                     type="button"
-                                    className="btn btn-sm btn-ghost"
+                                    className="chip spec-empty-chip"
                                     aria-label={`补充${label}`}
                                     aria-expanded={addingField === key}
                                     aria-controls={`append-${key}`}
                                     onClick={() => setAddingField(key)}
                                   >
-                                    {Icons.plus} 补充
+                                    {Icons.plus} {label}
                                   </button>
-                                )}
+                                ))}
                               </div>
-                              <div style={{ display: pts.length || appended.length || (editable && addingField === key) ? 'flex' : 'none', flexDirection: 'column', gap: 8 }}>
-                                {pts.map((pt) => {
-                                  const sr = stagingOps.find((o) => o.op === 'replace' && o.version_id === pt.version_id);
-                                  const sd = stagingOps.find((o) => o.op === 'invalidate' && o.version_id === pt.version_id);
-                                  if (editingVersionId === pt.version_id) {
-                                    return (
-                                      <div
-                                        key={pt.version_id}
-                                        style={{
-                                          borderRadius: 11,
-                                          padding: 12,
-                                          background: 'var(--bg-elevated)',
-                                          border: '1px solid var(--ai)',
-                                          display: 'flex',
-                                          flexDirection: 'column',
-                                          gap: 8,
-                                        }}
-                                      >
-                                        <textarea
-                                          rows={2}
-                                          className="textarea"
-                                          style={{ background: 'var(--bg-surface)' }}
-                                          value={editingText}
-                                          onChange={(e) => setEditingText(e.target.value)}
-                                        />
-                                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                                          <button
-                                            type="button"
-                                            className="btn btn-sm btn-ghost"
-                                            onClick={() => setEditingVersionId(null)}
-                                          >
-                                            取消
-                                          </button>
-                                          <button
-                                            type="button"
-                                            className="btn btn-sm btn-human"
-                                            onClick={() => stageReplace(key, pt.version_id, pt.body, editingText)}
-                                          >
-                                            暂存
-                                          </button>
-                                        </div>
+                            )}
+
+                            {/* Historical version change operations breakdown */}
+                            {activeVersion && activeVersion.ops.length > 0 && (
+                              <div className="spec-section">
+                                <div className="spec-section-head">
+                                  <h3 className="spec-section-title">本版本变更明细</h3>
+                                </div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                  {activeVersion.ops.map((op, idx) => (
+                                    <div key={idx} className="spec-op-line">
+                                      <span className={`badge ${op.cls}`} style={{ fontSize: 11, padding: '1px 7px', flexShrink: 0 }}>
+                                        {op.tag}
+                                      </span>
+                                      <span style={{ fontSize: 13, color: 'var(--fg-secondary)', overflowWrap: 'anywhere' }}>
+                                        {op.text}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Grants integrated compactly inside spec sheet */}
+                            {!activeVersion && detail.grants.length > 0 && (
+                              <div className="spec-section">
+                                <div className="spec-section-head">
+                                  <h3 className="spec-section-title">已授予权限</h3>
+                                  <span className="spec-section-count">{detail.grants.length}</span>
+                                </div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                  {detail.grants.map((g) => (
+                                    <div key={g.id} className="spec-row readonly">
+                                      <span className="spec-dot" />
+                                      <span className="spec-text" style={{ fontSize: 13 }}>
+                                        <strong>{g.action}</strong> · {g.target}
+                                        <span style={{ color: 'var(--fg-muted)' }}>（{g.scope}）</span>
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                          </section>
+
+                          {/* Right-side Version History Rail (newest to oldest) */}
+                          <aside className="spec-version-rail" aria-label="需求版本历史">
+                            <div className="spec-rail-heading">
+                              <span>版本历史</span>
+                              <span className="spec-section-count">{specVersions.length}</span>
+                            </div>
+                            <div className="spec-rail-list">
+                              {specVersions.map((ver) => {
+                                const isCur = ver.generation === req.generation;
+                                const isSelected = activeVersion
+                                  ? activeVersion.generation === ver.generation
+                                  : isCur;
+                                return (
+                                  <button
+                                    key={ver.generation}
+                                    type="button"
+                                    className={`spec-ver-item ${isSelected ? 'active' : ''}`}
+                                    onClick={() => setViewingGen(isCur ? null : ver.generation)}
+                                  >
+                                    <span className="spec-ver-dot" />
+                                    <div className="spec-ver-meta">
+                                      <div className="spec-ver-top">
+                                        <span className="spec-ver-num mono">v{ver.generation}</span>
+                                        {isCur && <span className="spec-ver-cur">当前</span>}
                                       </div>
-                                    );
-                                  }
-                                  return (
-                                    <div
-                                      key={pt.version_id}
-                                      style={{
-                                        borderRadius: 11,
-                                        padding: '10px 14px',
-                                        display: 'flex',
-                                        alignItems: 'flex-start',
-                                        justifyContent: 'space-between',
-                                        gap: 8,
-                                        background: sd
-                                          ? 'var(--err-soft)'
-                                          : sr
-                                            ? 'var(--warn-soft)'
-                                            : 'var(--bg-elevated)',
-                                      }}
-                                    >
-                                      <p
-                                        style={{
-                                          margin: 0,
-                                          flex: 1,
-                                          fontSize: 14,
-                                          lineHeight: 1.6,
-                                          textDecoration: sd ? 'line-through' : 'none',
-                                          opacity: sd ? 0.6 : 1,
-                                        }}
-                                      >
-                                        {sr ? sr.new_body : pt.body}
-                                      </p>
-                                      {editable && (
-                                        <div style={{ display: 'flex', gap: 2, flexShrink: 0 }}>
-                                          <button
-                                            type="button"
-                                            className="btn btn-sm btn-ghost btn-icon"
-                                            title="编辑"
-                                            onClick={() => {
-                                              setEditingVersionId(pt.version_id);
-                                              setEditingText(sr ? sr.new_body || pt.body : pt.body);
-                                            }}
-                                          >
-                                            {Icons.edit}
-                                          </button>
-                                          <button
-                                            type="button"
-                                            className="btn btn-sm btn-ghost btn-icon"
-                                            title="移除"
-                                            onClick={() => stageInvalidate(key, pt.version_id, pt.body)}
-                                          >
-                                            {Icons.trash}
-                                          </button>
-                                        </div>
+                                      <div className="spec-ver-summary">{ver.summary}</div>
+                                      {ver.timestamp > 0 && (
+                                        <div className="spec-ver-time">{fmtTime(ver.timestamp)}</div>
                                       )}
                                     </div>
-                                  );
-                                })}
-
-                                {appended.map((o) => (
-                                  <div
-                                    key={o.id}
-                                    style={{
-                                      borderRadius: 11,
-                                      padding: '10px 14px',
-                                      background: 'var(--ok-soft)',
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'space-between',
-                                      gap: 8,
-                                    }}
-                                  >
-                                    <span style={{ fontSize: 14 }}>+ {o.new_body}</span>
-                                    <button
-                                      type="button"
-                                      className="btn btn-sm btn-ghost btn-icon"
-                                      onClick={() => setStagingOps((prev) => prev.filter((x) => x.id !== o.id))}
-                                    >
-                                      {Icons.x}
-                                    </button>
-                                  </div>
-                                ))}
-
-                                {editable && addingField === key && (
-                                  <form
-                                    id={`append-${key}`}
-                                    style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
-                                    onSubmit={(e) => {
-                                      e.preventDefault();
-                                      stageAppend(key);
-                                    }}
-                                  >
-                                    <input
-                                      autoFocus
-                                      className="input"
-                                      style={{ padding: '8px 12px', fontSize: 13 }}
-                                      aria-label={`补充${label}内容`}
-                                      placeholder={`补充一条${label}，回车暂存…`}
-                                      value={addDrafts[key] || ''}
-                                      onChange={(e) => setAddDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Escape') {
-                                          e.preventDefault();
-                                          cancelAppend(key);
-                                        } else if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          if (!e.nativeEvent.isComposing) stageAppend(key);
-                                        }
-                                      }}
-                                    />
-                                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => cancelAppend(key)}>
-                                        取消
-                                      </button>
-                                      <button type="submit" className="btn btn-sm btn-human" disabled={!addDrafts[key]?.trim()}>
-                                        暂存
-                                      </button>
-                                    </div>
-                                  </form>
-                                )}
-                              </div>
-                            </section>
-                          );
-                        })
-                      )}
-
-                      {detail.grants.length > 0 && (
-                        <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>已授予权限</h3>
-                          {detail.grants.map((g) => (
-                            <div
-                              key={g.id}
-                              style={{ borderRadius: 10, padding: '10px 14px', background: 'var(--bg-elevated)', fontSize: 13.5 }}
-                            >
-                              <strong>{g.action}</strong> · {g.target}
-                              <span style={{ color: 'var(--fg-secondary)' }}>（{g.scope}）</span>
+                                  </button>
+                                );
+                              })}
                             </div>
-                          ))}
-                        </section>
+                          </aside>
+                        </div>
                       )}
                     </>
                   )}
 
                   {/* TAB: SIMPLE PROGRESS */}
-                  {effectiveTab === 'progress' && (
-                    <>
-                      <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>当前概况</h3>
-                        <p style={{ margin: 0, fontSize: 14, color: 'var(--fg-secondary)' }}>{detail.progress_summary}</p>
-                      </section>
+                  {effectiveTab === 'progress' && (() => {
+                    type ProgressEvent =
+                      | { kind: 'goal'; id: string; ts: number; order: number; goal: GoalItem }
+                      | { kind: 'reply'; id: string; ts: number; order: number; question: (typeof repliedQs)[number] };
+                    const events: ProgressEvent[] = [
+                      ...detail.goals.map((g, idx) => ({
+                        kind: 'goal' as const,
+                        id: `goal:${g.goal_id}`,
+                        ts: goalTimestamp(g),
+                        order: idx,
+                        goal: g,
+                      })),
+                      ...repliedQs.map((q, idx) => ({
+                        kind: 'reply' as const,
+                        id: `rep:${q.id}`,
+                        ts: q.replies?.[q.replies.length - 1]?.created_at || q.created_at || 0,
+                        order: idx,
+                        question: q,
+                      })),
+                    ].sort((a, b) => (b.ts - a.ts) || (b.order - a.order));
 
-                      {detail.goals.length > 0 && (
-                        <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                          <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>推进步骤</h3>
-                          {detail.goals.map((g) => {
-                            const gst = STATUS_META[g.status] || STATUS_META.active;
-                            return (
-                              <div
-                                key={g.goal_id}
-                                style={{
-                                  borderRadius: 11,
-                                  padding: 14,
-                                  background: 'var(--bg-elevated)',
-                                  display: 'flex',
-                                  alignItems: 'flex-start',
-                                  gap: 10,
-                                }}
-                              >
-                                <span
-                                  className={g.status === 'running' ? 'pulse-running' : ''}
-                                  style={{
-                                    width: 9,
-                                    height: 9,
-                                    borderRadius: '50%',
-                                    background: gst.dot,
-                                    marginTop: 7,
-                                    flexShrink: 0,
-                                  }}
-                                />
-                                <div style={{ minWidth: 0, flex: 1 }}>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 2 }}>
-                                    <span style={{ fontWeight: 600, fontSize: 14 }}>{g.objective}</span>
-                                    <span className={`badge ${gst.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
-                                      {gst.label}
-                                    </span>
+                    return (
+                      <>
+                        {events.length === 0 && openQs.length === 0 && (
+                          <section className="card progress-card">
+                            <p className="progress-text" style={{ margin: 0, fontSize: 14, color: 'var(--fg-secondary)' }}>
+                              {detail.progress_summary}
+                            </p>
+                          </section>
+                        )}
+
+                        {events.length > 0 && (
+                          <section className="card progress-card">
+                            <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>推进步骤</h3>
+                            {events.map((ev) => {
+                              if (ev.kind === 'reply') {
+                                const q = ev.question;
+                                const isOpen = expandedQuestionId === ev.id;
+                                return (
+                                  <div key={ev.id} className="card disclosure-card" style={{ background: 'var(--bg-elevated)', borderColor: 'transparent' }}>
+                                    <div
+                                      className="disclosure-row"
+                                      role="button"
+                                      tabIndex={0}
+                                      aria-expanded={isOpen}
+                                      onClick={() => setExpandedQuestionId(isOpen ? null : ev.id)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          setExpandedQuestionId(isOpen ? null : ev.id);
+                                        }
+                                      }}
+                                    >
+                                      <div className="disclosure-summary">
+                                        <span className="badge badge-ok">已回复</span>
+                                        <span className="disclosure-title">已回复待确认问题</span>
+                                      </div>
+                                      <div className="disclosure-right">
+                                        {ev.ts > 0 && <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{fmtTime(ev.ts)}</span>}
+                                        <span className={`disclosure-chevron ${isOpen ? 'open' : ''}`} aria-hidden="true">▾</span>
+                                      </div>
+                                    </div>
+                                    {isOpen && (
+                                      <div className="disclosure-body">
+                                        <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)' }}>{q.body}</p>
+                                        {(q.replies || []).map((rep) => (
+                                          <div key={rep.id} style={{ borderRadius: 9, padding: '8px 12px', background: 'var(--bg-surface)', fontSize: 13 }}>
+                                            <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--ok)', marginRight: 8 }}>你的回复</span>
+                                            <span className="progress-text">{rep.body}</span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
-                                  {g.wait?.reason && (
-                                    <div style={{ fontSize: 13, color: 'var(--warn)' }}>等待：{g.wait.reason}</div>
-                                  )}
-                                  {g.handoff?.verified_progress && (
-                                    <div style={{ fontSize: 13, color: 'var(--fg-secondary)' }}>
-                                      {Array.isArray(g.handoff.verified_progress)
-                                        ? g.handoff.verified_progress.join('；')
-                                        : g.handoff.verified_progress}
+                                );
+                              }
+
+                              const g = ev.goal;
+                              const gst = STATUS_META[g.status] || STATUS_META.active;
+                              const isOpen = expandedQuestionId === ev.id;
+                              return (
+                                <div key={ev.id} className="card disclosure-card" style={{ background: 'var(--bg-elevated)', borderColor: 'transparent' }}>
+                                  <div
+                                    className="disclosure-row"
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-expanded={isOpen}
+                                    onClick={() => setExpandedQuestionId(isOpen ? null : ev.id)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        setExpandedQuestionId(isOpen ? null : ev.id);
+                                      }
+                                    }}
+                                  >
+                                    <div className="disclosure-summary">
+                                      <span className={`badge ${gst.cls}`}>
+                                        {g.status === 'running' && (
+                                          <span
+                                            className="pulse-running"
+                                            style={{ width: 6, height: 6, borderRadius: '50%', background: gst.dot }}
+                                          />
+                                        )}
+                                        {gst.label}
+                                      </span>
+                                      <span className="disclosure-title">{g.objective}</span>
+                                    </div>
+                                    <div className="disclosure-right">
+                                      {ev.ts > 0 && <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{fmtTime(ev.ts)}</span>}
+                                      <span className={`disclosure-chevron ${isOpen ? 'open' : ''}`} aria-hidden="true">▾</span>
+                                    </div>
+                                  </div>
+                                  {isOpen && (
+                                    <div className="disclosure-body">
+                                      <p className="progress-text" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65 }}>
+                                        {g.objective}
+                                      </p>
+                                      {g.wait?.reason && (
+                                        <div className="progress-text" style={{ fontSize: 13, color: 'var(--warn)' }}>
+                                          等待：{g.wait.reason}
+                                        </div>
+                                      )}
+                                      {g.handoff?.verified_progress && (
+                                        <div className="progress-text" style={{ fontSize: 13, color: 'var(--fg-secondary)' }}>
+                                          {Array.isArray(g.handoff.verified_progress)
+                                            ? g.handoff.verified_progress.join('；')
+                                            : g.handoff.verified_progress}
+                                        </div>
+                                      )}
                                     </div>
                                   )}
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </section>
-                      )}
-
-
-                    </>
-                  )}
+                              );
+                            })}
+                          </section>
+                        )}
+                      </>
+                    );
+                  })()}
 
                   {/* ADVANCED TAB: GOALS */}
                   {effectiveTab === 'goals' && (
@@ -809,42 +1458,35 @@ export function RequestsView({
                                 <div
                                   key={g.goal_id}
                                   onClick={() => setSelectedGoalId(g.goal_id)}
+                                  className="goal-tree-row"
                                   style={{
-                                    padding: '10px 16px',
-                                    paddingLeft: 16 + depth * 22,
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: 8,
-                                    cursor: 'pointer',
-                                    borderBottom: '1px solid var(--border-subtle)',
+                                    paddingLeft: 16 + depth * (isMobile ? 14 : 22),
                                     background: isSel ? 'var(--bg-selected)' : 'transparent',
                                   }}
                                 >
                                   <span style={{ width: 8, height: 8, borderRadius: '50%', background: gst.dot, flexShrink: 0 }} />
-                                  <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ai)' }}>{g.goal_id}</span>
-                                  <span style={{ fontSize: 13.5, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {g.objective}
-                                  </span>
-                                  {g.backend && <span className="chip mono" style={{ fontSize: 11 }}>{g.backend}</span>}
-                                  <span className={`badge ${gst.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>{gst.label}</span>
+                                  <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ai)', flexShrink: 0 }}>{g.goal_id}</span>
+                                  <span className="goal-tree-obj">{g.objective}</span>
+                                  {g.backend && <span className="chip mono" style={{ fontSize: 11, flexShrink: 0 }}>{g.backend}</span>}
+                                  <span className={`badge ${gst.cls}`} style={{ fontSize: 11, padding: '1px 7px', flexShrink: 0 }}>{gst.label}</span>
                                 </div>
                               );
                             })}
                           </div>
 
                           {selectedGoal && (
-                            <div className="card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12, fontSize: 13 }}>
+                            <div className="card progress-card" style={{ fontSize: 13 }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                 <span className="mono" style={{ fontWeight: 700, color: 'var(--ai)' }}>{selectedGoal.goal_id}</span>
                                 {selectedGoal.category && <span className="chip mono">category: {selectedGoal.category}</span>}
                                 {(selectedGoal.observed_models || []).length > 0 && (
-                                  <span className="chip mono">
+                                  <span className="chip mono" style={{ maxWidth: '100%', overflowWrap: 'anywhere' }}>
                                     model: {(selectedGoal.observed_models || []).map((m) => m.model).filter(Boolean).join(' → ')}
                                   </span>
                                 )}
                               </div>
-                              <div style={{ fontWeight: 600, fontSize: 14.5 }}>{selectedGoal.objective}</div>
-                              <div style={{ color: 'var(--fg-muted)', fontSize: 12.5 }}>完成标准：{selectedGoal.done_criteria}</div>
+                              <div className="progress-text" style={{ fontWeight: 600, fontSize: 14.5 }}>{selectedGoal.objective}</div>
+                              <div className="progress-text" style={{ color: 'var(--fg-muted)', fontSize: 12.5 }}>完成标准：{selectedGoal.done_criteria}</div>
 
                               {selectedGoal.budget && (
                                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -852,7 +1494,7 @@ export function RequestsView({
                                     <span key={k} className="chip mono">{k}: {v}</span>
                                   ))}
                                   {Object.entries(selectedGoal.budget.allowed || {}).map(([k, vals]) => (
-                                    <span key={k} className="chip mono" style={{ color: 'var(--ai)' }}>
+                                    <span key={k} className="chip mono" style={{ color: 'var(--ai)', overflowWrap: 'anywhere' }}>
                                       {k}=[{vals.join(',')}]
                                     </span>
                                   ))}
@@ -860,16 +1502,16 @@ export function RequestsView({
                               )}
 
                               {selectedGoal.handoff && (
-                                <div style={{ borderRadius: 10, padding: 12, background: 'var(--bg-elevated)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                <div style={{ borderRadius: 10, padding: 12, background: 'var(--bg-elevated)', display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                                   <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--fg-muted)' }}>Shift Handoff</div>
-                                  <div>
+                                  <div className="progress-text">
                                     <strong>进展：</strong>
                                     {Array.isArray(selectedGoal.handoff.verified_progress)
                                       ? selectedGoal.handoff.verified_progress.join('；')
                                       : selectedGoal.handoff.verified_progress}
                                   </div>
                                   {selectedGoal.handoff.next_step && (
-                                    <div><strong>下一步：</strong>{selectedGoal.handoff.next_step}</div>
+                                    <div className="progress-text"><strong>下一步：</strong>{selectedGoal.handoff.next_step}</div>
                                   )}
                                 </div>
                               )}
@@ -886,14 +1528,15 @@ export function RequestsView({
                                         background: 'var(--bg-elevated)',
                                         display: 'flex',
                                         justifyContent: 'space-between',
-                                        gap: 8,
+                                        flexWrap: 'wrap',
+                                        gap: 6,
                                         fontSize: 12,
                                       }}
                                     >
                                       <span className="mono">
                                         Shift #{sh.shift_seq} · {sh.backend || 'default'}
                                       </span>
-                                      <span style={{ color: 'var(--fg-muted)' }}>
+                                      <span style={{ color: 'var(--fg-muted)', overflowWrap: 'anywhere' }}>
                                         {sh.rotation_reason || 'run'} · {sh.outcome || 'running'}
                                       </span>
                                     </div>
@@ -928,7 +1571,7 @@ export function RequestsView({
                                 <span className="badge badge-warn">同模型提醒：{(v.shared_models || []).join(', ')}</span>
                               )}
                             </div>
-                            <p style={{ margin: 0, fontSize: 14 }}>{v.summary}</p>
+                            <p className="progress-text" style={{ margin: 0, fontSize: 14 }}>{v.summary}</p>
                             {v.evidence?.coverage && v.evidence.coverage.length > 0 && (
                               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                                 {v.evidence.coverage.map((c, idx) => (
@@ -936,7 +1579,7 @@ export function RequestsView({
                                     <div style={{ fontWeight: 600, color: c.satisfied ? 'var(--ok)' : 'var(--err)' }}>
                                       {c.satisfied ? '✓ 满足' : '✕ 未满足'} · <span className="mono">{c.version_id.slice(0, 8)}</span>
                                     </div>
-                                    <div style={{ color: 'var(--fg-secondary)', marginTop: 4 }}>{c.evidence}</div>
+                                    <div className="progress-text" style={{ color: 'var(--fg-secondary)', marginTop: 4 }}>{c.evidence}</div>
                                   </div>
                                 ))}
                               </div>
@@ -952,7 +1595,7 @@ export function RequestsView({
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       {detail.changes.map((c) => (
                         <div key={c.id} className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, fontSize: 12.5 }}>
                             <strong>{summarizeChange(c.operations)}</strong>
                             <span style={{ color: 'var(--fg-muted)' }}>
                               {c.actor} · {fmtTime(c.committed_at || c.created_at)}
@@ -1019,11 +1662,11 @@ export function RequestsView({
                     {FIELD_ORDER.find((f) => f.key === o.field)?.label}
                   </div>
                   {o.old_body && (
-                    <div style={{ color: 'var(--err)', textDecoration: 'line-through', opacity: 0.7, marginBottom: 4 }}>
+                    <div style={{ color: 'var(--err)', textDecoration: 'line-through', opacity: 0.7, marginBottom: 4, overflowWrap: 'anywhere' }}>
                       {o.old_body}
                     </div>
                   )}
-                  {o.new_body && <div>{o.new_body}</div>}
+                  {o.new_body && <div style={{ overflowWrap: 'anywhere' }}>{o.new_body}</div>}
                 </div>
               ))}
             </div>
@@ -1039,8 +1682,8 @@ export function RequestsView({
         </div>
       )}
 
-      {/* Human-Friendly History Modal */}
-      {showHistoryModal && detail && (
+      {/* Human-Friendly History Modal with Version Jump */}
+      {showHistoryModal && detail && req && (
         <div className="modal-backdrop" onClick={() => setShowHistoryModal(false)}>
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1049,16 +1692,54 @@ export function RequestsView({
                 {Icons.x}
               </button>
             </div>
-            <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 340 }}>
-              {detail.changes.map((c) => (
-                <div key={c.id} style={{ borderRadius: 11, padding: 12, background: 'var(--bg-elevated)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--fg-muted)', marginBottom: 4 }}>
-                    <span>{c.actor === 'web-user' ? '你' : c.actor}</span>
-                    <span>{fmtTime(c.committed_at || c.created_at)}</span>
+            <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 380 }}>
+              {detail.changes.map((c: ChangeRecord) => {
+                const gen = c.result?.generation;
+                const hasVer = gen !== undefined && specVersions.some((v) => v.generation === gen);
+                return (
+                  <div key={c.id} style={{ borderRadius: 11, padding: 12, background: 'var(--bg-elevated)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--fg-muted)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span>{c.actor === 'web-user' ? '你' : c.actor}</span>
+                        {gen !== undefined && <span className="chip mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>v{gen}</span>}
+                      </div>
+                      <span>{fmtTime(c.committed_at || c.created_at)}</span>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 600 }}>{summarizeChange(c.operations)}</div>
+                      {hasVer && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => {
+                            setViewingGen(gen === req.generation ? null : gen!);
+                            setSubTab('spec');
+                            setShowHistoryModal(false);
+                          }}
+                        >
+                          查看 v{gen}
+                        </button>
+                      )}
+                    </div>
+                    {c.operations.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {c.operations.slice(0, 4).map((op, i) => {
+                          const d = describeOp(op);
+                          return (
+                            <div key={i} className="spec-op-line">
+                              <span className={`badge ${d.cls}`} style={{ fontSize: 10.5, padding: '1px 6px', flexShrink: 0 }}>{d.tag}</span>
+                              <span style={{ fontSize: 12, color: 'var(--fg-secondary)', overflowWrap: 'anywhere' }}>{d.text}</span>
+                            </div>
+                          );
+                        })}
+                        {c.operations.length > 4 && (
+                          <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>… 另有 {c.operations.length - 4} 项变更</span>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>{summarizeChange(c.operations)}</div>
-                </div>
-              ))}
+                );
+              })}
               {detail.changes.length === 0 && (
                 <div style={{ textAlign: 'center', color: 'var(--fg-muted)', padding: 20 }}>暂无变更记录</div>
               )}

@@ -1,26 +1,56 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Badge, Button, ConfigProvider, theme as antdTheme } from 'antd';
+import {
+  CloudUploadOutlined,
+  CopyOutlined,
+  CheckOutlined,
+  PaperClipOutlined,
+  FileTextOutlined,
+} from '@ant-design/icons';
+import { Attachments, Bubble, Prompts, Sender } from '@ant-design/x';
+import type { AttachmentsProps } from '@ant-design/x';
+import XMarkdown from '@ant-design/x-markdown';
+import type { UploadFile } from 'antd';
 import { api } from '../api/client';
-import type { ChatMessage, ChatThread, HarnessOption, ProposalItem } from '../types';
+import type { ChatMessage, ChatThread, HarnessOption, ProposalItem, RequestSummary, ThemeMode } from '../types';
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
 import { useDraft } from '../useDraft';
 import { DraftStatus } from './DraftStatus';
 
+export interface DrawerSyncMeta {
+  isStale: boolean;
+  leftRequest: RequestSummary | null;
+  onSyncToLeft: () => void;
+}
+
 interface Props {
   thread: ChatThread;
   isDrawer: boolean;
   isMobile: boolean;
+  theme?: ThemeMode;
   harnesses: HarnessOption[];
   selectedHarnessId: string;
   greeting?: string;
   quickPrompts?: string[];
+  syncMeta?: DrawerSyncMeta;
   onSelectHarness: (presetId: string) => void;
   onSwitchThread: (thread: ChatThread) => void;
   onClose?: () => void;
   onDataChanged: () => void;
+  onProposalCommitted?: (result: Record<string, any>, proposal: ProposalItem) => void;
   onOpenRequest: (requestId: string) => void;
   onToast: (msg: string) => void;
 }
+
+const TEXT_EXTS = new Set([
+  'txt', 'md', 'markdown', 'json', 'yaml', 'yml', 'csv', 'tsv', 'log',
+  'py', 'js', 'jsx', 'ts', 'tsx', 'html', 'htm', 'css', 'scss', 'less',
+  'sh', 'bash', 'zsh', 'sql', 'xml', 'toml', 'ini', 'conf', 'cfg', 'env',
+  'go', 'rs', 'java', 'kt', 'c', 'cpp', 'h', 'hpp', 'rb', 'php', 'swift',
+]);
+
+const MAX_TEXT_ATTACHMENT_BYTES = 64 * 1024;
 
 function fmtThreadTime(ts?: number): string {
   if (!ts) return '';
@@ -30,18 +60,126 @@ function fmtThreadTime(ts?: number): string {
   return `${d.getMonth() + 1}-${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function fmtBytes(bytes?: number): string {
+  if (!bytes) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isTextFile(file: File): boolean {
+  if (file.type.startsWith('text/')) return true;
+  if (file.type === 'application/json' || file.type === 'application/xml') return true;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  return TEXT_EXTS.has(ext);
+}
+
+async function serializeAttachments(files: UploadFile[]): Promise<string[]> {
+  const blocks: string[] = [];
+  for (const item of files) {
+    const raw = item.originFileObj;
+    if (!raw) continue;
+    const name = raw.name || item.name || '未命名文件';
+    const ext = name.split('.').pop()?.toLowerCase() || '';
+    if (isTextFile(raw)) {
+      try {
+        const slice = raw.slice(0, MAX_TEXT_ATTACHMENT_BYTES);
+        const text = await slice.text();
+        const truncNote = raw.size > MAX_TEXT_ATTACHMENT_BYTES ? '\n…（文件超过 64 KB，已截断）' : '';
+        blocks.push(`[附件: ${name}]\n\`\`\`${ext}\n${text}${truncNote}\n\`\`\``);
+      } catch {
+        blocks.push(`[附件: ${name} (${fmtBytes(raw.size)})]`);
+      }
+    } else if (raw.type.startsWith('image/')) {
+      blocks.push(`[图片附件: ${name} (${raw.type}, ${fmtBytes(raw.size)})]`);
+    } else {
+      blocks.push(`[附件: ${name} (${raw.type || 'binary'}, ${fmtBytes(raw.size)})]`);
+    }
+  }
+  return blocks;
+}
+
+interface ParsedUserContent {
+  text: string;
+  attachments: Array<{ name: string; preview?: string }>;
+}
+
+function parseUserMessage(content: string): ParsedUserContent {
+  const attachments: Array<{ name: string; preview?: string }> = [];
+  let remaining = content;
+
+  // Match fenced text attachments: [附件: name]\n```...\n```
+  remaining = remaining.replace(
+    /\n?\[附件:\s*([^\]]+)\]\n```[^\n]*\n([\s\S]*?)```/g,
+    (_, name: string, body: string) => {
+      attachments.push({ name: name.trim(), preview: body.slice(0, 200) });
+      return '';
+    }
+  );
+
+  // Match inline/image attachments: [图片附件: ...] or [附件: ...]
+  remaining = remaining.replace(
+    /\n?\[(图片附件|附件):\s*([^\]]+)\]/g,
+    (_, _kind: string, name: string) => {
+      attachments.push({ name: name.trim() });
+      return '';
+    }
+  );
+
+  return { text: remaining.trim(), attachments };
+}
+
+function CopyButton({ text, onToast }: { text: string; onToast: (msg: string) => void }) {
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      onToast('复制失败');
+    }
+  }
+
+  return (
+    <Button
+      type="text"
+      size="small"
+      icon={copied ? <CheckOutlined /> : <CopyOutlined />}
+      onClick={handleCopy}
+      title="复制内容"
+      style={{ color: 'var(--fg-muted)' }}
+    />
+  );
+}
+
 export function ChatSurface({
   thread,
   isDrawer,
   isMobile,
+  theme = 'dark',
   harnesses,
   selectedHarnessId,
   greeting,
   quickPrompts = [],
+  syncMeta,
   onSelectHarness,
   onSwitchThread,
   onClose,
   onDataChanged,
+  onProposalCommitted,
   onOpenRequest,
   onToast,
 }: Props) {
@@ -58,11 +196,45 @@ export function ChatSurface({
   const [menuOpen, setMenuOpen] = useState(false);
   const [sessionsModalOpen, setSessionsModalOpen] = useState(false);
   const [scopedSessions, setScopedSessions] = useState<ChatThread[]>([]);
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
+  const [attachedFiles, setAttachedFiles] = useState<UploadFile[]>([]);
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('ancor.drawerWidth'));
+      return Number.isFinite(saved) && saved >= 320 && saved <= 900 ? saved : 420;
+    } catch {
+      return 420;
+    }
+  });
+  const [resizing, setResizing] = useState(false);
 
+  const containerRef = useRef<HTMLElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const currentThread = useRef(thread.id);
   currentThread.current = thread.id;
+
+  const isDark = theme === 'dark';
+
+  const antdThemeConfig = useMemo(
+    () => ({
+      algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+      token: {
+        colorPrimary: isDark ? '#41C2CB' : '#0F8B99',
+        colorBgContainer: isDark ? '#111B29' : '#FFFFFF',
+        colorBgElevated: isDark ? '#172436' : '#F2F0EA',
+        colorText: isDark ? '#F2EDE0' : '#13293D',
+        colorTextSecondary: isDark ? '#BAC8DA' : '#3C536A',
+        colorBorder: isDark ? 'rgba(148, 179, 214, 0.23)' : 'rgba(19, 41, 61, 0.19)',
+        colorBorderSecondary: isDark ? 'rgba(148, 179, 214, 0.12)' : 'rgba(19, 41, 61, 0.09)',
+        borderRadius: 12,
+        fontFamily: 'var(--font-sans)',
+        fontSize: 14,
+      },
+    }),
+    [isDark]
+  );
 
   const activeHarness =
     harnesses.find((h) => h.id === selectedHarnessId) ||
@@ -80,7 +252,12 @@ export function ChatSurface({
       if (currentThread.current !== thread.id) return;
       setMessages(data.messages || []);
       setProposals(data.proposals || {});
-      if (draft.value.clientMessageId && data.messages.some((m) => m.role === 'user' && m.client_message_id === draft.value.clientMessageId && m.content === draft.value.text.trim())) {
+      if (
+        draft.value.clientMessageId &&
+        data.messages.some(
+          (m) => m.role === 'user' && m.client_message_id === draft.value.clientMessageId
+        )
+      ) {
         draft.clearIfUnchanged(draft.value);
       }
     } catch {
@@ -138,6 +315,8 @@ export function ChatSurface({
     setMenuOpen(false);
     setStreaming(false);
     setDisconnected(false);
+    setAttachedFiles([]);
+    setAttachmentsOpen(false);
     (async () => {
       await loadMessages();
       if (cancelled) return;
@@ -166,6 +345,17 @@ export function ChatSurface({
       ac.abort();
     };
   }, [thread.id]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [menuOpen]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -207,19 +397,41 @@ export function ChatSurface({
     }
   }
 
+  function handlePasteFiles(files: FileList) {
+    if (!files || files.length === 0) return;
+    const next: UploadFile[] = Array.from(files).map((file, idx) => ({
+      uid: `paste-${Date.now()}-${idx}`,
+      name: file.name || `pasted-${idx + 1}`,
+      size: file.size,
+      type: file.type,
+      status: 'done',
+      originFileObj: file as any,
+      thumbUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+    }));
+    setAttachedFiles((prev) => [...prev, ...next]);
+    setAttachmentsOpen(true);
+  }
+
   async function handleSend(presetText?: string) {
     if (streaming) return;
-    const text = (presetText !== undefined ? presetText : input).trim();
-    if (!text) return;
+    const baseText = (presetText !== undefined ? presetText : input).trim();
+    const hasFiles = presetText === undefined && attachedFiles.length > 0;
+    if (!baseText && !hasFiles) return;
 
     // Built-in scoped slash commands: /new and /sessions
-    if (text === '/new') {
-      if (await startNewScopedSession() && presetText === undefined) draft.clearIfUnchanged(draft.value);
+    if (baseText === '/new' && !hasFiles) {
+      if ((await startNewScopedSession()) && presetText === undefined) draft.clearIfUnchanged(draft.value);
       return;
     }
-    if (text === '/sessions') {
-      if (await openScopedSessions() && presetText === undefined) draft.clearIfUnchanged(draft.value);
+    if (baseText === '/sessions' && !hasFiles) {
+      if ((await openScopedSessions()) && presetText === undefined) draft.clearIfUnchanged(draft.value);
       return;
+    }
+
+    let finalContent = baseText;
+    if (hasFiles) {
+      const blocks = await serializeAttachments(attachedFiles);
+      finalContent = [baseText, ...blocks].filter(Boolean).join('\n\n');
     }
 
     setStreaming(true);
@@ -231,19 +443,28 @@ export function ChatSurface({
     abortRef.current = ac;
     const submitted = {
       text: presetText === undefined ? input : presetText,
-      clientMessageId: presetText === undefined && draft.value.clientMessageId
-        ? draft.value.clientMessageId : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      clientMessageId:
+        presetText === undefined && draft.value.clientMessageId
+          ? draft.value.clientMessageId
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     };
-    // Preserve a different unsent draft when using a quick prompt.
     const ownsDraft = presetText === undefined || !input;
     if (ownsDraft) draft.set(submitted);
+    if (hasFiles) {
+      setAttachedFiles([]);
+      setAttachmentsOpen(false);
+    }
 
     try {
       await api.streamThreadMessage(
         thread.id,
-        { content: text, preset_id: selectedHarnessId, client_message_id: submitted.clientMessageId },
+        { content: finalContent, preset_id: selectedHarnessId, client_message_id: submitted.clientMessageId },
         (ev) => {
-          if (ev.type === 'user_message' && ev.message?.client_message_id === submitted.clientMessageId && ev.message?.content === text && ownsDraft) {
+          if (
+            ev.type === 'user_message' &&
+            ev.message?.client_message_id === submitted.clientMessageId &&
+            ownsDraft
+          ) {
             draft.clearIfUnchanged(submitted);
           }
           if (currentThread.current === thread.id) applyStreamEvent(ev);
@@ -276,375 +497,498 @@ export function ChatSurface({
     onToast('已中断当前生成');
   }
 
+  const attachmentHeader = (
+    <Sender.Header
+      title={`附件 (${attachedFiles.length})`}
+      open={attachmentsOpen}
+      onOpenChange={setAttachmentsOpen}
+      styles={{ content: { padding: 8 } }}
+    >
+      <Attachments
+        beforeUpload={() => false}
+        items={attachedFiles as AttachmentsProps['items']}
+        onChange={({ fileList }) => setAttachedFiles(fileList)}
+        getDropContainer={() => containerRef.current}
+        placeholder={(type) =>
+          type === 'drop'
+            ? { title: '松开鼠标即可添加到对话' }
+            : {
+                icon: <CloudUploadOutlined />,
+                title: '点击或拖拽文件到这里',
+                description: '支持文本/代码/Markdown/JSON（自动读取内容）及图片粘贴',
+              }
+        }
+      />
+    </Sender.Header>
+  );
+
+  function handleStartResize(e: React.PointerEvent<HTMLDivElement>) {
+    if (!isDrawer || isMobile) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = drawerWidth;
+    setResizing(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const maxW = Math.min(860, Math.floor(window.innerWidth * 0.78));
+      const next = Math.max(320, Math.min(maxW, Math.round(startWidth + (startX - ev.clientX))));
+      setDrawerWidth(next);
+    };
+    const onUp = () => {
+      setResizing(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ancor.drawerWidth', String(drawerWidth));
+    } catch {
+      /* ignore */
+    }
+  }, [drawerWidth]);
+
   return (
-    <section className={isDrawer ? 'ai-drawer' : 'main-col'} style={isDrawer ? undefined : { background: 'var(--bg-canvas)' }}>
-      {/* Header */}
-      <header
-        style={{
-          padding: '12px 16px',
-          borderBottom: '1px solid var(--border-subtle)',
-          background: 'var(--bg-surface)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          position: 'relative',
-          flexShrink: 0,
-        }}
+    <ConfigProvider theme={antdThemeConfig}>
+      <section
+        ref={containerRef}
+        className={isDrawer ? `ai-drawer ${resizing ? 'is-resizing' : ''}` : 'main-col'}
+        style={
+          isDrawer
+            ? isMobile
+              ? undefined
+              : { width: drawerWidth, maxWidth: '78vw' }
+            : { background: 'var(--bg-canvas)' }
+        }
       >
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 14.5 }}>
-            {isDrawer && isMobile && onClose && (
-              <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose}>
-                {Icons.back}
+        {isDrawer && !isMobile && (
+          <div
+            className="ai-drawer-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖动调整对话栏宽度"
+            onPointerDown={handleStartResize}
+          />
+        )}
+        {/* Header */}
+        <header ref={headerRef} className="chat-header">
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 14.5 }}>
+              {isDrawer && isMobile && onClose && (
+                <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose}>
+                  {Icons.back}
+                </button>
+              )}
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {thread.title}
+              </span>
+            </div>
+            {thread.subtitle && (
+              thread.request_id ? (
+                <button
+                  type="button"
+                  className="chat-subtitle-link"
+                  title="点击在左侧定位此需求"
+                  onClick={() => onOpenRequest(thread.request_id!)}
+                >
+                  {thread.subtitle}
+                </button>
+              ) : (
+                <div style={{ fontSize: 12, color: 'var(--fg-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {thread.subtitle}
+                </div>
+              )
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost btn-icon"
+              onClick={openScopedSessions}
+              title="历史会话"
+            >
+              {Icons.history}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ai"
+              onClick={() => setMenuOpen((o) => !o)}
+              title="临时切换本地 AI Harness 预设"
+            >
+              {Icons.bolt} {activeHarness.backend} ▾
+            </button>
+            {isDrawer && onClose && (
+              <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose} title="关闭">
+                {Icons.x}
               </button>
             )}
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {thread.title}
-            </span>
           </div>
-          {thread.subtitle && (
-            <div style={{ fontSize: 12, color: 'var(--fg-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {thread.subtitle}
-            </div>
-          )}
-        </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="btn btn-sm btn-ai"
-            onClick={() => setMenuOpen((o) => !o)}
-            title="临时切换本地 AI Harness 预设"
-          >
-            {Icons.bolt} {activeHarness.backend} ▾
-          </button>
-          {isDrawer && onClose && (
-            <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose} title="关闭">
-              {Icons.x}
-            </button>
-          )}
-        </div>
-
-        {menuOpen && (
-          <div className="popover-menu">
-            <div style={{ padding: '6px 10px', fontSize: 12, fontWeight: 700, color: 'var(--fg-muted)' }}>
-              临时切换本地 Harness 预设
-            </div>
-            {harnesses.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`popover-item ${item.id === selectedHarnessId ? 'active' : ''}`}
-                disabled={!item.available}
-                onClick={() => {
-                  onSelectHarness(item.id);
-                  setMenuOpen(false);
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span
-                      style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: '50%',
-                        background: item.available ? 'var(--ok)' : 'var(--fg-muted)',
-                      }}
-                    />
-                    {item.label}
-                  </div>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 2 }}>
-                    {item.detail}
-                  </div>
-                </div>
-                {item.id === selectedHarnessId && <span style={{ color: 'var(--ai)' }}>{Icons.check}</span>}
-              </button>
-            ))}
-          </div>
-        )}
-      </header>
-
-      {/* Messages Timeline */}
-      <div
-        ref={scrollRef}
-        className="scroll-area"
-        style={{ flex: 1, padding: 16, background: 'var(--bg-canvas)' }}
-      >
-        <div
-          style={{
-            maxWidth: isDrawer ? '100%' : 720,
-            margin: '0 auto',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-          }}
-        >
-          {messages.length === 0 && greeting && (
-            <div
-              className="card"
-              style={{ padding: '14px 16px', fontSize: 14, lineHeight: 1.65, whiteSpace: 'pre-wrap' }}
-            >
-              {greeting}
-            </div>
-          )}
-
-          {messages.map((m) => {
-            if (m.role === 'system') {
-              return (
-                <div key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
-                  <span className="badge" style={{ fontSize: 11.5 }}>{m.content}</span>
-                  <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
-                </div>
-              );
-            }
-            if (m.role === 'user') {
-              return (
-                <div key={m.id} style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <div
-                    style={{
-                      maxWidth: '86%',
-                      borderRadius: '16px 4px 16px 16px',
-                      padding: '10px 14px',
-                      background: 'var(--human-soft)',
-                      border: '1px solid var(--human-border)',
-                      fontSize: 14,
-                      whiteSpace: 'pre-wrap',
-                    }}
-                  >
-                    {m.content}
-                  </div>
-                </div>
-              );
-            }
-            return (
-              <div
-                key={m.id}
-                className="card"
-                style={{
-                  borderRadius: '4px 16px 16px 16px',
-                  padding: '12px 16px',
-                  fontSize: 14,
-                  lineHeight: 1.65,
-                }}
-              >
-                {m.tools && m.tools.length > 0 && (
-                  <details
-                    style={{
-                      marginBottom: 8,
-                      borderRadius: 8,
-                      padding: '6px 10px',
-                      background: 'var(--bg-elevated)',
-                      fontSize: 12,
-                    }}
-                  >
-                    <summary style={{ cursor: 'pointer', color: 'var(--ai)', fontWeight: 600 }}>
-                      已调用 {m.tools.length} 个工具
-                    </summary>
-                    <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                      {m.tools.map((t, idx) => (
-                        <div key={idx} className="mono" style={{ fontSize: 11.5, color: 'var(--fg-secondary)' }}>
-                          • {t.name}
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
-                <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
-                {(m.proposal_ids || []).map((pid) => {
-                  const p = proposals[pid];
-                  if (!p) return null;
-                  return (
-                    <ProposalCard
-                      key={pid}
-                      proposal={p}
-                      onCommitted={() => {
-                        loadMessages();
-                        onDataChanged();
-                      }}
-                      onDiscarded={() => {
-                        loadMessages();
-                        onDataChanged();
-                      }}
-                      onOpenRequest={onOpenRequest}
-                      onToast={onToast}
-                    />
-                  );
-                })}
+          {menuOpen && (
+            <div className="popover-menu">
+              <div style={{ padding: '6px 10px', fontSize: 12, fontWeight: 700, color: 'var(--fg-muted)' }}>
+                临时切换本地 Harness 预设
               </div>
-            );
-          })}
-
-          {streaming && (
-            <div
-              className="card"
-              style={{
-                borderRadius: '4px 16px 16px 16px',
-                padding: '12px 16px',
-                fontSize: 14,
-                lineHeight: 1.65,
-              }}
-            >
-              {streamTools.length > 0 && (
-                <div style={{ fontSize: 12, color: 'var(--ai)', marginBottom: 6 }}>
-                  正在调用：{streamTools[streamTools.length - 1].name}…
-                </div>
-              )}
-              {streamText ? (
-                <div style={{ whiteSpace: 'pre-wrap' }}>{streamText}</div>
-              ) : (
-                <div style={{ fontSize: 13, color: 'var(--ai)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span className="ai-pulse">●</span> {activeHarness.label} 正在思考…
-                </div>
-              )}
-              {streamProposals.map((pid) => {
-                const p = proposals[pid];
-                if (!p) return null;
-                return (
-                  <ProposalCard
-                    key={pid}
-                    proposal={p}
-                    onCommitted={() => {
-                      loadMessages();
-                      onDataChanged();
-                    }}
-                    onDiscarded={() => {
-                      loadMessages();
-                      onDataChanged();
-                    }}
-                    onOpenRequest={onOpenRequest}
-                    onToast={onToast}
-                  />
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Composer */}
-      <footer
-        style={{
-          padding: 14,
-          borderTop: '1px solid var(--border-subtle)',
-          background: 'var(--bg-surface)',
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ maxWidth: isDrawer ? '100%' : 720, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {messages.length === 0 && quickPrompts.length > 0 && (
-            <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
-              {quickPrompts.map((qp, idx) => (
+              {harnesses.map((item) => (
                 <button
-                  key={idx}
+                  key={item.id}
                   type="button"
-                  className="chip"
-                  style={{ cursor: 'pointer', flexShrink: 0 }}
-                  onClick={() => handleSend(qp)}
+                  className={`popover-item ${item.id === selectedHarnessId ? 'active' : ''}`}
+                  disabled={!item.available}
+                  onClick={() => {
+                    onSelectHarness(item.id);
+                    setMenuOpen(false);
+                  }}
                 >
-                  {qp}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: '50%',
+                          background: item.available ? 'var(--ok)' : 'var(--fg-muted)',
+                        }}
+                      />
+                      {item.label}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 2 }}>
+                      {item.detail}
+                    </div>
+                  </div>
+                  {item.id === selectedHarnessId && <span style={{ color: 'var(--ai)' }}>{Icons.check}</span>}
                 </button>
               ))}
             </div>
           )}
-          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8 }}>
-            <textarea
-              rows={2}
-              className="textarea"
-              style={{ resize: 'none' }}
-              placeholder="直接说你的想法…（支持 /new 新建会话、/sessions 查看历史会话）"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
-            />
-            {streaming ? (
-              <button type="button" className="btn btn-danger" style={{ height: 42 }} onClick={handleCancel} title="停止生成">
-                {Icons.stop}
+        </header>
+
+        {/* Contextual Sync Bar (shown only when stale or out-of-sync with left pane) */}
+        {isDrawer && syncMeta && (syncMeta.isStale || (syncMeta.leftRequest && syncMeta.leftRequest.id !== thread.request_id && thread.kind !== 'create')) && (
+          <div className={`chat-sync-bar ${syncMeta.isStale ? 'is-stale' : ''}`}>
+            <span className="chat-sync-text">
+              {syncMeta.isStale
+                ? '当前对话对应的事项已处理完成'
+                : `左侧正在看「${syncMeta.leftRequest?.title}」`}
+            </span>
+            {syncMeta.leftRequest && syncMeta.leftRequest.id !== thread.request_id ? (
+              <button type="button" className="btn btn-sm btn-ai" onClick={syncMeta.onSyncToLeft}>
+                同步过去
               </button>
             ) : (
-              <button type="button" className="btn btn-human" style={{ height: 42 }} onClick={() => handleSend()} title="发送">
-                {Icons.send}
-              </button>
+              syncMeta.isStale && onClose && (
+                <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
+                  关闭对话
+                </button>
+              )
             )}
           </div>
-          <DraftStatus active={!!input} saved={draft.saved} disconnected={disconnected} />
-        </div>
-      </footer>
+        )}
 
-      {sessionsModalOpen && (
-        <div className="modal-backdrop" onClick={() => setSessionsModalOpen(false)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <div>
-                <h3 style={{ margin: 0, fontSize: 16 }}>历史会话</h3>
-                <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 2 }}>
-                  仅显示当前「{thread.title}」内的会话记录
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <button type="button" className="btn btn-sm btn-human" onClick={startNewScopedSession}>
-                  {Icons.plus} 新建会话
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost btn-icon"
-                  onClick={() => setSessionsModalOpen(false)}
-                >
-                  {Icons.x}
-                </button>
-              </div>
-            </div>
-            <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 360 }}>
-              {scopedSessions.map((item) => {
-                const isCurrent = item.id === thread.id;
+        {/* Messages Timeline powered by @ant-design/x Bubble + XMarkdown */}
+        <div
+          ref={scrollRef}
+          className="scroll-area chat-timeline"
+        >
+          <div
+            className="chat-timeline-inner"
+            style={{ maxWidth: isDrawer ? '100%' : 760 }}
+          >
+            {messages.length === 0 && greeting && (
+              <Bubble
+                placement="start"
+                variant="outlined"
+                shape="corner"
+                content={greeting}
+                contentRender={(text) => (
+                  <div className="md-body">
+                    <XMarkdown content={String(text)} />
+                  </div>
+                )}
+              />
+            )}
+
+            {messages.map((m) => {
+              if (m.role === 'system') {
                 return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      onSwitchThread(item);
-                      setSessionsModalOpen(false);
-                    }}
-                    style={{
-                      textAlign: 'left',
-                      borderRadius: 11,
-                      padding: '11px 14px',
-                      cursor: 'pointer',
-                      background: isCurrent ? 'var(--bg-selected)' : 'var(--bg-elevated)',
-                      border: `1px solid ${isCurrent ? 'var(--ai-border)' : 'transparent'}`,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--fg-primary)' }}>
-                        {item.preview || '（空白会话）'}
-                      </span>
-                      {isCurrent && <span className="badge badge-ai" style={{ fontSize: 11 }}>当前</span>}
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--fg-muted)', display: 'flex', gap: 10 }}>
-                      <span>{item.message_count ?? 0} 条消息</span>
-                      <span>{fmtThreadTime(item.updated_at)}</span>
-                    </div>
-                  </button>
+                  <div key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+                    <span className="badge" style={{ fontSize: 11.5 }}>{m.content}</span>
+                    <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+                  </div>
                 );
-              })}
-              {scopedSessions.length === 0 && (
-                <div style={{ textAlign: 'center', padding: 20, color: 'var(--fg-muted)', fontSize: 13 }}>
-                  暂无历史会话
+              }
+
+              if (m.role === 'user') {
+                const parsed = parseUserMessage(m.content);
+                return (
+                  <Bubble
+                    key={m.id}
+                    placement="end"
+                    shape="corner"
+                    variant="filled"
+                    classNames={{ content: 'chat-bubble-user' }}
+                    content={m.content}
+                    contentRender={() => (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {parsed.attachments.length > 0 && (
+                          <div className="chat-msg-attachments">
+                            {parsed.attachments.map((att, idx) => (
+                              <span key={idx} className="chat-att-pill">
+                                <FileTextOutlined /> {att.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {parsed.text && (
+                          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{parsed.text}</div>
+                        )}
+                      </div>
+                    )}
+                  />
+                );
+              }
+
+              const hasProposals = (m.proposal_ids || []).some((pid) => Boolean(proposals[pid]));
+              return (
+                <div key={m.id} className="chat-assistant-group">
+                  <Bubble
+                    placement="start"
+                    shape="corner"
+                    variant="outlined"
+                    classNames={{ content: 'chat-bubble-assistant' }}
+                    header={
+                      m.tools && m.tools.length > 0 ? (
+                        <details className="chat-tools-details">
+                          <summary>已调用 {m.tools.length} 个工具</summary>
+                          <div className="chat-tools-list">
+                            {m.tools.map((t, idx) => (
+                              <div key={idx} className="mono">• {t.name}</div>
+                            ))}
+                          </div>
+                        </details>
+                      ) : undefined
+                    }
+                    content={m.content}
+                    contentRender={(text) => (
+                      <div className="md-body">
+                        <XMarkdown content={String(text)} />
+                      </div>
+                    )}
+                    footer={
+                      m.content ? (
+                        <div className="chat-bubble-footer">
+                          <CopyButton text={m.content} onToast={onToast} />
+                          {m.model && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>{m.model}</span>}
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                  {hasProposals && (
+                    <div className="chat-proposals-stack">
+                      {(m.proposal_ids || []).map((pid) => {
+                        const p = proposals[pid];
+                        if (!p) return null;
+                        return (
+                          <ProposalCard
+                            key={pid}
+                            proposal={p}
+                            onCommitted={(res) => {
+                              loadMessages();
+                              onDataChanged();
+                              onProposalCommitted?.(res, p);
+                            }}
+                            onDiscarded={() => {
+                              loadMessages();
+                              onDataChanged();
+                            }}
+                            onOpenRequest={onOpenRequest}
+                            onToast={onToast}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })}
+
+            {streaming && (
+              <div className="chat-assistant-group">
+                <Bubble
+                  placement="start"
+                  shape="corner"
+                  variant="outlined"
+                  classNames={{ content: 'chat-bubble-assistant' }}
+                  streaming
+                  loading={!streamText}
+                  loadingRender={() => (
+                    <div style={{ fontSize: 13, color: 'var(--ai)', display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className="ai-pulse">●</span> {activeHarness.label} 正在思考…
+                    </div>
+                  )}
+                  header={
+                    streamTools.length > 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--ai)', marginBottom: 4 }}>
+                        正在调用：{streamTools[streamTools.length - 1].name}…
+                      </div>
+                    ) : undefined
+                  }
+                  content={streamText}
+                  contentRender={(text) => (
+                    <div className="md-body">
+                      <XMarkdown content={String(text)} streaming={{ hasNextChunk: true }} />
+                    </div>
+                  )}
+                />
+                {streamProposals.length > 0 && (
+                  <div className="chat-proposals-stack">
+                    {streamProposals.map((pid) => {
+                      const p = proposals[pid];
+                      if (!p) return null;
+                      return (
+                        <ProposalCard
+                          key={pid}
+                          proposal={p}
+                          onCommitted={(res) => {
+                            loadMessages();
+                            onDataChanged();
+                            onProposalCommitted?.(res, p);
+                          }}
+                          onDiscarded={() => {
+                            loadMessages();
+                            onDataChanged();
+                          }}
+                          onOpenRequest={onOpenRequest}
+                          onToast={onToast}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
-      )}
-    </section>
+
+        {/* Composer powered by @ant-design/x Sender + Attachments + Prompts */}
+        <footer className="chat-composer">
+          <div style={{ maxWidth: isDrawer ? '100%' : 760, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {messages.length === 0 && quickPrompts.length > 0 && (
+              <Prompts
+                wrap
+                items={quickPrompts.map((qp, idx) => ({ key: String(idx), description: qp }))}
+                onItemClick={(info) => {
+                  const desc = info.data.description;
+                  if (typeof desc === 'string') handleSend(desc);
+                }}
+              />
+            )}
+
+            <Sender
+              value={input}
+              onChange={(val) => setInput(val)}
+              onSubmit={() => handleSend()}
+              onCancel={handleCancel}
+              loading={streaming}
+              header={attachmentHeader}
+              prefix={
+                <Badge dot={attachedFiles.length > 0 && !attachmentsOpen} offset={[-4, 4]}>
+                  <Button
+                    type="text"
+                    icon={<PaperClipOutlined />}
+                    onClick={() => setAttachmentsOpen((o) => !o)}
+                    title="添加附件（支持文本、代码或图片）"
+                  />
+                </Badge>
+              }
+              onPasteFile={handlePasteFiles}
+              autoSize={{ minRows: 1, maxRows: 5 }}
+              placeholder="直接说你的想法…（支持 Markdown、拖拽/粘贴附件，/new 新建会话、/sessions 查看历史）"
+            />
+            <DraftStatus active={!!input || attachedFiles.length > 0} saved={draft.saved} disconnected={disconnected} />
+          </div>
+        </footer>
+
+        {sessionsModalOpen && (
+          <div className="modal-backdrop" onClick={() => setSessionsModalOpen(false)}>
+            <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 16 }}>历史会话</h3>
+                  <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 2 }}>
+                    仅显示当前「{thread.title}」内的会话记录
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <button type="button" className="btn btn-sm btn-human" onClick={startNewScopedSession}>
+                    {Icons.plus} 新建会话
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost btn-icon"
+                    onClick={() => setSessionsModalOpen(false)}
+                  >
+                    {Icons.x}
+                  </button>
+                </div>
+              </div>
+              <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 360 }}>
+                {scopedSessions.map((item) => {
+                  const isCurrent = item.id === thread.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        onSwitchThread(item);
+                        setSessionsModalOpen(false);
+                      }}
+                      style={{
+                        textAlign: 'left',
+                        borderRadius: 11,
+                        padding: '11px 14px',
+                        cursor: 'pointer',
+                        background: isCurrent ? 'var(--bg-selected)' : 'var(--bg-elevated)',
+                        border: `1px solid ${isCurrent ? 'var(--ai-border)' : 'transparent'}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--fg-primary)', overflowWrap: 'anywhere' }}>
+                          {item.preview || '（空白会话）'}
+                        </span>
+                        {isCurrent && <span className="badge badge-ai" style={{ fontSize: 11, flexShrink: 0 }}>当前</span>}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--fg-muted)', display: 'flex', gap: 10 }}>
+                        <span>{item.message_count ?? 0} 条消息</span>
+                        <span>{fmtThreadTime(item.updated_at)}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+                {scopedSessions.length === 0 && (
+                  <div style={{ textAlign: 'center', padding: 20, color: 'var(--fg-muted)', fontSize: 13 }}>
+                    暂无历史会话
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    </ConfigProvider>
   );
 }

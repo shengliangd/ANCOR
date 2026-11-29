@@ -245,6 +245,16 @@ export interface ChatMessage {
   created_at: number;
 }
 
+export interface HandledInboxItem {
+  id: string;
+  tag: string;
+  title: string;
+  detail?: string;
+  requestId?: string | null;
+  questionId?: string | null;
+  ts: number;
+}
+
 export interface StagingOp {
   id: string;
   op: 'append' | 'replace' | 'invalidate';
