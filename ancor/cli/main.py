@@ -21,8 +21,6 @@ from ..backends import BackendRegistry
 from ..config import DEFAULT_CONFIG_PATH, default_config_yaml, load_config
 from ..daemon import AncorDaemon, daemon_status, start_daemon_background, stop_daemon_background
 from ..installer import TARGETS, check_target, install_target, list_targets, uninstall_target
-from ..mcp_server import run_mcp_stdio
-from ..serve_app import run_serve
 from .core_cmd import handle_core, register_core_parser
 
 
@@ -168,9 +166,11 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == 'daemon':
         return _handle_daemon(args)
     if cmd == 'serve':
+        from ..serve_app import run_serve
         run_serve(host=args.host, port=args.port, config_path=args.config, store_path=args.db)
         return 0
     if cmd == 'mcp':
+        from ..mcp_server import run_mcp_stdio
         asyncio.run(run_mcp_stdio(
             role=args.role,
             goal_id=args.goal_id,
