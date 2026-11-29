@@ -36,7 +36,7 @@ class LaunchSpec:
 
 @dataclass(frozen=True)
 class OutputEvent:
-    kind: Literal['session', 'model', 'error']
+    kind: Literal['session', 'model', 'compaction', 'error']
     session_id: str | None = None
     model: str | None = None
     provider: str | None = None

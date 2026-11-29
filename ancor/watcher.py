@@ -356,18 +356,15 @@ class GoalReconciler:
 
 @dataclass(frozen=True)
 class SessionRotationPolicy:
-    """Deterministic policy governing when a goal session is reused vs rotated cleanly."""
+    """Simple, predictable session rotation policy: rotate after N compactions or explicit handoff."""
 
-    session_reuse_ttl_seconds: float = 300.0
-    max_wakes_per_session: int = 3
+    max_compactions_per_session: int = 2
     max_shifts_per_goal: int = 20
 
 
 def decide_session_reuse(
     goal: dict,
-    signals: list[dict],
     policy: SessionRotationPolicy,
-    now: float,
     *,
     selected_backend: str | None = None,
 ) -> tuple[bool, str | None]:
@@ -378,18 +375,8 @@ def decide_session_reuse(
         return False, 'first_run'
     if selected_backend and goal.get('backend') and selected_backend != goal['backend']:
         return False, 'backend_fallback'
-    sig_kinds = {s.get('kind') for s in signals if isinstance(s, dict)}
-    if 'update_generation' in sig_kinds:
-        return False, 'generation_changed'
-    if 'steer' in sig_kinds:
-        return False, 'steered'
-    if 'recovery' in sig_kinds:
-        return False, 'recovery'
-    last_fin = goal.get('last_run_finished_at')
-    if last_fin is not None and (float(now) - float(last_fin)) > float(policy.session_reuse_ttl_seconds):
-        return False, 'ttl_expired'
-    if int(goal.get('session_wakes') or 0) >= int(policy.max_wakes_per_session):
-        return False, 'max_wakes'
+    if int(goal.get('session_compactions') or 0) >= int(policy.max_compactions_per_session):
+        return False, 'compaction_limit'
     return True, None
 
 
@@ -530,6 +517,8 @@ class GoalRunner:
                     continue
                 if ev.kind == 'session' and ev.session_id:
                     self.goal_store.bind_session(goal_id, ev.session_id)
+                elif ev.kind == 'compaction':
+                    self.goal_store.record_compaction(goal_id)
                 elif ev.kind == 'model' and ev.model:
                     try:
                         self.goal_store.record_observed_model(goal_id, ev.model, ev.provider)
@@ -561,7 +550,7 @@ class GoalRunner:
         bound_args = goal.get('backend_args') or []
 
         # First peek if we're rotating for non-backend reasons; if so, resolve fresh route!
-        pre_reuse, pre_reason = decide_session_reuse(goal, signals, policy, now)
+        pre_reuse, _pre_reason = decide_session_reuse(goal, policy)
         route = router.resolve(
             role='goal',
             category=goal.get('category'),
@@ -569,7 +558,7 @@ class GoalRunner:
             bound_args=(bound_args if pre_reuse else None),
         )
         reused_session, rotation_reason = decide_session_reuse(
-            goal, signals, policy, now, selected_backend=route.backend.name,
+            goal, policy, selected_backend=route.backend.name,
         )
         if not route.backend.capabilities.supports_resume and reused_session:
             reused_session, rotation_reason = False, 'first_run'
@@ -644,9 +633,7 @@ class GoalRunner:
                 launch_sid = active_shift['session_id']
             else:
                 if self.rotation_policy is not None:
-                    now = float(self.goal_store.clock())
-                    reused_session, rotation_reason = decide_session_reuse(
-                        goal, signals, self.rotation_policy, now)
+                    reused_session, rotation_reason = decide_session_reuse(goal, self.rotation_policy)
                     active_shift = self.goal_store.start_shift(
                         goal_id,
                         backend='hermes',

@@ -97,7 +97,9 @@ class DshBackend(ExecutionBackend):
             return None
         if not isinstance(event, dict):
             return None
-
+        ev_type = str(event.get('type') or event.get('event') or '').lower()
+        if 'compact' in ev_type:
+            return OutputEvent(kind='compaction')
         for key in ('session_id', 'thread_id'):
             val = event.get(key)
             if isinstance(val, str) and val.strip():

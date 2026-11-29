@@ -107,8 +107,7 @@ class AncorDaemon:
             mcp_command_builder=lambda role, gid=None: _default_mcp_command(self.config, role, gid),
             system_prompt=self._role_system_prompt('goal'),
             rotation_policy=SessionRotationPolicy(
-                session_reuse_ttl_seconds=self.config.session_reuse_ttl_seconds,
-                max_wakes_per_session=self.config.max_wakes_per_session,
+                max_compactions_per_session=self.config.max_compactions_per_session,
                 max_shifts_per_goal=self.config.max_shifts_per_goal,
             ),
         )

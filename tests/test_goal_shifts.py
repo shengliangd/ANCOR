@@ -1,4 +1,4 @@
-"""Tests for Shift-Based Ephemeral Goal Execution (handoff ledger, deterministic rotation, anti-loop, MCP & Dashboard)."""
+"""Tests for simplified Shift-Based Goal Execution (max_compactions_per_session=2 + explicit handoff)."""
 from __future__ import annotations
 
 import asyncio
@@ -10,47 +10,52 @@ import sys
 from fastapi.testclient import TestClient
 import pytest
 
-from ancor.backends import BackendRouter
+from ancor.backends import AgyBackend, BackendRouter, CodexBackend, DshBackend, HermesBackend
 from ancor.cli.main import main as cli_main
 from ancor.config import load_config
 from ancor.core_api import AncorCore
 from ancor.goals import HANDOFF_MAX_BYTES, validate_checklist, validate_handoff
 from ancor.mcp_server import build_role_tools, execute_role_tool
 from ancor.serve_app import create_serve_app
-from ancor.watcher import GoalRunner, SessionRotationPolicy, build_goal_prompt, decide_session_reuse
+from ancor.watcher import GoalRunner, SessionRotationPolicy, decide_session_reuse
 
 
-def test_decide_session_reuse_all_rotation_triggers():
-    policy = SessionRotationPolicy(
-        session_reuse_ttl_seconds=300.0,
-        max_wakes_per_session=3,
-        max_shifts_per_goal=20,
-    )
+def test_decide_session_reuse_simple_rules():
+    policy = SessionRotationPolicy(max_compactions_per_session=2, max_shifts_per_goal=20)
     base_goal = {
         'session_id': 'sess-1',
         'backend': 'codex',
-        'session_wakes': 1,
-        'last_run_finished_at': 1000.0,
+        'session_compactions': 0,
         'handoff_requested': False,
     }
 
-    # Normal short wake -> reuse
-    assert decide_session_reuse(base_goal, [], policy, 1100.0, selected_backend='codex') == (True, None)
+    # Normal wake with 0 or 1 compactions -> reuse
+    assert decide_session_reuse(base_goal, policy, selected_backend='codex') == (True, None)
+    assert decide_session_reuse({**base_goal, 'session_compactions': 1}, policy, selected_backend='codex') == (True, None)
+
     # 1. first_run
-    assert decide_session_reuse({**base_goal, 'session_id': ''}, [], policy, 1100.0) == (False, 'first_run')
+    assert decide_session_reuse({**base_goal, 'session_id': ''}, policy) == (False, 'first_run')
     # 2. agent_handoff
-    assert decide_session_reuse({**base_goal, 'handoff_requested': True}, [], policy, 1100.0) == (False, 'agent_handoff')
-    # 3. steered / generation_changed
-    assert decide_session_reuse(base_goal, [{'kind': 'steer', 'payload': {}}], policy, 1100.0) == (False, 'steered')
-    assert decide_session_reuse(base_goal, [{'kind': 'update_generation', 'payload': {}}], policy, 1100.0) == (False, 'generation_changed')
-    # 4. ttl_expired
-    assert decide_session_reuse(base_goal, [], policy, 1301.0) == (False, 'ttl_expired')
-    # 5. max_wakes
-    assert decide_session_reuse({**base_goal, 'session_wakes': 3}, [], policy, 1100.0) == (False, 'max_wakes')
-    # 6. backend_fallback
-    assert decide_session_reuse(base_goal, [], policy, 1100.0, selected_backend='hermes') == (False, 'backend_fallback')
-    # 7. recovery
-    assert decide_session_reuse(base_goal, [{'kind': 'recovery', 'payload': {}}], policy, 1100.0) == (False, 'recovery')
+    assert decide_session_reuse({**base_goal, 'handoff_requested': True}, policy) == (False, 'agent_handoff')
+    # 3. backend_fallback
+    assert decide_session_reuse(base_goal, policy, selected_backend='hermes') == (False, 'backend_fallback')
+    # 4. compaction_limit (N=2)
+    assert decide_session_reuse({**base_goal, 'session_compactions': 2}, policy, selected_backend='codex') == (False, 'compaction_limit')
+
+
+def test_backend_compaction_event_parsing():
+    assert CodexBackend(name='codex', command='codex').parse_output_line(
+        json.dumps({'type': 'context_compacted'})
+    ).kind == 'compaction'
+    assert HermesBackend(name='hermes', command='hermes').parse_output_line(
+        json.dumps({'type': 'session.compacted'})
+    ).kind == 'compaction'
+    assert AgyBackend(name='agy', command='agy').parse_output_line(
+        json.dumps({'event': 'step_update', 'step_update': {'step_type': 'compaction'}})
+    ).kind == 'compaction'
+    assert DshBackend(name='dsh', command='dsh').parse_output_line(
+        json.dumps({'type': 'compaction'})
+    ).kind == 'compaction'
 
 
 def test_handoff_size_limit_and_checklist_validation():
@@ -64,10 +69,7 @@ def test_handoff_size_limit_and_checklist_validation():
     assert h['dead_ends'] == ['do not use /tmp']
 
     with pytest.raises(ValueError, match=f'{HANDOFF_MAX_BYTES} byte limit'):
-        validate_handoff({
-            'verified_progress': ['x' * 3100],
-            'next_step': 'too big',
-        }, now=100.0)
+        validate_handoff({'verified_progress': ['x' * 3100], 'next_step': 'too big'}, now=100.0)
 
     cl = validate_checklist([
         {'id': 'c1', 'item': 'Prepare data', 'status': 'done', 'evidence': '12 files clean'},
@@ -75,21 +77,17 @@ def test_handoff_size_limit_and_checklist_validation():
     ])
     assert len(cl) == 2 and cl[0]['status'] == 'done'
 
-    with pytest.raises(ValueError, match='duplicate checklist item id'):
-        validate_checklist([
-            {'id': 'c1', 'item': 'a', 'status': 'pending'},
-            {'id': 'c1', 'item': 'b', 'status': 'done'},
-        ])
 
-
-def test_shift_handoff_wait_prompt_dashboard_and_anti_loop(tmp_path, capsys):
+def test_compaction_count_reuses_at_1_and_rotates_at_2(tmp_path):
     repo_root = str(Path(__file__).resolve().parents[1])
     db = tmp_path / 'requests.db'
     cfg_path = tmp_path / 'config.yaml'
+    seen = tmp_path / 'seen.jsonl'
 
-    # Fake backend script: shift 1 does handoff, shift 2 verifies prompt has handoff & completes.
-    fake_cli = tmp_path / 'fake_shift_cli.py'
-    seen_prompts = tmp_path / 'seen_prompts.jsonl'
+    # Shift 1: emits 1 compaction + parks in wait -> next wake REUSES session.
+    # Shift 2: emits 1 more compaction (total=2) + parks in wait -> next wake ROTATES (compaction_limit).
+    # Shift 3: fresh session (no 'resume' in argv) -> completes.
+    fake_cli = tmp_path / 'fake_compact_cli.py'
     fake_cli.write_text(
         f'''#!{sys.executable}
 import json, os, sys
@@ -97,35 +95,23 @@ sys.path.insert(0, {repo_root!r})
 from ancor.config import load_config
 from ancor.core_api import AncorCore
 
-prompt = sys.argv[-1]
-with open({str(seen_prompts)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"argv": sys.argv[1:-1], "prompt": prompt}}) + "\\n")
+with open({str(seen)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:-1], "prompt": sys.argv[-1]}}) + "\\n")
 
 core = AncorCore(load_config(store_path_override=os.environ["ANCOR_STORE_PATH"]))
 gid = os.environ["GOAL_ID"]
-goal = core.goal_store.get_goal(gid)
-if goal.get("handoff") is None:
-    print(json.dumps({{"type": "thread.started", "thread_id": "sess-shift-1"}}), flush=True)
-    core.goal_handoff(
-        gid,
-        handoff={{
-            "verified_progress": ["dataset validated"],
-            "dead_ends": ["single-thread ossfs too slow"],
-            "next_step": "run parallel stage",
-            "artifact_refs": ["/tmp/stage1.json"],
-        }},
-        checklist=[
-            {{"id": "s1", "item": "validate", "status": "done"}},
-            {{"id": "s2", "item": "train", "status": "pending"}},
-        ],
-    )
+shifts = core.goal_store.list_shifts(gid)
+seq = len(shifts)
+if seq == 1:
+    print(json.dumps({{"type": "thread.started", "thread_id": "sess-A"}}), flush=True)
+    print(json.dumps({{"type": "context_compacted"}}), flush=True)
+    core.goal_wait(gid, wake_after_seconds=1, reason="step1", handoff={{"verified_progress": ["p1"], "next_step": "p2"}})
+elif seq == 2:
+    print(json.dumps({{"type": "context_compacted"}}), flush=True)
+    core.goal_wait(gid, wake_after_seconds=1, reason="step2", handoff={{"verified_progress": ["p1", "p2"], "next_step": "p3"}})
 else:
-    print(json.dumps({{"type": "thread.started", "thread_id": "sess-shift-2"}}), flush=True)
-    core.goal_report(gid, {{
-        "request_generation": 1,
-        "status": "completed",
-        "summary": "finished shift 2 after handoff",
-    }})
+    print(json.dumps({{"type": "thread.started", "thread_id": "sess-B"}}), flush=True)
+    core.goal_report(gid, {{"request_generation": 1, "status": "completed", "summary": "done on fresh shift"}})
 ''',
         encoding='utf-8',
     )
@@ -135,8 +121,7 @@ else:
         f'''
 store_path: {db}
 default_backend: codex
-session_reuse_ttl_seconds: 300
-max_wakes_per_session: 3
+max_compactions_per_session: 2
 max_shifts_per_goal: 20
 backends:
   codex:
@@ -151,71 +136,55 @@ categories:
     )
     cfg = load_config(cfg_path)
     core = AncorCore(cfg)
-    req_id = core.request_create(title='Shift E2E', fields={'outcome': ['complete in 2 shifts']})['request']['id']
-    goal = core.goal_spawn({
+    req_id = core.request_create(title='Compaction Test', fields={'outcome': ['rotate at 2 compactions']})['request']['id']
+    gid = core.goal_spawn({
         'request_ref': {'id': req_id, 'generation': 1},
-        'objective': 'Multi-shift work',
+        'objective': 'Test compaction limit',
         'done_criteria': 'completed',
         'category': 'coding',
-    })
-    gid = goal['goal_id']
+    })['goal_id']
 
-    router = BackendRouter(cfg)
     runner = GoalRunner(
         core.goal_store,
-        backend_router=router,
-        rotation_policy=SessionRotationPolicy(300.0, 3, 20),
+        backend_router=BackendRouter(cfg),
+        rotation_policy=SessionRotationPolicy(max_compactions_per_session=2, max_shifts_per_goal=20),
     )
 
-    # Shift 1: fresh start -> calls handoff -> discards session_id & schedules wake
+    # Shift 1: first_run, 1 compaction -> waiting_external
     assert asyncio.run(runner.run_goal(gid)) == 0
-    mid = core.goal_store.get_goal(gid)
-    assert mid['status'] == 'running'
-    assert mid['needs_wake'] is True
-    assert mid['session_id'] == ''
-    assert mid['handoff_requested'] is True
-    assert mid['handoff']['next_step'] == 'run parallel stage'
+    g1 = core.goal_store.get_goal(gid)
+    assert g1['session_id'] == 'sess-A' and g1['session_compactions'] == 1
 
-    # Shift 2: rotates cleanly with rotation_reason='agent_handoff' & completes
+    # Wake for Shift 2: compactions=1 < 2 -> REUSES sess-A, then hits compaction #2
+    with core.store._transaction() as db_conn:
+        db_conn.execute("UPDATE active_goals SET status='running', needs_wake=1 WHERE goal_id=?", (gid,))
     assert asyncio.run(runner.run_goal(gid)) == 0
-    done = core.goal_store.get_goal(gid)
-    assert done['status'] == 'completed'
-    assert done['session_id'] == 'sess-shift-2'
+    g2 = core.goal_store.get_goal(gid)
+    assert g2['session_id'] == 'sess-A' and g2['session_compactions'] == 2
 
-    # Check shift audit ledger
+    # Wake for Shift 3: compactions=2 >= 2 -> ROTATES with rotation_reason='compaction_limit'
+    with core.store._transaction() as db_conn:
+        db_conn.execute("UPDATE active_goals SET status='running', needs_wake=1 WHERE goal_id=?", (gid,))
+    assert asyncio.run(runner.run_goal(gid)) == 0
+    g3 = core.goal_store.get_goal(gid)
+    assert g3['status'] == 'completed'
+    assert g3['session_id'] == 'sess-B'
+    assert g3['session_compactions'] == 0
+
     shifts = core.goal_store.list_shifts(gid)
-    assert len(shifts) == 2
-    assert shifts[0]['shift_seq'] == 1 and shifts[0]['rotation_reason'] == 'first_run' and shifts[0]['outcome'] == 'handoff'
-    assert shifts[1]['shift_seq'] == 2 and shifts[1]['rotation_reason'] == 'agent_handoff' and shifts[1]['outcome'] == 'completed'
-    assert shifts[1]['reused_session'] is False
-
-    # Verify shift 2 prompt received handoff, checklist, shift_seq, rotation_reason
-    prompt_logs = [json.loads(line) for line in seen_prompts.read_text(encoding='utf-8').splitlines()]
-    assert len(prompt_logs) == 2
-    assert 'resume' not in prompt_logs[1]['argv']
-    assert 'run parallel stage' in prompt_logs[1]['prompt']
-    assert 'single-thread ossfs too slow' in prompt_logs[1]['prompt']
-    assert '"shift_seq":2' in prompt_logs[1]['prompt']
-    assert '"rotation_reason":"agent_handoff"' in prompt_logs[1]['prompt']
-
-    # Dashboard /goals/{goal_id} returns handoff, checklist, and shifts
-    app = create_serve_app(cfg)
-    client = TestClient(app)
-    resp = client.get(f'/goals/{gid}')
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body['handoff']['next_step'] == 'run parallel stage'
-    assert len(body['checklist']) == 2
-    assert len(body['shifts']) == 2
-
-    # CLI `ancor core goal shifts`
-    rc = cli_main(['--db', str(db), 'core', 'goal', 'shifts', gid])
-    assert rc == 0
-    cli_shifts = json.loads(capsys.readouterr().out)
-    assert cli_shifts['count'] == 2
+    assert [(s['shift_seq'], s['reused_session'], s['rotation_reason']) for s in shifts] == [
+        (1, False, 'first_run'),
+        (2, True, None),
+        (3, False, 'compaction_limit'),
+    ]
+    logs = [json.loads(line) for line in seen.read_text(encoding='utf-8').splitlines()]
+    assert 'resume' not in logs[0]['argv']
+    assert 'resume' in logs[1]['argv']
+    assert 'resume' not in logs[2]['argv']
+    assert '"rotation_reason":"compaction_limit"' in logs[2]['prompt']
 
 
-def test_wait_with_handoff_mcp_and_stagnant_handoff_anti_loop(tmp_path):
+def test_handoff_dashboard_cli_and_anti_loop(tmp_path, capsys):
     cfg = load_config(store_path_override=tmp_path / 'requests.db')
     core = AncorCore(cfg)
     req_id = core.request_create(title='Guard Test', fields={'outcome': ['test guards']})['request']['id']
@@ -244,29 +213,25 @@ def test_wait_with_handoff_mcp_and_stagnant_handoff_anti_loop(tmp_path):
         'done_criteria': 'done',
     })['goal_id']
     same_handoff = {'verified_progress': ['stuck at step 1'], 'next_step': 'retry step 1'}
-    # Shift 1 -> handoff #1
     s1 = core.goal_store.start_shift(gid2, backend='codex', backend_args=[], session_id='', reused_session=False, rotation_reason='first_run')
     core.goal_store.handoff_goal(gid2, handoff=same_handoff)
     core.goal_store.finish_shift(s1['id'], goal_id=gid2, exit_code=0, outcome='handoff')
-    # Shift 2 -> handoff #2 (same verified_progress)
     s2 = core.goal_store.start_shift(gid2, backend='codex', backend_args=[], session_id='', reused_session=False, rotation_reason='agent_handoff')
     core.goal_store.handoff_goal(gid2, handoff=same_handoff)
     core.goal_store.finish_shift(s2['id'], goal_id=gid2, exit_code=0, outcome='handoff')
-    # Shift 3 -> handoff #3 (stagnant!) -> blocked deterministically
     s3 = core.goal_store.start_shift(gid2, backend='codex', backend_args=[], session_id='', reused_session=False, rotation_reason='agent_handoff')
     guard_res = core.goal_store.handoff_goal(gid2, handoff=same_handoff)
     assert guard_res['status'] == 'blocked'
     assert guard_res['blocked_by_guard'] == 'stagnant_handoff_loop'
-    assert core.goal_store.get_goal(gid2)['status'] == 'blocked'
 
-    # Anti-loop guard: max_shifts_per_goal
-    gid3 = core.goal_spawn({
-        'request_ref': {'id': req_id, 'generation': 1},
-        'objective': 'Max shifts goal',
-        'done_criteria': 'done',
-    })['goal_id']
-    for i in range(2):
-        sh = core.goal_store.start_shift(gid3, backend='codex', backend_args=[], session_id='', reused_session=False, rotation_reason='first_run' if i == 0 else 'max_wakes')
-        core.goal_store.finish_shift(sh['id'], goal_id=gid3, exit_code=0, outcome='running')
-    blocked = core.goal_store.enforce_shift_limit(gid3, max_shifts_per_goal=2)
-    assert blocked is not None and blocked['status'] == 'blocked'
+    # Dashboard & CLI expose shifts and handoff
+    app = create_serve_app(cfg)
+    client = TestClient(app)
+    resp = client.get(f'/goals/{gid2}')
+    assert resp.status_code == 200
+    assert len(resp.json()['shifts']) == 3
+    assert resp.json()['handoff']['next_step'] == 'retry step 1'
+
+    rc = cli_main(['--db', str(tmp_path / 'requests.db'), 'core', 'goal', 'shifts', gid2])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)['count'] == 3

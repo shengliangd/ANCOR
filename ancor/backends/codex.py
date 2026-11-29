@@ -103,7 +103,9 @@ class CodexBackend(ExecutionBackend):
             return None
         if not isinstance(event, dict):
             return None
-        ev_type = event.get('type')
+        ev_type = str(event.get('type') or '').lower()
+        if 'compact' in ev_type:
+            return OutputEvent(kind='compaction')
         if ev_type == 'thread.started':
             tid = event.get('thread_id')
             if isinstance(tid, str) and tid.strip():

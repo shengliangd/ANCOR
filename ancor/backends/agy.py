@@ -101,6 +101,9 @@ class AgyBackend(ExecutionBackend):
             return None
 
         ev_name = str(event.get('event') or event.get('type') or '').lower()
+        step_type = str((event.get('step_update') or {}).get('step_type') or '').lower() if isinstance(event.get('step_update'), dict) else ''
+        if 'compact' in ev_name or 'compact' in step_type:
+            return OutputEvent(kind='compaction')
         if ev_name == 'result' and isinstance(event.get('result'), dict):
             res = event['result']
             if res.get('error'):

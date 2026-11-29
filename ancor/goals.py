@@ -100,9 +100,7 @@ def init_goal_tables(db) -> None:
             backend_args TEXT NOT NULL DEFAULT '[]',
             handoff_json TEXT,
             checklist_json TEXT NOT NULL DEFAULT '[]',
-            session_wakes INTEGER NOT NULL DEFAULT 0,
-            session_started_at REAL,
-            last_run_finished_at REAL,
+            session_compactions INTEGER NOT NULL DEFAULT 0,
             handoff_requested INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS active_goals_parent ON active_goals(parent_goal_id);
@@ -149,9 +147,7 @@ def init_goal_tables(db) -> None:
         ('backend_args', "TEXT NOT NULL DEFAULT '[]'"),
         ('handoff_json', 'TEXT'),
         ('checklist_json', "TEXT NOT NULL DEFAULT '[]'"),
-        ('session_wakes', 'INTEGER NOT NULL DEFAULT 0'),
-        ('session_started_at', 'REAL'),
-        ('last_run_finished_at', 'REAL'),
+        ('session_compactions', 'INTEGER NOT NULL DEFAULT 0'),
         ('handoff_requested', 'INTEGER NOT NULL DEFAULT 0'),
     )
     for col, col_def in migrations:
@@ -539,12 +535,8 @@ CHECKLIST_STATUSES = frozenset({'pending', 'in_progress', 'done', 'skipped'})
 ROTATION_REASONS = frozenset({
     'first_run',
     'agent_handoff',
-    'steered',
-    'generation_changed',
-    'ttl_expired',
-    'max_wakes',
+    'compaction_limit',
     'backend_fallback',
-    'recovery',
 })
 
 
@@ -641,9 +633,7 @@ def _decode_goal(row) -> dict:
     item['backend_args'] = json.loads(item.get('backend_args') or '[]')
     item['handoff'] = json.loads(item['handoff_json']) if item.get('handoff_json') else None
     item['checklist'] = json.loads(item.get('checklist_json') or '[]')
-    item['session_wakes'] = int(item.get('session_wakes') or 0)
-    item['session_started_at'] = item.get('session_started_at')
-    item['last_run_finished_at'] = item.get('last_run_finished_at')
+    item['session_compactions'] = int(item.get('session_compactions') or 0)
     item['handoff_requested'] = bool(item.get('handoff_requested'))
     item['request_ref'] = {'id': item['request_id'], 'generation': item['generation']}
     return item
@@ -1100,7 +1090,7 @@ class GoalStore:
 
             db.execute(
                 "UPDATE active_goals SET handoff_json=?, checklist_json=?, session_id='', "
-                'session_wakes=0, session_started_at=NULL, handoff_requested=1, needs_wake=1, updated_at=? '
+                'session_compactions=0, handoff_requested=1, needs_wake=1, updated_at=? '
                 'WHERE goal_id=?',
                 (
                     json.dumps(validated_handoff, ensure_ascii=False),
@@ -1152,6 +1142,19 @@ class GoalStore:
             })
             return self._report_result_db(db, goal, result, now)
 
+    def record_compaction(self, goal_id: str, *, count: int = 1) -> int:
+        inc = max(1, int(count))
+        now = float(self.clock())
+        with self.store._transaction() as db:
+            db.execute(
+                'UPDATE active_goals SET session_compactions = session_compactions + ?, updated_at=? WHERE goal_id=?',
+                (inc, now, goal_id),
+            )
+            row = db.execute('SELECT session_compactions FROM active_goals WHERE goal_id=?', (goal_id,)).fetchone()
+            if row is None:
+                raise KeyError(goal_id)
+            return int(row['session_compactions'])
+
     def start_shift(
         self,
         goal_id: str,
@@ -1171,17 +1174,15 @@ class GoalStore:
                 'SELECT COALESCE(MAX(shift_seq), 0) FROM goal_shifts WHERE goal_id=?', (goal_id,)
             ).fetchone()[0]) + 1
             if reused_session:
-                new_wakes = int(goal['session_wakes']) + 1
-                sess_started = goal['session_started_at'] or now
+                new_compactions = int(goal['session_compactions'])
                 new_sid = session_id or goal['session_id']
             else:
-                new_wakes = 1
-                sess_started = now
+                new_compactions = 0
                 new_sid = ''
             db.execute(
-                'UPDATE active_goals SET session_id=?, session_wakes=?, session_started_at=?, '
+                'UPDATE active_goals SET session_id=?, session_compactions=?, '
                 'handoff_requested=0, updated_at=? WHERE goal_id=?',
-                (new_sid, new_wakes, sess_started, now, goal_id),
+                (new_sid, new_compactions, now, goal_id),
             )
             cur = db.execute(
                 'INSERT INTO goal_shifts('
@@ -1226,10 +1227,6 @@ class GoalStore:
                     json.dumps(goal.get('observed_models') or [], ensure_ascii=False),
                     shift_id,
                 ),
-            )
-            db.execute(
-                'UPDATE active_goals SET last_run_finished_at=? WHERE goal_id=?',
-                (now, goal_id),
             )
 
     def update_goal_budget(self, goal_id: str, budget: dict, *, caller_goal_id: str = 'root',
@@ -1744,7 +1741,7 @@ class GoalStore:
         now = float(self.clock())
         with self.store._transaction() as db:
             goal = self._get(db, goal_id)
-            db.execute('UPDATE active_goals SET pid=NULL, last_run_finished_at=? WHERE goal_id=?', (now, goal_id))
+            db.execute('UPDATE active_goals SET pid=NULL WHERE goal_id=?', (goal_id,))
             if goal['status'] != 'running':
                 if goal['status'] == 'waiting_external' and error is None and not interrupted:
                     db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))

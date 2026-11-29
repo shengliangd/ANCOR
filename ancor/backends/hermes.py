@@ -60,7 +60,10 @@ class HermesBackend(ExecutionBackend):
             return None
         if not isinstance(event, dict):
             return None
-        if event.get('type') in {'system', 'result'}:
+        ev_type = str(event.get('type') or event.get('event') or '').lower()
+        if 'compact' in ev_type:
+            return OutputEvent(kind='compaction')
+        if ev_type in {'system', 'result'}:
             sid = event.get('session_id')
             if isinstance(sid, str) and sid.strip():
                 return OutputEvent(kind='session', session_id=sid.strip())
