@@ -121,6 +121,27 @@ log "Installed ancor -> $BIN_DIR/ancor (venv: $VENV_DIR)"
 "$BIN_DIR/ancor" --help >/dev/null
 log "Verification passed."
 
+# 5. If an ANCOR daemon is already running, prompt whether to restart (default: No)
+if "$BIN_DIR/ancor" daemon status 2>/dev/null \
+    | "$VENV_DIR/bin/python" -c 'import json, sys; sys.exit(0 if json.load(sys.stdin).get("running") else 1)' 2>/dev/null; then
+  if [[ -r /dev/tty && -w /dev/tty ]]; then
+    reply=""
+    printf '\n[ancor-install] An ANCOR daemon is currently running. Restart it now? [y/N] ' >/dev/tty
+    IFS= read -r reply </dev/tty || reply=""
+    case "$reply" in
+      y|Y|yes|YES)
+        log "Restarting ANCOR daemon..."
+        "$BIN_DIR/ancor" daemon restart
+        ;;
+      *)
+        log "Keeping existing ANCOR daemon running. Run 'ancor daemon restart' whenever you want to apply the update."
+        ;;
+    esac
+  else
+    log "An ANCOR daemon is currently running (non-interactive shell; not restarting). Run 'ancor daemon restart' when ready."
+  fi
+fi
+
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *)
