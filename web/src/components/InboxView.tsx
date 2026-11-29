@@ -23,6 +23,31 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function latestAcceptanceArtifacts(
+  artifacts: InboxPayload['acceptances'][number]['artifacts'],
+  latestVerdict: InboxPayload['acceptances'][number]['latest_verdict']
+) {
+  if (!latestVerdict) return artifacts || [];
+  const rawList: Array<{ path?: string; desc?: string }> =
+    latestVerdict.artifacts && latestVerdict.artifacts.length > 0
+      ? latestVerdict.artifacts
+      : (latestVerdict.evidence?.artifacts || []).map((p) => ({ path: p }));
+  if (rawList.length === 0) return artifacts || [];
+  const byPath = new Map((artifacts || []).map((a) => [a.path, a]));
+  const out: InboxPayload['acceptances'][number]['artifacts'] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const p = typeof item === 'string' ? item : item?.path;
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    const known = byPath.get(p);
+    if (known) {
+      out.push({ ...known, desc: (typeof item === 'object' && item?.desc) || known.desc });
+    }
+  }
+  return out.length > 0 ? out : artifacts || [];
+}
+
 export function InboxView({
   inbox,
   requests,
@@ -490,6 +515,7 @@ export function InboxView({
             {acceptances.map(({ request, latest_verdict, artifacts }) => {
               const open = isExpanded(`acc:${request.id}`);
               const isChatting = activeChatContext?.requestId === request.id && activeChatContext?.kind === 'request_changes';
+              const shownArtifacts = latestAcceptanceArtifacts(artifacts, latest_verdict);
               return (
                 <div key={request.id} className={`card disclosure-card ${isChatting ? 'chat-focus-ring' : ''}`}>
                   <div
@@ -511,8 +537,8 @@ export function InboxView({
                       <span className="disclosure-title">{request.title}</span>
                     </div>
                     <div className="disclosure-right">
-                      {(artifacts || []).length > 0 && (
-                        <span className="chip" style={{ fontSize: 11 }}>{artifacts.length} 个文件</span>
+                      {shownArtifacts.length > 0 && (
+                        <span className="chip" style={{ fontSize: 11 }}>{shownArtifacts.length} 个文件</span>
                       )}
                       <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
                     </div>
@@ -525,7 +551,7 @@ export function InboxView({
                           {latest_verdict.summary}
                         </p>
                       )}
-                      {(artifacts || []).length > 0 && <Artifacts requestId={request.id} items={artifacts} onToast={onToast} />}
+                      {shownArtifacts.length > 0 && <Artifacts requestId={request.id} items={shownArtifacts} onToast={onToast} />}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 2, flexWrap: 'wrap' }}>
                         <button
                           type="button"
@@ -547,7 +573,7 @@ export function InboxView({
                             requestId={request.id}
                             title={request.title}
                             summary={latest_verdict?.summary}
-                            artifacts={artifacts || []}
+                            artifacts={shownArtifacts}
                             onAccepted={() => {
                               onRecordHandled?.({
                                 id: `accept:${request.id}`,

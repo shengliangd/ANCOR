@@ -599,6 +599,13 @@
   background: var(--warn-soft);
   color: var(--warn);
 }
+.sub-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
 
 /* Compact Spec Sheet & Right Version Rail */
 .page-inner.spec-wide { max-width: 960px; }

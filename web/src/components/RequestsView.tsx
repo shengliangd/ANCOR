@@ -577,10 +577,10 @@ export function RequestsView({
     : { primary: STATUS_META.active, showPendingTag: false };
   const st = headerBadge.primary;
 
-  const tabs: Array<{ key: typeof subTab; label: string; count?: number; countTone?: 'ok' | 'warn' }> = isAdv
+  const tabs: Array<{ key: typeof subTab; label: string; count?: number; dot?: boolean; countTone?: 'ok' | 'warn' }> = isAdv
     ? [
         { key: 'spec', label: '需求内容' },
-        ...(artifactsCount > 0 ? [{ key: 'artifacts' as const, label: '交付成果', count: artifactsCount, countTone: 'ok' as const }] : []),
+        ...(artifactsCount > 0 ? [{ key: 'artifacts' as const, label: '交付成果', dot: true }] : []),
         { key: 'goals', label: '执行树 Goals', count: openQs.length > 0 ? openQs.length : undefined, countTone: 'warn' as const },
         { key: 'judge', label: '核验 Judge' },
         { key: 'audit', label: '审计 Audit' },
@@ -588,7 +588,7 @@ export function RequestsView({
     : [
         { key: 'spec', label: '需求内容' },
         { key: 'progress', label: '推进进展', count: openQs.length > 0 ? openQs.length : undefined, countTone: 'warn' as const },
-        ...(artifactsCount > 0 ? [{ key: 'artifacts' as const, label: '交付成果', count: artifactsCount, countTone: 'ok' as const }] : []),
+        ...(artifactsCount > 0 ? [{ key: 'artifacts' as const, label: '交付成果', dot: true }] : []),
       ];
 
   const selectedGoal: GoalItem | undefined =
@@ -783,6 +783,7 @@ export function RequestsView({
                     {t.count !== undefined && (
                       <span className={`sub-tab-count ${t.countTone === 'warn' ? 'warn' : ''}`}>{t.count}</span>
                     )}
+                    {t.dot && <span className="sub-tab-dot" aria-hidden="true" />}
                   </button>
                 ))}
               </div>
