@@ -392,8 +392,8 @@ def test_daemon_background_start_is_idempotent_and_serves_web(tmp_path):
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
 
-    cfg = load_config(_write_config(tmp_path, f'\nweb:\n  enabled: true\n  host: 127.0.0.1\n  port: {port}\n'))
-    r1 = start_daemon_background(cfg)
+    cfg = load_config(_write_config(tmp_path))
+    r1 = start_daemon_background(cfg, web_enabled=True, web_host='127.0.0.1', web_port=port)
     try:
         assert r1['started'] is True and r1['pid'] > 0
         assert r1['web_url'] == f'http://127.0.0.1:{port}'

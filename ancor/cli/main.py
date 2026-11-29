@@ -37,11 +37,16 @@ def _build_parser() -> argparse.ArgumentParser:
     # daemon
     dm = sub.add_parser('daemon', help='Manage the standalone ANCOR daemon (scheduler + built-in Web viewer)')
     dm_sub = dm.add_subparsers(dest='daemon_action', required=True)
-    dm_run = dm_sub.add_parser('run', help='Run scheduling loop and Web viewer in foreground')
-    dm_run.add_argument('--no-web', action='store_true', help='Disable built-in Web viewer for this run')
-    dm_sub.add_parser('start', help='Start daemon in background')
+    for act_name, act_help in (
+        ('run', 'Run scheduling loop and Web viewer in foreground'),
+        ('start', 'Start daemon in background'),
+        ('restart', 'Restart background daemon'),
+    ):
+        sp = dm_sub.add_parser(act_name, help=act_help)
+        sp.add_argument('--host', default='127.0.0.1', help='Web viewer listen host (default: 127.0.0.1)')
+        sp.add_argument('--port', type=int, default=9090, help='Web viewer listen port (default: 9090)')
+        sp.add_argument('--no-web', action='store_true', help='Disable built-in Web viewer')
     dm_sub.add_parser('stop', help='Stop background daemon')
-    dm_sub.add_parser('restart', help='Restart background daemon')
     dm_sub.add_parser('status', help='Show daemon status')
 
     # mcp
@@ -76,15 +81,15 @@ def _build_parser() -> argparse.ArgumentParser:
 def _handle_daemon(args: argparse.Namespace) -> int:
     cfg = load_config(args.config, store_path_override=args.db)
     act = args.daemon_action
+    web_enabled = not getattr(args, 'no_web', False)
+    web_host = getattr(args, 'host', '127.0.0.1')
+    web_port = getattr(args, 'port', 9090)
     if act == 'run':
-        if getattr(args, 'no_web', False):
-            from dataclasses import replace
-            cfg = replace(cfg, web=replace(cfg.web, enabled=False))
-        daemon = AncorDaemon(cfg)
+        daemon = AncorDaemon(cfg, web_enabled=web_enabled, web_host=web_host, web_port=web_port)
         asyncio.run(daemon.run_forever())
         return 0
     if act == 'start':
-        res = start_daemon_background(cfg)
+        res = start_daemon_background(cfg, web_enabled=web_enabled, web_host=web_host, web_port=web_port)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if (res.get('started') or res.get('already_running')) else 1
     if act == 'stop':
@@ -92,8 +97,9 @@ def _handle_daemon(args: argparse.Namespace) -> int:
         return 0
     if act == 'restart':
         stop_daemon_background(cfg)
-        print(json.dumps(start_daemon_background(cfg), ensure_ascii=False, indent=2))
-        return 0
+        res = start_daemon_background(cfg, web_enabled=web_enabled, web_host=web_host, web_port=web_port)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get('started') else 1
     if act == 'status':
         print(json.dumps(daemon_status(cfg), ensure_ascii=False, indent=2))
         return 0

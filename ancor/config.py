@@ -106,13 +106,6 @@ class NotifierConfig:
 
 
 @dataclass(frozen=True)
-class WebConfig:
-    enabled: bool = True
-    host: str = '127.0.0.1'
-    port: int = 8765
-
-
-@dataclass(frozen=True)
 class AncorConfig:
     config_path: Path | None
     store_path: Path
@@ -126,7 +119,6 @@ class AncorConfig:
     categories: dict[str, CategoryConfig] = field(default_factory=dict)
     role_policy: RolePolicyConfig = field(default_factory=RolePolicyConfig)
     notifiers: list[NotifierConfig] = field(default_factory=list)
-    web: WebConfig = field(default_factory=WebConfig)
     memory_dir: Path | None = None
     memory_stale_days: int = 30
     max_compactions_per_session: int = 2
@@ -334,21 +326,6 @@ def _parse_notifiers(raw: Any) -> list[NotifierConfig]:
     return out
 
 
-def _parse_web(raw: Any) -> WebConfig:
-    if raw is None:
-        return WebConfig()
-    if isinstance(raw, bool):
-        return WebConfig(enabled=raw)
-    if not isinstance(raw, dict):
-        raise ValueError('web must be a mapping or boolean')
-    enabled = bool(raw.get('enabled', True))
-    host = str(raw.get('host') or '127.0.0.1').strip()
-    port = int(raw.get('port', 8765))
-    if not 0 <= port <= 65535:
-        raise ValueError('web.port must be between 0 and 65535')
-    return WebConfig(enabled=enabled, host=host, port=port)
-
-
 def load_config(path: str | Path | None = None, *, store_path_override: str | Path | None = None) -> AncorConfig:
     resolved = resolve_config_path(path)
     raw: dict[str, Any] = {}
@@ -410,7 +387,6 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
         categories=categories,
         role_policy=_parse_role_policy(raw.get('role_policy')),
         notifiers=_parse_notifiers(raw.get('notifiers')),
-        web=_parse_web(raw.get('web')),
         memory_dir=memory_dir,
         memory_stale_days=memory_stale_days,
         max_compactions_per_session=max_compactions_per_session,
@@ -430,12 +406,6 @@ event_batch_size: 12
 max_judge_rejects: 3
 max_compactions_per_session: 2
 max_shifts_per_goal: 20
-
-# Built-in Web viewer hosted by `ancor daemon` (set enabled: false for pure headless mode).
-web:
-  enabled: true
-  host: "127.0.0.1"
-  port: 8765
 
 # Choose which backend to use when a goal omits `category` (must exist in `backends` below).
 # default_backend: codex
