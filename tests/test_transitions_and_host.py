@@ -57,6 +57,18 @@ def _create_req(store: Store) -> dict:
     return store.get_request(rid)
 
 
+def test_service_store_uses_config_unless_launch_overrides_it(tmp_path, monkeypatch):
+    from ancor.service import Service
+
+    configured = tmp_path / 'configured.db'
+    launched = tmp_path / 'launched.db'
+    ctx = FakeContext('default', configured)
+    monkeypatch.delenv('ANCOR_STORE_PATH', raising=False)
+    assert Service(ctx).store.path == str(configured)
+    monkeypatch.setenv('ANCOR_STORE_PATH', str(launched))
+    assert Service(ctx).store.path == str(launched)
+
+
 def test_two_profile_role_isolation_and_pre_tool_call_fences(tmp_path, monkeypatch):
     store_path = tmp_path / 'requests.db'
     store = Store(store_path)
