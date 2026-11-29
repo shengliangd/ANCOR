@@ -55,7 +55,7 @@ Acceptance binds the exact verification attempt. Completion notices use `accept:
 
 The read-only dashboard displays request content, questions, current task adjustments and recent change history. Confirmation references and transport secrets remain redacted.
 
-Local validation covers transactional rollback, optimistic conflicts, retries, native confirmation, role boundaries, question/outbox recovery, scoped native card adjustment, current-generation verification and dashboard reads. The isolated native probe uses `ANCOR_HERMES_SOURCE` (or the default installed source path) and a disposable database; it does not launch models or modify a live board. See [SETUP.md](../SETUP.md) for installation and end-to-end verification.
+Local validation covers transactional rollback, optimistic conflicts, retries, native confirmation, role boundaries, question/outbox recovery, scoped native card adjustment, current-generation verification and dashboard reads. The isolated native probe uses `ANCOR_HERMES_SOURCE` (or the default installed source path) and a disposable database; it does not launch models or modify a live board. [SETUP.md](../SETUP.md) is a historical guide for the retired three-role Kanban deployment, not current installation instructions.
 
 ## Task ownership
 

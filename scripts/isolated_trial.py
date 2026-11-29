@@ -142,7 +142,7 @@ def sync_trial(root):
         shutil.copytree(REPO / 'ancor', home / 'plugins/ancor', dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns('__pycache__'))
         if role in ROLES:
-            shutil.copy2(REPO / 'roles' / role / 'SOUL.md', home / 'SOUL.md')
+            shutil.copy2(REPO / 'ancor/prompts/common.md', home / 'SOUL.md')
             for skill in role_skills(role):
                 shutil.copytree(REPO / 'skills' / skill, home / 'skills' / skill, dirs_exist_ok=True)
 

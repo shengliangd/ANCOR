@@ -75,7 +75,9 @@ class HermesBackend(ExecutionBackend):
         else:
             # Preserve launch identity for Hermes plugin role-fence compatibility.
             from ..session_identity import launch_identity
-            env['HERMES_EPHEMERAL_SYSTEM_PROMPT'] = launch_identity(spec.role, spec.goal_id)
+            env['HERMES_EPHEMERAL_SYSTEM_PROMPT'] = launch_identity(
+                spec.role, spec.goal_id, system_prompt=spec.system_prompt or None,
+            )
 
         cmd = [
             self.command,

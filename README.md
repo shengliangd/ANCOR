@@ -93,38 +93,13 @@ A resource conflict does not need to interrupt the user when it can be resolved 
 
 ## Current implementation: a Hermes plugin
 
-ANCOR is currently implemented as a plugin for [Hermes](https://github.com/NousResearch/hermes-agent):
-
-- durable storage for requests, questions, notifications, task links, and verification evidence;
-- ANCOR tool surfaces for Interactor, Coordinator, and Worker profiles;
-- a strict v2 tool surface with role-scoped reads and direct single-purpose mutations;
-- formal confirmation through Hermes native `clarify`;
-- task orchestration through native Kanban;
-- Gateway polling, event wakes, and notification delivery;
-- a read-only `/ancor` dashboard;
-- an `/ancor` skill command installed only for the interactor.
-
-The repository also contains the three role SOUL/SKILL files and the installer:
-
-- [`roles/`](roles/)
-- [`skills/`](skills/)
-- [`ancor/plugin.yaml`](ancor/plugin.yaml)
-
-Using ANCOR therefore requires a configured Hermes Gateway, native Kanban, `clarify`, plugin hooks, and an environment that can run multiple profiles.
+ANCOR now provides a standalone daemon and Web workbench with Root, Goal and Judge roles, plus a Hermes plugin integration. The shared conventions and separate Root, Goal and Judge SOUL files are in [`ancor/prompts/`](ancor/prompts/); the Hermes Interactor skill and request-writing standard are in [`skills/ancor/`](skills/ancor/). The old separate Interactor, Coordinator and Worker role prompts have been removed.
 
 ## Installation
 
-See **[SETUP.md](SETUP.md)** for the complete installation, profile, model, toolset, messaging-channel, and verification steps.
+Run `ancor --help` for the standalone runtime commands. The optional Hermes plugin installer is [`scripts/install_ancor.py`](scripts/install_ancor.py); it targets the owner profile and `ancor-exec`. Preview changes with `--dry-run` before using it against an existing Hermes installation.
 
-ANCOR requires several Hermes profiles: owner, interactor, coordinator, and worker. The recommended path is to let your coding agent read and execute `SETUP.md`. Ask it to inspect the existing Hermes configuration first, then create missing profiles, install the plugin, apply the role prompts, and run the verification checklist. For example:
-
-```text
-Read SETUP.md in the ANCOR-Hermes repository and install ANCOR for the current Hermes instance.
-Inspect the existing configuration first. Do not overwrite profiles, credentials, or message routes that I did not ask you to change.
-After installation, verify the setup using the checklist in SETUP.md.
-```
-
-For the initial configuration, use **DeepSeek V4.1 Flash high** or **GPT-6.1 Sol medium** consistently across the interactor, coordinator, and worker. Get the complete workflow running first, then tune each role separately based on quality, latency, cost, and concurrency needs.
+[SETUP.md](SETUP.md) describes the retired three-role Kanban deployment and is retained for historical reference. Do not execute it as an installation or upgrade guide for the current runtime.
 
 ## Usage
 
@@ -249,7 +224,7 @@ Execution completion, coordinator verification, and human acceptance are three d
 
 ## Documentation
 
-- [Installation and configuration](SETUP.md)
+- [Historical Hermes / Kanban setup](SETUP.md)
 - [Request model and transaction semantics](docs/atomic-requests.md)
 - [Request authoring standard](skills/ancor/references/REQUEST_STANDARD.md)
 - [Plugin settings and interfaces](ancor/plugin.yaml)

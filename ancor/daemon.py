@@ -29,6 +29,7 @@ from .host import STALLED_COOLDOWN_SECONDS, find_stalled_active_requests, goal_s
 from .judge import JudgeGate
 from .memory import MemoryStore
 from .notification import NotificationOutbox
+from .prompt_loader import load_execution_prompt
 from .notifiers import MultiNotificationDispatcher, build_notifiers
 from .runtime import Coordinator
 from .store import Store
@@ -56,19 +57,6 @@ def _default_mcp_command(config: AncorConfig, role: str, goal_id: str | None = N
     if goal_id:
         cmd.extend(['--goal-id', goal_id])
     return cmd
-
-
-def _load_exec_system_prompt() -> str:
-    candidate = Path(__file__).resolve().parent.parent / 'roles' / 'ancor-exec' / 'SOUL.md'
-    if candidate.exists():
-        try:
-            return candidate.read_text(encoding='utf-8')
-        except OSError:
-            pass
-    return (
-        'You are an ANCOR headless execution agent. Stay strictly within your assigned ANCOR_ROLE '
-        '(root, goal, or judge) and use the provided ancor_* MCP tools.'
-    )
 
 
 class AncorDaemon:
@@ -101,7 +89,6 @@ class AncorDaemon:
             self.config.effective_memory_dir(),
             stale_days=self.config.memory_stale_days,
         )
-        self.system_prompt = _load_exec_system_prompt()
         self.runner = GoalRunner(
             self.goals,
             backend_router=self.router,
@@ -208,10 +195,11 @@ class AncorDaemon:
         return True
 
     def _role_system_prompt(self, role: str) -> str:
+        system_prompt = load_execution_prompt(role)
         mem_ctx = self.memory.build_prompt_context(role=role)
         if not mem_ctx:
-            return self.system_prompt
-        return f'{self.system_prompt.rstrip()}\n\n{mem_ctx}'
+            return system_prompt
+        return f'{system_prompt.rstrip()}\n\n{mem_ctx}'
 
     def _root_command(self, prompt: str) -> list[str]:
         route = self.router.resolve(role='root')

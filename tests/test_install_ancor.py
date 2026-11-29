@@ -17,19 +17,11 @@ def installer(tmp_path, monkeypatch):
     script = repo / 'scripts/install_ancor.py'
     script.parent.mkdir(parents=True)
     shutil.copy2(Path(__file__).parents[1] / 'scripts/install_ancor.py', script)
-    role_skills = (('interactor', ('ancor',)),
-                   ('coordinator', ('ancor-coordination',)),
-                   ('worker', ('ancor-worker',)))
-    for role, skills in role_skills:
-        relatives = [f'roles/ancor-{role}/SOUL.md']
-        for skill in skills:
-            relatives.append(f'skills/{skill}/SKILL.md')
-            if skill == 'ancor':
-                relatives.append(f'skills/{skill}/references/REQUEST_STANDARD.md')
-        for relative in relatives:
-            path = repo / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f'Fixture release file: {relative}\n')
+    for relative in ('ancor/prompts/common.md', 'skills/ancor/SKILL.md',
+                     'skills/ancor/references/REQUEST_STANDARD.md'):
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'Fixture release file: {relative}\n')
     subprocess.run(['git', 'init', '-q', str(repo)], check=True)
     subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Installer test',
@@ -93,6 +85,8 @@ def test_all_installs_and_restart_use_explicit_root(installer, tmp_path, monkeyp
         home = target if profile == 'default' else target / 'profiles' / profile
         assert (home / 'plugins/ancor/installed').is_file()
     repo = Path(installer.__file__).parents[1]
+    assert ((target / 'profiles/ancor-exec/SOUL.md').read_bytes()
+            == (repo / 'ancor/prompts/common.md').read_bytes())
     owner_home = target if owner == 'default' else target / 'profiles' / owner
     for relative in ('SKILL.md', 'references/REQUEST_STANDARD.md'):
         assert ((owner_home / 'skills/ancor' / relative).read_bytes()

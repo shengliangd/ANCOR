@@ -21,11 +21,6 @@ import tempfile
 from datetime import datetime, timezone
 
 
-ROLES = {
-    "interactor": "ancor",
-    "coordinator": "ancor-coordination",
-    "worker": "ancor-worker",
-}
 OBSOLETE_SKILLS = {
     "interactor": ("ancor-interactor",),
 }
@@ -81,7 +76,8 @@ def main() -> int:
     if len(set(profiles)) != len(profiles):
         raise SystemExit("owner profile must be distinct from exec profile")
     prompt_sources: dict[str, Path] = {}
-    exec_soul = repo / "roles" / "ancor-exec" / "SOUL.md"
+    # Role-specific instructions are injected at launch by the plugin.
+    exec_soul = repo / "ancor" / "prompts" / "common.md"
     if exec_soul.is_file():
         prompt_sources["ancor-exec/SOUL.md"] = exec_soul
     skill_dir = repo / "skills" / "ancor"

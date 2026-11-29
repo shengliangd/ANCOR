@@ -6,8 +6,13 @@ from uuid import uuid4
 PREFIX = 'ANCOR execution identity: '
 
 
-def launch_identity(role, goal_id=None):
-    return PREFIX + json.dumps({'role': role, 'goal_id': goal_id, 'run_id': uuid4().hex}, separators=(',', ':'))
+def launch_identity(role, goal_id=None, *, system_prompt=None):
+    from .prompt_loader import load_execution_prompt
+    instructions = load_execution_prompt(role) if system_prompt is None else system_prompt
+    return PREFIX + json.dumps({
+        'role': role, 'goal_id': goal_id, 'run_id': uuid4().hex,
+        'instructions': instructions,
+    }, separators=(',', ':'))
 
 
 def session_value(name, default=''):

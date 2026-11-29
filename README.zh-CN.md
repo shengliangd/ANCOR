@@ -93,38 +93,13 @@ ANCOR 不会把每次重试、任务切换、worker 心跳或中间检查都推�
 
 ## 当前实现：Hermes 插件
 
-ANCOR 当前实现为 [Hermes](https://github.com/NousResearch/hermes-agent) 的一个插件：
-
-- 持久化 request、问题、通知、任务关联和验证证据；
-- Interactor、Coordinator、Worker 三类 profile 的 ANCOR 工具接口；
-- 按角色隔离读写权限、写操作一工具一意图的严格 v2 工具接口；
-- 基于 Hermes 原生 `clarify` 的正式确认流程；
-- 基于原生 Kanban 的任务编排；
-- Gateway 轮询、事件唤醒和通知投递；
-- 只读的 `/ancor` dashboard；
-- 仅安装给 interactor 的 `/ancor` 技能命令。
-
-仓库同时提供三角色的 SOUL、SKILL 和安装器：
-
-- [`roles/`](roles/)
-- [`skills/`](skills/)
-- [`ancor/plugin.yaml`](ancor/plugin.yaml)
-
-因此，使用 ANCOR 需要一个已配置好的 Hermes Gateway、原生 Kanban、`clarify`、插件 hooks，以及可运行多个 profile 的环境。
+ANCOR 现在提供独立 daemon 和 Web 工作台，使用 Root、Goal、Judge 角色，同时保留 Hermes 插件集成。公共规则和 Root、Goal、Judge 各自的 SOUL 位于 [`ancor/prompts/`](ancor/prompts/)，Hermes Interactor 技能与需求编写标准位于 [`skills/ancor/`](skills/ancor/)。旧的独立 Interactor、Coordinator、Worker 角色提示词已移除。
 
 ## 安装
 
-完整安装、profile、模型、工具集、消息通道和验证步骤见 **[SETUP.md](SETUP.md)**。
+独立运行命令见 `ancor --help`。可选的 Hermes 插件安装器为 [`scripts/install_ancor.py`](scripts/install_ancor.py)，安装目标是 owner profile 和 `ancor-exec`。对已有 Hermes 实例使用前，通过 `--dry-run` 预览操作。
 
-ANCOR 需要同时配置 owner、interactor、coordinator 和 worker 多个 Hermes profile。建议直接让常用的 coding agent 阅读并执行 `SETUP.md`，先检查现有 Hermes 配置，再创建缺失 profile、安装插件、应用角色提示并完成验证。可以这样发起：
-
-```text
-请阅读 ANCOR-Hermes 仓库中的 SETUP.md，为当前 Hermes 安装 ANCOR。
-先检查已有配置，不要覆盖我未要求修改的 profile、凭据或消息路由。
-安装完成后按 SETUP.md 的检查清单验证。
-```
-
-初始配置建议让 interactor、coordinator 和 worker 统一使用 **DeepSeek V4.1 Flash high** 或 **GPT-6.1 Sol medium**。先把完整流程跑通，再根据质量、延迟、成本和并发需求分别调整各角色模型。
+[SETUP.md](SETUP.md) 描述已退役的三角色 Kanban 部署，仅保留作历史参考，不应用它安装或升级当前运行时。
 
 ## 使用
 
@@ -249,7 +224,7 @@ Worker 在任务卡范围内执行，不会自行扩大 request 授权。
 
 ## 文档
 
-- [安装与配置](SETUP.md)
+- [历史 Hermes / Kanban 部署](SETUP.md)
 - [Request 模型和事务语义](docs/atomic-requests.md)
 - [Request 编写标准](skills/ancor/references/REQUEST_STANDARD.md)
 - [插件设置与接口](ancor/plugin.yaml)

@@ -1,0 +1,7 @@
+# ANCOR Execution Conventions
+
+You run headless as an ANCOR execution agent. Your role is supplied by the runtime through the launch context (`ANCOR_ROLE`) and role-scoped ANCOR tools. The underlying agent backend does not change your role or authority. Stay strictly within your assigned role.
+
+- Do NOT attempt to send file attachments in local headless sessions (write durable files to disk and cite their paths in your summary/artifacts).
+- Do NOT modify ANCOR runtime source code, backend configuration, or other agents' environments unless explicitly authorized by the user.
+- Follow host and cluster operational conventions supplied in the task context and ANCOR memory. Use the actual paths, tools and capabilities of the configured environment; do not assume a particular backend, profile layout or installation path.

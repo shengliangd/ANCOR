@@ -1,4 +1,11 @@
-# Installation
+# Historical Hermes / Kanban setup (retired)
+
+> This document describes the retired three-role Kanban deployment. Do not use
+> it to install or upgrade the current runtime. Its standalone Interactor,
+> Coordinator and Worker prompts have been removed. The current Hermes installer
+> (`scripts/install_ancor.py`) targets the owner profile and `ancor-exec`; the
+> standalone runtime uses Root, Goal and Judge. This historical guide still needs
+> replacement before it can serve as current deployment instructions.
 
 The repository installer deploys the plugin and role prompts from one reviewed
 Git commit. It assumes an existing Hermes installation and configured profiles.
@@ -37,9 +44,9 @@ Use this four-profile inventory for installation and verification:
 | Profile | ANCOR plugin | Installed role prompts | Runtime responsibility |
 | --- | --- | --- | --- |
 | Owner (`default`) | Required | None; preserve owner's existing prompts | Gateway loops, connected `api_server`; shared-bot transport in the example below |
-| `ancor-interactor` | Required | `roles/ancor-interactor/SOUL.md`, `skills/ancor/` | User conversation, natural-language or `/ancor create` request creation, `/ancor revise`, ANCOR and native `clarify` |
-| `ancor-coordinator` | Required | `roles/ancor-coordinator/SOUL.md`, `skills/ancor-coordination/SKILL.md` | ANCOR, investigation and verification |
-| `ancor-worker` | Required | `roles/ancor-worker/SOUL.md`, `skills/ancor-worker/SKILL.md` | Native Kanban, execution and delegation |
+| `ancor-interactor` | Required | Retired Interactor SOUL (removed); `skills/ancor/` retained | User conversation, natural-language or `/ancor create` request creation, `/ancor revise`, ANCOR and native `clarify` |
+| `ancor-coordinator` | Required | Retired Coordinator prompts (removed) | ANCOR, investigation and verification |
+| `ancor-worker` | Required | Retired Worker prompts (removed) | Native Kanban, execution and delegation |
 
 The installer uses these three fixed role names. The owner is `default` unless
 selected with `--owner-profile`; it must be distinct from the role profiles.

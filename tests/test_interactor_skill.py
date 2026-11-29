@@ -62,14 +62,3 @@ def test_confirmation_delivery_is_surface_specific():
     assert 'Never replace the file card with a `file://` link or paste the full presentation into `clarify`' in skill
     assert 'On messaging surfaces such as Feishu, do not send `MEDIA:`' in skill
     assert 'Submit the returned full `clarify_args` unchanged' in skill
-
-
-def test_interactor_soul_preserves_role_boundaries():
-    soul = (ROOT / 'roles/ancor-interactor/SOUL.md').read_text()
-    assert 'If the user explicitly asks you to do substantial work yourself, do it directly' in soul
-    assert 'otherwise turn substantial or sustained work into an ANCOR request automatically' in soul
-    assert '`/ancor create` is an optional explicit shortcut' in soul
-    assert 'exact native confirmation' in soul
-    assert 'the coordinator owns execution' in soul
-    assert "Protect the user's attention" in soul
-    assert 'cannot mutate Kanban' in soul
