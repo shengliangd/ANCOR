@@ -76,7 +76,7 @@ class Changes:
         return [dict(row) for row in db.execute(query + ' ORDER BY position, point_id, revision', (rid,))]
 
     def content(self, rid, *, history=False):
-        with self._transaction() as db:
+        with self._readonly() as db:
             req = self._get(db, 'requests', rid)
             points = self._points(db, rid, history)
             return {'mode': req['content_mode'], 'generation': req['generation'],
@@ -90,25 +90,25 @@ class Changes:
         return row
 
     def change_presentation_args(self, cid):
-        with self._transaction() as db:
+        with self._readonly() as db:
             row = db.execute('SELECT args FROM change_presentations WHERE change_id=?', (cid,)).fetchone()
             return json.loads(row['args']) if row else None
 
     def change_by_reference(self, reference):
-        with self._transaction() as db:
+        with self._readonly() as db:
             row = db.execute('SELECT change_id FROM change_presentations WHERE reference=?', (reference,)).fetchone()
             if row is None:
                 raise ValueError('unknown confirmation reference')
             return row['change_id']
 
     def get_change(self, cid):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return self._change(db, cid)
 
     def list_changes(self, rid, *, before=None, limit=50, include_notes=True):
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('limit must be between 1 and 200')
-        with self._transaction() as db:
+        with self._readonly() as db:
             self._get(db, 'requests', rid)
             rows = db.execute('SELECT id FROM changes WHERE request_id=? AND committed_at IS NOT NULL '
                               'ORDER BY committed_at DESC, rowid DESC', (rid,)).fetchall()
@@ -384,13 +384,27 @@ class Changes:
             return self._get(db, 'questions', identifier)
 
     def questions(self, rid=None):
-        with self._transaction() as db:
+        with self._readonly() as db:
             rows = [dict(r) for r in db.execute('SELECT * FROM questions WHERE (? IS NULL OR request_id=?) '
                                               'ORDER BY created_at,id', (rid, rid))]
+            if not rows:
+                return rows
+            if rid is None:
+                reply_rows = db.execute('SELECT * FROM question_replies ORDER BY created_at,id').fetchall()
+            else:
+                qids = [r['id'] for r in rows]
+                placeholders = ','.join('?' for _ in qids)
+                reply_rows = db.execute(
+                    f'SELECT * FROM question_replies WHERE question_id IN ({placeholders}) ORDER BY created_at,id',
+                    qids,
+                ).fetchall()
+            replies_by_q: dict[str, list[dict]] = {}
+            for rr in reply_rows:
+                item = dict(rr)
+                replies_by_q.setdefault(item['question_id'], []).append(item)
             for row in rows:
                 row['point_ids'] = json.loads(row['point_ids'])
-                row['replies'] = [dict(r) for r in db.execute('SELECT * FROM question_replies WHERE question_id=? '
-                                                           'ORDER BY created_at,id', (row['id'],))]
+                row['replies'] = replies_by_q.get(row['id'], [])
             return rows
 
     def withdraw_question(self, qid, reason, actor):
@@ -478,7 +492,7 @@ class Changes:
                                    reason=question.get('closed_reason') or 'question_' + question['state'])
 
     def active_grants(self, rid):
-        with self._transaction() as db:
+        with self._readonly() as db:
             self._get(db, 'requests', rid)
             return [dict(r) for r in db.execute('SELECT * FROM grants WHERE request_id=? '
                                                'AND revoked_change_id IS NULL ORDER BY created_at,id', (rid,))]

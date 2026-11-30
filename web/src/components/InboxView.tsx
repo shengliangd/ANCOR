@@ -4,6 +4,7 @@ import type { HandledInboxItem, InboxPayload, RequestSummary } from '../types';
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
 import { AcceptanceButton } from './AcceptanceButton';
+import { ConfirmDialog } from './ConfirmDialog';
 import { Artifacts } from './Artifacts';
 import { useDraft } from '../useDraft';
 import { DraftStatus } from './DraftStatus';
@@ -69,6 +70,25 @@ export function InboxView({
   const quickReplyText = replyDraft.value;
   const setQuickReplyText = replyDraft.set;
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [pendingReplyConfirm, setPendingReplyConfirm] = useState<
+    | {
+        kind: 'question';
+        requestId: string;
+        questionId: string;
+        revision: number;
+        requestTitle?: string;
+        questionBody: string;
+        text: string;
+      }
+    | {
+        kind: 'notif';
+        notifId: string;
+        notifMessage: string;
+        text: string;
+      }
+    | null
+  >(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [serverHandled, setServerHandled] = useState<HandledInboxItem[]>([]);
 
@@ -207,41 +227,76 @@ export function InboxView({
     return list.sort((a, b) => b.ts - a.ts);
   }, [handledItems, handledQuestions, serverHandled]);
 
-  async function submitQuickQuestionReply(requestId: string, questionId: string, revision: number, requestTitle?: string) {
+  function requestQuickQuestionConfirm(
+    requestId: string,
+    questionId: string,
+    revision: number,
+    questionBody: string,
+    requestTitle?: string
+  ) {
     const text = quickReplyText.trim();
     if (!text) return;
-    setBusyId(questionId);
-    try {
-      const prop = await api.proposeChange({
-        request_id: requestId,
-        input: text,
-        operations: [
-          { op: 'reply', question_id: questionId, revision, body: text },
-          { op: 'resolve_question', question_id: questionId, revision, reason: text },
-        ],
-      });
-      await api.commitChange(prop.id);
-      onRecordHandled?.({
-        id: `q:${questionId}`,
-        tag: '已回复',
-        title: requestTitle || '需求澄清',
-        detail: text,
-        requestId,
-        questionId,
-      });
-      if (replyDraft.clearIfUnchanged(quickReplyText)) replySelection.clearIfUnchanged(questionId);
-      onToast('已提交回复，任务将继续推进');
-      onRefresh();
-    } catch (err: any) {
-      onToast(`回复失败：${err?.message || err}`);
-    } finally {
-      setBusyId(null);
-    }
+    setConfirmError(null);
+    setPendingReplyConfirm({
+      kind: 'question',
+      requestId,
+      questionId,
+      revision,
+      requestTitle,
+      questionBody,
+      text,
+    });
   }
 
-  async function submitQuickNotifReply(notifId: string) {
+  function requestQuickNotifConfirm(notifId: string, notifMessage: string) {
     const text = quickReplyText.trim();
     if (!text) return;
+    setConfirmError(null);
+    setPendingReplyConfirm({
+      kind: 'notif',
+      notifId,
+      notifMessage,
+      text,
+    });
+  }
+
+  async function confirmPendingReply() {
+    if (!pendingReplyConfirm) return;
+    setConfirmError(null);
+    if (pendingReplyConfirm.kind === 'question') {
+      const { requestId, questionId, revision, requestTitle, text } = pendingReplyConfirm;
+      setBusyId(questionId);
+      try {
+        const prop = await api.proposeChange({
+          request_id: requestId,
+          input: text,
+          operations: [
+            { op: 'reply', question_id: questionId, revision, body: text },
+            { op: 'resolve_question', question_id: questionId, revision, reason: text },
+          ],
+        });
+        await api.commitChange(prop.id);
+        onRecordHandled?.({
+          id: `q:${questionId}`,
+          tag: '已回复',
+          title: requestTitle || '需求澄清',
+          detail: text,
+          requestId,
+          questionId,
+        });
+        if (replyDraft.clearIfUnchanged(quickReplyText)) replySelection.clearIfUnchanged(questionId);
+        setPendingReplyConfirm(null);
+        onToast('已提交回复，任务将继续推进');
+        onRefresh();
+      } catch (err: any) {
+        setConfirmError(`回复失败：${err?.message || err}`);
+      } finally {
+        setBusyId(null);
+      }
+      return;
+    }
+
+    const { notifId, text } = pendingReplyConfirm;
     setBusyId(notifId);
     try {
       await api.respondNotification(notifId, text);
@@ -252,10 +307,11 @@ export function InboxView({
         detail: text,
       });
       if (replyDraft.clearIfUnchanged(quickReplyText)) replySelection.clearIfUnchanged(notifId);
+      setPendingReplyConfirm(null);
       onToast('已提交回复');
       onRefresh();
     } catch (err: any) {
-      onToast(`回复失败：${err?.message || err}`);
+      setConfirmError(`回复失败：${err?.message || err}`);
     } finally {
       setBusyId(null);
     }
@@ -383,7 +439,9 @@ export function InboxView({
                             value={quickReplyText}
                             onChange={(e) => setQuickReplyText(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') submitQuickQuestionReply(q.request_id, q.id, q.revision, q.request_title);
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                requestQuickQuestionConfirm(q.request_id, q.id, q.revision, q.body, q.request_title);
+                              }
                             }}
                           />
                           <DraftStatus active={!!quickReplyText} saved={replyDraft.saved} />
@@ -394,8 +452,8 @@ export function InboxView({
                             <button
                               type="button"
                               className="btn btn-sm btn-human"
-                              disabled={busyId === q.id}
-                              onClick={() => submitQuickQuestionReply(q.request_id, q.id, q.revision, q.request_title)}
+                              disabled={busyId === q.id || !quickReplyText.trim()}
+                              onClick={() => requestQuickQuestionConfirm(q.request_id, q.id, q.revision, q.body, q.request_title)}
                             >
                               提交并解决
                             </button>
@@ -472,7 +530,9 @@ export function InboxView({
                             value={quickReplyText}
                             onChange={(e) => setQuickReplyText(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') submitQuickNotifReply(n.id);
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                requestQuickNotifConfirm(n.id, n.message);
+                              }
                             }}
                           />
                           <DraftStatus active={!!quickReplyText} saved={replyDraft.saved} />
@@ -483,8 +543,8 @@ export function InboxView({
                             <button
                               type="button"
                               className="btn btn-sm btn-human"
-                              disabled={busyId === n.id}
-                              onClick={() => submitQuickNotifReply(n.id)}
+                              disabled={busyId === n.id || !quickReplyText.trim()}
+                              onClick={() => requestQuickNotifConfirm(n.id, n.message)}
                             >
                               提交回复
                             </button>
@@ -684,6 +744,71 @@ export function InboxView({
           </section>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingReplyConfirm)}
+        title={
+          pendingReplyConfirm?.kind === 'question'
+            ? '确认提交回复并解决此问题？'
+            : '确认提交通知回复？'
+        }
+        description={
+          pendingReplyConfirm?.kind === 'question'
+            ? '确认后将直接写入权威需求记录并关闭该澄清问题，后台任务会按此答复继续推进。'
+            : '确认后将提交答复并唤醒等待中的执行目标。'
+        }
+        confirmLabel={
+          pendingReplyConfirm?.kind === 'question' ? '确认提交并解决' : '确认提交回复'
+        }
+        cancelLabel="返回修改"
+        busy={busyId !== null}
+        error={confirmError}
+        onConfirm={confirmPendingReply}
+        onClose={() => setPendingReplyConfirm(null)}
+      >
+        {pendingReplyConfirm && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 12 }}>
+            {pendingReplyConfirm.kind === 'question' && pendingReplyConfirm.requestTitle && (
+              <strong>{pendingReplyConfirm.requestTitle}</strong>
+            )}
+            <div
+              style={{
+                borderRadius: 9,
+                padding: '8px 12px',
+                background: 'var(--bg-elevated)',
+                fontSize: 12.5,
+                color: 'var(--fg-secondary)',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--fg-muted)', marginBottom: 4 }}>
+                {pendingReplyConfirm.kind === 'question' ? '原问题' : '原通知'}
+              </div>
+              <div className="progress-text">
+                {pendingReplyConfirm.kind === 'question'
+                  ? pendingReplyConfirm.questionBody
+                  : pendingReplyConfirm.notifMessage}
+              </div>
+            </div>
+            <div
+              style={{
+                borderRadius: 9,
+                padding: '8px 12px',
+                background: 'var(--bg-canvas)',
+                border: '1px solid var(--human-border)',
+                fontSize: 13,
+                color: 'var(--fg-primary)',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--fg-muted)', marginBottom: 4 }}>
+                你的答复
+              </div>
+              <div className="progress-text">{pendingReplyConfirm.text}</div>
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

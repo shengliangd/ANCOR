@@ -12,6 +12,7 @@ import type {
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
 import { AcceptanceButton } from './AcceptanceButton';
+import { ConfirmDialog } from './ConfirmDialog';
 import { Artifacts } from './Artifacts';
 import { useDraft, useDraftField } from '../useDraft';
 import { DraftStatus } from './DraftStatus';
@@ -378,6 +379,9 @@ export function RequestsView({
   const [addingField, setAddingField] = useDraftField(draft, 'addingField');
   const [showDiffModal, setShowDiffModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showPauseConfirm, setShowPauseConfirm] = useState(false);
+  const [pauseReason, setPauseReason] = useState('');
+  const [pauseError, setPauseError] = useState<string | null>(null);
   const [expandedQuestionId, setExpandedQuestionId] = useState<string | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -536,14 +540,24 @@ export function RequestsView({
     }
   }
 
-  async function togglePause() {
+  function openPauseConfirm() {
+    if (!detail) return;
+    setPauseReason('');
+    setPauseError(null);
+    setShowPauseConfirm(true);
+  }
+
+  async function confirmTogglePause() {
     if (!detail) return;
     const isPaused = detail.request.status === 'paused';
+    const defaultReason = isPaused ? '用户在网页端恢复推进' : '用户在网页端暂停推进';
+    const reason = pauseReason.trim() || defaultReason;
     setBusy(true);
+    setPauseError(null);
     try {
       const op = isPaused
-        ? { op: 'resume', reason: '用户在网页端恢复推进' }
-        : { op: 'pause', reason: '用户在网页端暂停推进' };
+        ? { op: 'resume', reason }
+        : { op: 'pause', reason };
       const prop = await api.proposeChange({
         request_id: detail.request.id,
         operations: [op],
@@ -555,10 +569,11 @@ export function RequestsView({
         },
       });
       await api.commitChange(prop.id);
+      setShowPauseConfirm(false);
       onToast(isPaused ? '已恢复推进' : '已暂停推进');
       onRefresh();
     } catch (err: any) {
-      onToast(`操作失败：${err?.message || err}`);
+      setPauseError(`操作失败：${err?.message || err}`);
     } finally {
       setBusy(false);
     }
@@ -756,7 +771,7 @@ export function RequestsView({
                       {Icons.history} {!isMobile && '变更记录'}
                     </button>
                     {(req.status === 'active' || req.status === 'paused') && !req.target_status && (
-                      <button type="button" className="btn btn-sm" disabled={busy} onClick={togglePause}>
+                      <button type="button" className="btn btn-sm" disabled={busy} onClick={openPauseConfirm}>
                         {req.status === 'paused' ? '恢复' : '暂停'}
                       </button>
                     )}
@@ -1747,6 +1762,38 @@ export function RequestsView({
             </div>
           </div>
         </div>
+      )}
+
+      {req && (
+        <ConfirmDialog
+          open={showPauseConfirm}
+          title={req.status === 'paused' ? '确认恢复推进此需求？' : '确认暂停此需求？'}
+          description={
+            req.status === 'paused'
+              ? '确认后将锚定恢复操作，后台调度器会重新唤醒并继续推进该需求。'
+              : '确认后将锚定暂停操作，正在推进的后台目标会停止调度，直至你主动恢复。'
+          }
+          confirmLabel={req.status === 'paused' ? '确认恢复推进' : '确认暂停需求'}
+          confirmClassName={req.status === 'paused' ? 'btn-ok' : 'btn-human'}
+          busy={busy}
+          error={pauseError}
+          onConfirm={confirmTogglePause}
+          onClose={() => setShowPauseConfirm(false)}
+        >
+          <div style={{ marginBottom: 12 }}>
+            <strong style={{ display: 'block', marginBottom: 8 }}>{req.title}</strong>
+            <label style={{ display: 'block', fontSize: 12, color: 'var(--fg-muted)', marginBottom: 4 }}>
+              原因备注（可选）
+            </label>
+            <input
+              className="input"
+              placeholder={req.status === 'paused' ? '用户在网页端恢复推进' : '用户在网页端暂停推进'}
+              value={pauseReason}
+              disabled={busy}
+              onChange={(e) => setPauseReason(e.target.value)}
+            />
+          </div>
+        </ConfirmDialog>
       )}
     </>
   );

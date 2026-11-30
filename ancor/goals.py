@@ -704,7 +704,7 @@ class GoalStore:
                 f'caller {caller_goal_id!r} is not root or an ancestor of goal {target_id!r}')
 
     def get_goal(self, goal_id: str) -> dict:
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             return self._get(db, goal_id)
 
     def list_goals(self, *, request_id: str | None = None, parent_goal_id: str | None = None,
@@ -725,14 +725,14 @@ class GoalStore:
             clauses.append(f'status IN ({placeholders})')
             params.extend(sorted(ACTIVE_GOAL_STATUSES))
         where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             rows = db.execute(
                 f'SELECT * FROM active_goals{where} ORDER BY created_at, goal_id',
                 params).fetchall()
             return [_decode_goal(r) for r in rows]
 
     def subtree(self, goal_id: str) -> list[dict]:
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             root = self._get(db, goal_id)
             return [root, *self._descendants(db, goal_id)]
 
@@ -1774,7 +1774,7 @@ class GoalStore:
             return signals
 
     def goals_needing_wake(self) -> list[dict]:
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             rows = db.execute(
                 "SELECT * FROM active_goals WHERE status='running' AND needs_wake=1 "
                 '''AND pid IS NULL AND NOT EXISTS (SELECT 1 FROM goal_stop_intents s WHERE s.goal_id=active_goals.goal_id) AND NOT EXISTS (
@@ -1786,7 +1786,7 @@ class GoalStore:
         """Global active resource utilization view for Root Agent."""
         totals: dict[str, float] = {}
         by_goal: dict[str, dict[str, float]] = {}
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             rows = db.execute('SELECT * FROM active_goals').fetchall()
             for row in rows:
                 goal = _decode_goal(row)

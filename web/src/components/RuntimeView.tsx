@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { HarnessOption } from '../types';
 import { useDraft } from '../useDraft';
+import { ConfirmDialog } from './ConfirmDialog';
 import { DraftStatus } from './DraftStatus';
 
 interface Props {
@@ -23,7 +24,10 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
   const draft = useDraft<{ content: string; baseHash?: string } | null>(`memory:${selectedPath}`, null);
   const loaded = document?.path === selectedPath;
   const docContent = draft.value?.content ?? (loaded ? document.content : '');
+  const hasUnsavedChanges = loaded && docContent !== document.content;
   const [saving, setSaving] = useState(false);
+  const [showSaveConfirm, setShowSaveConfirm] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     api.systemStatus().then(setSys).catch(() => {});
@@ -53,6 +57,7 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
   async function saveDoc() {
     if (!selectedPath || !loaded) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const res = await api.memoryWrite({
         path: selectedPath,
@@ -61,9 +66,10 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
       });
       if (currentPath.current === selectedPath) setDocument({ path: selectedPath, content: docContent, hash: res.hash ? String(res.hash) : document.hash });
       draft.clearIfUnchanged(draft.value);
+      setShowSaveConfirm(false);
       onToast('记忆文档已保存');
     } catch (err: any) {
-      onToast(`保存失败：${err?.message || err}`);
+      setSaveError(`保存失败：${err?.message || err}`);
     } finally {
       setSaving(false);
     }
@@ -178,7 +184,15 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
                   />
                   <DraftStatus active={draft.hasDraft} saved={draft.saved} />
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button type="button" className="btn btn-sm btn-human" disabled={saving || !loaded} onClick={saveDoc}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-human"
+                      disabled={saving || !loaded || !hasUnsavedChanges}
+                      onClick={() => {
+                        setSaveError(null);
+                        setShowSaveConfirm(true);
+                      }}
+                    >
                       保存修改
                     </button>
                   </div>
@@ -188,6 +202,40 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
           )}
         </section>
       </div>
+
+      <ConfirmDialog
+        open={showSaveConfirm}
+        title="确认覆盖长期记忆文档？"
+        description="确认后将直接写入 ANCOR 长期记忆库，后续所有执行任务都会读取更新后的内容。"
+        confirmLabel="确认保存"
+        busy={saving}
+        busyLabel="正在保存…"
+        error={saveError}
+        onConfirm={saveDoc}
+        onClose={() => setShowSaveConfirm(false)}
+      >
+        {selectedPath && loaded && (
+          <div
+            style={{
+              borderRadius: 9,
+              padding: '10px 12px',
+              background: 'var(--bg-elevated)',
+              fontSize: 12.5,
+              marginBottom: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+            }}
+          >
+            <div className="mono" style={{ fontWeight: 600, color: 'var(--fg-primary)' }}>
+              {selectedPath}
+            </div>
+            <div style={{ color: 'var(--fg-muted)' }}>
+              原 {document.content.split('\n').length} 行（{document.content.length} 字符） → 新 {docContent.split('\n').length} 行（{docContent.length} 字符）
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

@@ -93,6 +93,15 @@ class Store(Changes):
         finally:
             db.close()
 
+    @contextmanager
+    def _readonly(self):
+        db = sqlite3.connect(f'file:{self.path}?mode=ro', uri=True, timeout=30)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+        finally:
+            db.close()
+
     @staticmethod
     def _text(value):
         if not isinstance(value, str) or not value.strip():
@@ -334,8 +343,12 @@ class Store(Changes):
             return self._get(db, 'requests', request['id'])
 
     def get_request(self, request_id):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return self._get(db, 'requests', request_id)
+
+    def list_requests_raw(self):
+        with self._readonly() as db:
+            return [dict(row) for row in db.execute('SELECT * FROM requests ORDER BY rowid')]
 
     @staticmethod
     def _note_body(value):
@@ -375,7 +388,7 @@ class Store(Changes):
             return note
 
     def get_note(self, request_id, note_id):
-        with self._transaction() as db:
+        with self._readonly() as db:
             self._get(db, 'requests', request_id)
             return self._get_note(db, request_id, note_id)
 
@@ -384,7 +397,7 @@ class Store(Changes):
             raise ValueError('limit must be an integer between 1 and 200')
         if type(include_deleted) is not bool:
             raise ValueError('include_deleted must be a boolean')
-        with self._transaction() as db:
+        with self._readonly() as db:
             self._get(db, 'requests', request_id)
             where = 'request_id=?' + ('' if include_deleted else ' AND deleted_at IS NULL')
             total = db.execute(
@@ -548,7 +561,7 @@ class Store(Changes):
 
 
     def snapshot(self):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return {
                 'drafts': [dict(row) for row in db.execute('SELECT * FROM drafts ORDER BY rowid')],
                 'requests': [dict(row) for row in db.execute(
@@ -559,7 +572,7 @@ class Store(Changes):
 
     def acceptances(self):
         """Retain coordinator verification and final human acceptance evidence."""
-        with self._transaction() as db:
+        with self._readonly() as db:
             return [self._event(row) for row in db.execute(
                 "SELECT * FROM events WHERE kind IN "
                 "('request.verified', 'request.changes_requested', "
@@ -567,7 +580,7 @@ class Store(Changes):
 
     def request_transitions(self, request_id=None):
         """Retain request transition history after its events are handled."""
-        with self._transaction() as db:
+        with self._readonly() as db:
             events = [self._event(row) for row in db.execute(
                 "SELECT * FROM events WHERE kind IN "
                 "('request.staged', 'request.transition_requested', "

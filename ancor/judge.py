@@ -75,8 +75,17 @@ class JudgeGate:
             },
         }
 
+    @staticmethod
+    def _decode_verdict(row) -> dict:
+        item = dict(row)
+        item['feedback'] = json.loads(item['feedback'])
+        item['artifacts'] = json.loads(item['artifacts'])
+        item['evidence'] = json.loads(item['evidence']) if item['evidence'] else None
+        item['runtime'] = json.loads(item.get('runtime') or '[]')
+        return item
+
     def list_verdicts(self, request_id: str, generation: int | None = None) -> list[dict]:
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             if generation is None:
                 rows = db.execute(
                     'SELECT * FROM judge_verdicts WHERE request_id=? ORDER BY id',
@@ -85,15 +94,16 @@ class JudgeGate:
                 rows = db.execute(
                     'SELECT * FROM judge_verdicts WHERE request_id=? AND generation=? ORDER BY id',
                     (request_id, generation)).fetchall()
-            result = []
-            for row in rows:
-                item = dict(row)
-                item['feedback'] = json.loads(item['feedback'])
-                item['artifacts'] = json.loads(item['artifacts'])
-                item['evidence'] = json.loads(item['evidence']) if item['evidence'] else None
-                item['runtime'] = json.loads(item.get('runtime') or '[]')
-                result.append(item)
-            return result
+            return [self._decode_verdict(row) for row in rows]
+
+    def list_all_verdicts_by_request(self) -> dict[str, list[dict]]:
+        with self.store._readonly() as db:
+            rows = db.execute('SELECT * FROM judge_verdicts ORDER BY id').fetchall()
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            item = self._decode_verdict(row)
+            grouped.setdefault(item['request_id'], []).append(item)
+        return grouped
 
     def _consecutive_rejects(self, db, request_id: str, generation: int) -> int:
         rows = db.execute(

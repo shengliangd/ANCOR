@@ -207,7 +207,7 @@ def _request_artifacts(req: dict, goals: list[dict], verdicts: list[dict], *, st
     artifacts: dict[str, dict] = {}
     sources = [v.get('artifacts') or [] for v in verdicts if v.get('generation') == req['generation']]
     if store is not None:
-        with store._transaction() as db:
+        with store._readonly() as db:
             rows = db.execute(
                 "SELECT payload FROM events WHERE kind='delivery.submitted' "
                 "AND json_extract(payload, '$.request_id')=? ORDER BY id DESC", (req['id'],),
@@ -236,7 +236,7 @@ def _request_artifacts(req: dict, goals: list[dict], verdicts: list[dict], *, st
 
 
 def _load_waits_by_goal(core: AncorCore) -> dict[str, dict[str, Any]]:
-    with core.store._transaction() as db:
+    with core.store._readonly() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_waits'").fetchone():
             return {}
         return {
@@ -249,7 +249,7 @@ def _load_shifts_by_goal(core: AncorCore, goal_ids: list[str]) -> dict[str, list
     if not goal_ids:
         return {}
     out: dict[str, list[dict[str, Any]]] = {gid: [] for gid in goal_ids}
-    with core.store._transaction() as db:
+    with core.store._readonly() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_shifts'").fetchone():
             return out
         placeholders = ','.join('?' for _ in goal_ids)
@@ -297,10 +297,11 @@ def create_web_router(
             return saved
         return harnesses[0]['id'] if harnesses else 'config-default'
 
-    def _build_inbox() -> dict[str, Any]:
+    def _build_inbox(*, all_reqs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         # Temporarily hide uncommitted proposals from inbox until proposal cleanup/expiry is implemented.
         proposals: list[dict[str, Any]] = []
-        all_reqs = ancor_core.store.snapshot()['requests']
+        if all_reqs is None:
+            all_reqs = ancor_core.store.list_requests_raw()
         req_by_id = {r['id']: r for r in all_reqs}
 
         open_questions = []
@@ -346,9 +347,9 @@ def create_web_router(
 
     @router.get('/bootstrap')
     def bootstrap():
-        inbox = _build_inbox()
+        all_reqs = ancor_core.store.list_requests_raw()
+        inbox = _build_inbox(all_reqs=all_reqs)
         harnesses = [h.to_dict() for h in list_harnesses(config, registry)]
-        all_reqs = ancor_core.store.snapshot()['requests']
         active_count = sum(1 for r in all_reqs if r['status'] in {'active', 'awaiting_acceptance', 'paused'})
         return {
             'entry_point': {'id': 'web', 'mode': 'managed', 'confirmation': 'web'},
@@ -410,7 +411,7 @@ def create_web_router(
 
     @router.get('/requests')
     def list_requests(include_closed: bool = Query(default=True)):
-        rows = ancor_core.store.snapshot()['requests']
+        rows = ancor_core.store.list_requests_raw()
         all_goals = ancor_core.goal_store.list_goals(include_terminal=True)
         goals_by_req: dict[str, list[dict[str, Any]]] = {}
         for g in all_goals:
@@ -420,6 +421,7 @@ def create_web_router(
         for q in all_qs:
             if q['state'] == 'open':
                 qs_by_req.setdefault(q['request_id'], []).append(q)
+        verdicts_by_req = ancor_core.judge_gate.list_all_verdicts_by_request()
 
         items = []
         for r in reversed(rows):
@@ -428,7 +430,7 @@ def create_web_router(
                 continue
             r_goals = goals_by_req.get(r['id'], [])
             r_qs = qs_by_req.get(r['id'], [])
-            verdicts = list(reversed(ancor_core.judge_gate.list_verdicts(r['id'])))
+            verdicts = list(reversed(verdicts_by_req.get(r['id'], [])))
             items.append({
                 **request_detail(r, include_text=False),
                 'open_questions_count': len(r_qs),
