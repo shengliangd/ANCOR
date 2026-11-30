@@ -467,7 +467,7 @@ class Changes:
             row = rows.get(question['id'])
             if not row:
                 continue
-            if question.get('replies') and row.get('answer') is None:
+            if question.get('replies') and row.get('answer') is None and not row.get('closed_at'):
                 reply = question['replies'][-1]
                 change = self.get_change(reply['change_id'])
                 if change.get('committed_at'):

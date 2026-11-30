@@ -9,6 +9,7 @@ from .base import (
     resolve_goal_workspace,
 )
 from .codex import CodexBackend
+from .dsh import DshBackend
 from .registry import BackendRegistry, BackendRouter, ResolvedRoute
 
 __all__ = [
@@ -17,6 +18,7 @@ __all__ = [
     'BackendRegistry',
     'BackendRouter',
     'CodexBackend',
+    'DshBackend',
     'ExecutionBackend',
     'LaunchSpec',
     'OutputEvent',

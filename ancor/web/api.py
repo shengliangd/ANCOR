@@ -298,7 +298,8 @@ def create_web_router(
         return harnesses[0]['id'] if harnesses else 'config-default'
 
     def _build_inbox() -> dict[str, Any]:
-        proposals = _list_uncommitted_proposals(ancor_core)
+        # Temporarily hide uncommitted proposals from inbox until proposal cleanup/expiry is implemented.
+        proposals: list[dict[str, Any]] = []
         all_reqs = ancor_core.store.snapshot()['requests']
         req_by_id = {r['id']: r for r in all_reqs}
 
@@ -463,7 +464,8 @@ def create_web_router(
         open_qs = [q for q in questions if q['state'] == 'open']
         notes = ancor_core.note_list(request_id, limit=50)['items']
         changes = ancor_core.change_history(request_id, limit=50, include_notes=False)['items']
-        pending_proposals = _list_uncommitted_proposals(ancor_core, request_id=request_id)
+        # Temporarily hide uncommitted proposals from request detail until proposal cleanup/expiry is implemented.
+        pending_proposals: list[dict[str, Any]] = []
 
         return {
             'request': request_detail(req, include_text=True),

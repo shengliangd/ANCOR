@@ -362,7 +362,7 @@ export function InboxView({
                     }}
                   >
                     <div className="disclosure-summary">
-                      <span className="badge badge-warn">等待确认</span>
+                      <span className="badge badge-warn">待澄清</span>
                       {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px' }}>对话中</span>}
                       <span className="disclosure-title">{q.request_title || '需求澄清'}</span>
                     </div>

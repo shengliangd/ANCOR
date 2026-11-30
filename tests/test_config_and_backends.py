@@ -71,15 +71,16 @@ categories:
     return cfg
 
 
-def test_only_codex_is_shipped_but_named_routes_remain_configurable(tmp_path):
+def test_shipped_adapters_and_named_routes_remain_configurable(tmp_path):
     from ancor.backends.registry import ADAPTER_CLASSES
     from ancor.installer import TARGETS
 
-    assert set(ADAPTER_CLASSES) == set(TARGETS) == {'codex'}
+    assert set(ADAPTER_CLASSES) == {'codex', 'dsh'}
+    assert set(TARGETS) == {'codex', 'hermes'}
     path = tmp_path / 'config.yaml'
     path.write_text(default_config_yaml(tmp_path / 'requests.db'))
     config = load_config(path)
-    assert set(config.backends) == {'codex'}
+    assert set(config.backends) == {'codex', 'dsh'}
     assert config.default_backend == 'codex'
 
     path.write_text('backends:\n  research:\n    adapter: codex\n')
@@ -89,7 +90,7 @@ def test_only_codex_is_shipped_but_named_routes_remain_configurable(tmp_path):
     assert route.backend.command == 'codex'
 
 
-@pytest.mark.parametrize('adapter', ['hermes', 'agy', 'dsh', 'unknown'])
+@pytest.mark.parametrize('adapter', ['hermes', 'agy', 'unknown'])
 def test_unregistered_adapters_fail_explicitly(tmp_path, adapter):
     path = tmp_path / 'config.yaml'
     path.write_text(f'backends:\n  old:\n    adapter: {adapter}\n')
@@ -438,9 +439,10 @@ def test_backend_router_cooldown_fallback_and_role_policy(tmp_path):
     assert r2.backend.name == 'secondary'
     assert r2.fallback_used is True
 
-    # Bound backend locks resume to codex even while codex is in cooldown
+    # Bound backend must yield to fallback while codex is in cooldown, then resume once cooldown expires
     r3 = router.resolve(role='goal', category='coding', bound_backend='codex', bound_args=['-m', 'gpt-5.3-codex'])
-    assert r3.backend.name == 'codex'
+    assert r3.backend.name == 'secondary'
+    assert r3.fallback_used is True
 
     # Role policy blocks non-readonly-fence backend for root/judge
     soft = _SoftOnlyBackend(name='soft', command='echo')

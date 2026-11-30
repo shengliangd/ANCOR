@@ -229,4 +229,4 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     rc, doc = _run_cli(['--config', str(config), '--db', str(db), 'doctor'], capsys)
     assert rc == 0
     assert doc['store_exists'] is True
-    assert set(doc['backends']) == {'codex'}
+    assert set(doc['backends']) == {'codex', 'dsh'}

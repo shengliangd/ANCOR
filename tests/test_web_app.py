@@ -121,8 +121,8 @@ def test_web_workbench_api_proposals_inline_edit_inbox_and_memory(tmp_path):
     assert prop['status'] == 'pending'
 
     inbox = client.get('/api/web/inbox').json()
-    assert inbox['total'] == 1
-    assert inbox['proposals'][0]['id'] == prop['id']
+    assert inbox['total'] == 0
+    assert inbox['proposals'] == []
 
     committed = client.post(
         f"/api/web/changes/{prop['id']}/commit",

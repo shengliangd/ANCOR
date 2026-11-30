@@ -8,9 +8,11 @@ from ..config import AncorConfig, BackendConfig, CategoryRouteTarget
 from ..model_routing import CategoryError, DEFAULT_PROVIDER_COOLDOWN_SECONDS, normalize_category
 from .base import ExecutionBackend, RoleName
 from .codex import CodexBackend
+from .dsh import DshBackend
 
 ADAPTER_CLASSES: dict[str, type[ExecutionBackend]] = {
     'codex': CodexBackend,
+    'dsh': DshBackend,
 }
 
 
@@ -129,7 +131,7 @@ class BackendRouter:
         if it is still registered; otherwise fall back to the category chain (caller will clear
         session_id and cold-start with a recovery signal).
         """
-        if bound_backend:
+        if bound_backend and not self.is_backend_in_cooldown(bound_backend):
             try:
                 be = self.registry.get(bound_backend)
                 self._check_role_policy(role, be)

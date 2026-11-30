@@ -47,7 +47,7 @@ const STATUS_META: Record<string, { label: string; cls: string; dot: string }> =
 function resolveRequestBadge(status: string, openQuestionsCount: number, runningGoalsCount: number) {
   if (status === 'active' && openQuestionsCount > 0 && runningGoalsCount === 0) {
     return {
-      primary: { label: '等待确认', cls: 'badge-warn', dot: 'var(--warn)' },
+      primary: { label: '待澄清', cls: 'badge-warn', dot: 'var(--warn)' },
       showPendingTag: false,
     };
   }
