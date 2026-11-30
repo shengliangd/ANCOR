@@ -90,7 +90,7 @@ Codex is currently the only supported CLI entry and backend implementation. The 
 
 Managed Codex uses a separate MCP namespace and disables the installed native ANCOR connection for that launch. This tool separation does not by itself isolate Codex home, sessions or long-term memory from the user's CLI; credential reuse and state isolation require separate configuration work.
 
-Use `ancor install codex --connect` to install the skill and register the generic native MCP connection. Without `--connect`, installation generates `references/connection.json` and reports the registration command. `--uninstall --connect` explicitly removes the native MCP registration as well as the skill.
+Use `ancor install codex` or `ancor install hermes` to install the Interactor skill (`SKILL.md` and `references/ROLE.md`), which interacts with ANCOR via `ancor core` CLI commands. `--uninstall` removes the installed skill.
 
 Configure `web.public_url` for native review links. Notification sinks may declare `entry_point` to identify the receiving entry; command/webhook destinations remain explicit and never derive from the chosen backend. Shared business state does not imply shared agent conversation history.
 

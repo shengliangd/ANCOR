@@ -71,18 +71,15 @@ def test_web_signal_has_a_human_confirmation_page(tmp_path):
     assert len(core.store.pending_events()) == 1
 
 
-def test_native_install_describes_connection_and_can_register_explicitly(tmp_path, monkeypatch):
+def test_native_install_copies_skill_and_role_without_mcp(tmp_path, monkeypatch):
     core = make_core(tmp_path)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    calls = []
-    monkeypatch.setattr('ancor.installer.subprocess.run', lambda command, **kwargs: calls.append(command))
-    result = install_target('codex', config=core.config, connect=True)
-    connection = json.loads(Path(result['connection_file']).read_text())
-    assert connection['mode'] == 'native'
-    assert connection['confirmation']['url'] == 'https://ancor.example.test'
-    assert connection['mcp_server']['args'][-3:] == ['interactor', '--entry-point', 'codex']
-    assert calls[0][:5] == ['codex', 'mcp', 'add', 'ancor', '--']
-    assert result['tools_registered']
+    for target in ('codex', 'hermes'):
+        result = install_target(target, config=core.config)
+        dest = Path(result['destination'])
+        assert (dest / 'SKILL.md').is_file()
+        assert (dest / 'references' / 'ROLE.md').is_file()
+        assert not (dest / 'references' / 'connection.json').exists()
 
 
 def test_native_entry_identity_is_not_a_backend_choice(tmp_path):

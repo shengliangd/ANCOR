@@ -40,11 +40,12 @@ TARGETS: dict[str, TargetSpec] = {
         env_override='ANCOR_CODEX_SKILLS_DIR',
         default_rel_path='.codex/skills/ancor',
     ),
-}
-
-MCP_COMMANDS = {
-    'codex': {'add': ['codex', 'mcp', 'add', 'ancor', '--'],
-              'remove': ['codex', 'mcp', 'remove', 'ancor']},
+    'hermes': TargetSpec(
+        name='hermes',
+        description='Hermes Agent (~/.hermes/skills/ancor)',
+        env_override='ANCOR_HERMES_SKILLS_DIR',
+        default_rel_path='.hermes/skills/ancor',
+    ),
 }
 
 
@@ -110,21 +111,9 @@ def install_target(
 ) -> dict:
     if target_name not in TARGETS:
         raise ValueError(f'unknown install target {target_name!r}; expected one of {sorted(TARGETS)}')
-    if connect and home is not None and not dry_run and target_name in MCP_COMMANDS:
-        raise ValueError('Automatic tool registration uses the active CLI installation; omit home or use dry_run')
     spec = TARGETS[target_name]
     dest = spec.skills_dir(home=home)
     src = find_skill_source(source)
-    cfg = config or load_config()
-    command = [sys.executable, '-m', 'ancor.cli.main']
-    command.extend(['--config', str(cfg.config_path)] if cfg.config_path else ['--db', str(cfg.store_path)])
-    command.extend(['mcp', '--role', 'interactor', '--entry-point', target_name])
-    connection = {
-        'entry_point': target_name, 'mode': 'native',
-        'mcp_server': {'command': command[0], 'args': command[1:]},
-        'confirmation': {'entry_point': 'web', 'url': cfg.web.public_url},
-        'notification_routing': 'Configured separately; backend selection does not subscribe this entry.',
-    }
     copied: list[str] = []
     for path in sorted(src.rglob('*')):
         if not path.is_file():
@@ -135,21 +124,10 @@ def install_target(
         if not dry_run:
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, out)
-    connection_path = dest / 'references' / 'connection.json'
     if not dry_run:
-        connection_path.parent.mkdir(parents=True, exist_ok=True)
-        connection_path.write_text(json.dumps(connection, ensure_ascii=False, indent=2) + '\n')
-        (connection_path.parent / 'ROLE.md').write_text(load_interactor_prompt('native'), encoding='utf-8')
-    registration = MCP_COMMANDS.get(target_name, {}).get('add')
-    setup = [*registration, *command] if registration else None
-    connected = False
-    if connect and setup and not dry_run:
-        if home is not None:
-            raise ValueError('Automatic tool registration uses the active CLI installation; omit home or use dry_run')
-        subprocess.run(setup, check=True)
-        connected = True
-        connection['registered'] = True
-        connection_path.write_text(json.dumps(connection, ensure_ascii=False, indent=2) + '\n')
+        role_path = dest / 'references' / 'ROLE.md'
+        role_path.parent.mkdir(parents=True, exist_ok=True)
+        role_path.write_text(load_interactor_prompt('native'), encoding='utf-8')
     return {
         'target': target_name,
         'action': 'install',
@@ -157,11 +135,7 @@ def install_target(
         'source': str(src),
         'destination': str(dest),
         'files': copied,
-        'connection': connection,
-        'connection_file': str(connection_path),
-        'tool_registration_command': setup,
-        'tools_registered': connected,
-        'next_step': 'Register tool_registration_command (or use --connect), then restart the native conversation. Pending proposals are reviewed in ANCOR Web.',
+        'next_step': 'Restart the native conversation to pick up the updated skill. Pending proposals are reviewed in ANCOR Web.',
     }
 
 
@@ -177,11 +151,6 @@ def uninstall_target(
     spec = TARGETS[target_name]
     dest = spec.skills_dir(home=home)
     existed = dest.exists()
-    remove_command = MCP_COMMANDS.get(target_name, {}).get('remove')
-    if connect and remove_command and not dry_run:
-        if home is not None:
-            raise ValueError('Native tool removal uses the active CLI installation; omit home or use dry_run')
-        subprocess.run(remove_command, check=True)
     if existed and not dry_run:
         shutil.rmtree(dest)
     return {
@@ -190,7 +159,6 @@ def uninstall_target(
         'dry_run': dry_run,
         'destination': str(dest),
         'removed': existed,
-        'tool_removal_command': remove_command if connect else None,
     }
 
 

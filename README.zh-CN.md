@@ -90,7 +90,7 @@ ancor web
 
 托管 Codex 使用独立 MCP 命名空间，并在该次启动中禁用已安装的原生 ANCOR 连接。这只隔离工具连接，尚不等于隔离用户 Codex home、sessions 或长期记忆；凭据复用与状态隔离还需单独完善。
 
-`ancor install codex --connect` 安装技能并注册泛用原生 MCP 连接。不加 `--connect` 时会生成 `references/connection.json`，返回待执行的注册命令。`--uninstall --connect` 显式移除原生 MCP 注册及技能。
+使用 `ancor install codex` 或 `ancor install hermes` 安装 Interactor 技能（`SKILL.md` 与 `references/ROLE.md`），通过 `ancor core` CLI 命令与 ANCOR 交互。`--uninstall` 用于移除已安装的技能。
 
 通过 `web.public_url` 设置原生入口提案的审阅地址。通知出口可用 `entry_point` 标明接收入口；实际 command／webhook 目的地仍须显式配置，不从后端选择推导。多个入口共享业务状态，不自动共享 Agent 对话历史。
 

@@ -67,7 +67,6 @@ def _build_parser() -> argparse.ArgumentParser:
     ins.add_argument('--check', action='store_true')
     ins.add_argument('--uninstall', action='store_true')
     ins.add_argument('--source', default=None, help='Explicit path to skills/ancor directory')
-    ins.add_argument('--connect', action='store_true', help='Also register the native MCP connection')
 
     # init
     ini = sub.add_parser('init', help='Write a starter ANCOR config.yaml')
@@ -115,11 +114,10 @@ def _handle_install(args: argparse.Namespace) -> int:
         if args.check:
             results.append(check_target(name, source=src))
         elif args.uninstall:
-            results.append(uninstall_target(name, dry_run=args.dry_run, connect=args.connect))
+            results.append(uninstall_target(name, dry_run=args.dry_run))
         else:
             results.append(install_target(name, source=src, dry_run=args.dry_run,
-                                          config=load_config(args.config, store_path_override=args.db),
-                                          connect=args.connect))
+                                          config=load_config(args.config, store_path_override=args.db)))
     print(json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2))
     return 0
 

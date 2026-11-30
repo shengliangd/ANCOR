@@ -217,7 +217,7 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     assert chk['installed'] is True and chk['up_to_date'] is True
 
     listing = list_targets(home=fake_home)
-    assert {item['target'] for item in listing} == {'codex'}
+    assert {item['target'] for item in listing} == {'codex', 'hermes'}
 
     un = uninstall_target('codex', home=fake_home)
     assert un['removed'] is True

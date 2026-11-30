@@ -8,9 +8,8 @@ description: Interactor guidance for creating, revising, finding and acting on A
 Before handling any ANCOR request in a native entry, read:
 
 - `references/ROLE.md` relative to this skill for the authoritative Interactor role, workflow, entry-point confirmation rules, and Request Standard.
-- `references/connection.json` relative to this skill for the installed workspace, MCP connection, and confirmation destination.
 
-A copied skill is not proof that its ANCOR tools are connected; if tools are missing, report the missing connection and the installer's registration command without faking approval. When hosted by ANCOR Web, follow Web-injected instructions instead of this native skill.
+Use the `ancor core` CLI (e.g., `ancor core overview`, `ancor core request show <id>`, `ancor core change propose`, `ancor core question answer`, `ancor core delivery accept`, `ancor core signal`) to inspect state and propose changes. Run `ancor core --help` or `ancor core <subcommand> --help` for exact flags. When hosted by ANCOR Web, follow Web-injected instructions instead of this native skill.
 
 ## Commands
 
