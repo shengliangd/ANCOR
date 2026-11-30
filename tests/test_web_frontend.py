@@ -197,3 +197,61 @@ def test_delivery_preview_download_and_explicit_acceptance(tmp_path, monkeypatch
             server.should_exit = True
             worker.join(timeout=5)
             sock.close()
+
+
+def test_paused_request_hidden_from_inbox_and_active_list(tmp_path, monkeypatch):
+    playwright = pytest.importorskip('playwright.sync_api')
+    cfg_path = tmp_path / 'config.yaml'
+    cfg_path.write_text('{}\n')
+    cfg = load_config(cfg_path, store_path_override=tmp_path / 'requests.db')
+    for name in ('ANCOR_STORE_PATH', 'ANCOR_NOTIFICATIONS_PATH'):
+        monkeypatch.setenv(name, '')
+    app = create_serve_app(cfg)
+    core = AncorCore(cfg)
+    paused = core.request_create(
+        title='Paused request', fields={'outcome': ['parked work']}
+    )['request']
+    core.request_create(title='Active request', fields={'outcome': ['live work']})
+    core.question_create(
+        request_id=paused['id'], question_id='q-paused',
+        body='Still needed?', reason='clarify',
+    )
+    core.request_pause(paused['id'], reason='user paused')
+    core.store.finalize_transition(paused['id'])
+    assert core.store.get_request(paused['id'])['status'] == 'paused'
+
+    with playwright.sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip('Install the browser with python -m playwright install chromium')
+        browser = pw.chromium.launch()
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level='error', timeout_graceful_shutdown=1))
+        worker = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+            page = browser.new_page(viewport={'width': 1280, 'height': 900})
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.goto(f'http://127.0.0.1:{port}')
+            playwright.expect(page.get_by_text('当前无需你处理', exact=True)).to_be_visible()
+            assert page.get_by_text('Paused request', exact=True).count() == 0
+
+            nav = page.locator('.nav-rail')
+            nav.get_by_role('button', name='需求', exact=True).click()
+            playwright.expect(page.get_by_text('Active request', exact=True).first).to_be_visible()
+            assert page.get_by_text('Paused request', exact=True).count() == 0
+
+            page.get_by_role('button', name='全部', exact=True).click()
+            playwright.expect(page.get_by_text('Paused request', exact=True).first).to_be_visible()
+            assert errors == []
+        finally:
+            server.should_exit = True
+            worker.join(timeout=5)
+            browser.close()
+            sock.close()

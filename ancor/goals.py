@@ -1690,7 +1690,7 @@ class GoalStore:
     def clear_session_for_fallback(self, goal_id: str) -> None:
         with self.store._transaction() as db:
             db.execute(
-                "UPDATE active_goals SET session_id='', backend=NULL, backend_args='[]', updated_at=? WHERE goal_id=?",
+                "UPDATE active_goals SET session_id='', backend='', backend_args='[]', updated_at=? WHERE goal_id=?",
                 (float(self.clock()), goal_id),
             )
 

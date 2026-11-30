@@ -1,7 +1,7 @@
 """Top-level ``ancor`` CLI entry point.
 
 Subcommands:
-  - ``ancor core ...``     Machine-facing control plane (JSON in/out, no confirmation gate)
+  - ``ancor core ...``     Machine-facing control plane (JSON in/out, proposal-first mutations)
   - ``ancor daemon ...``   Standalone scheduling daemon (run / start / stop / restart / status)
   - ``ancor mcp ...``      Per-role MCP stdio server for CLI execution backends
   - ``ancor install ...``  Install/check/uninstall Interactor skill into registered CLI entries

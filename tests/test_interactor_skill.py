@@ -18,7 +18,6 @@ def test_ancor_is_the_only_interactor_role_skill_and_uses_single_source_of_truth
     assert not (ROOT / 'skills/ancor-interactor/SKILL.md').exists()
     assert 'name: ancor' in skill
     assert 'references/ROLE.md' in skill
-    assert 'references/connection.json' in skill
 
     for prompt in (web_prompt, native_prompt):
         assert 'If the user explicitly asks you to do substantial work yourself, do it directly' in prompt

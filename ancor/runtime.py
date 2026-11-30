@@ -17,13 +17,15 @@ class ProcessLaunch:
     command: list[str]
     env: dict[str, str]
     temp_files: list[Path] = field(default_factory=list)
+    backend_name: str | None = None
 
 
 class Coordinator:
     def __init__(self, lock_path, *, pending, snapshot, scan, batch_size=32,
                  command=None, clock=time.monotonic, retry_base=5, retry_max=300,
-                 started=lambda: None, output_path=None):
+                 started=lambda: None, output_path=None, on_failure=None):
         self.started = started
+        self.on_failure = on_failure
         if retry_base <= 0 or retry_max < retry_base:
             raise ValueError('invalid retry bounds')
         self.clock, self.retry_base, self.retry_max = clock, retry_base, retry_max
@@ -121,6 +123,8 @@ class Coordinator:
                 cleanup.result()
                 raise
             if proc.returncode:
+                if self.on_failure is not None:
+                    self.on_failure(launch, proc.returncode)
                 raise RuntimeError(f'coordinator exited {proc.returncode}')
             # A successful command is the generic runtime's readiness fallback.
             # Production records readiness from the child's first business tool,

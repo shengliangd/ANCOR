@@ -18,6 +18,8 @@ The independently used Codex entry installs the skill plus a tool connection. Th
 
 Generic Interactor MCP has read and proposal tools, never an agent-accessible commit tool. Creation, revisions, lifecycle changes, question answers, acceptance and signals remain pending until human confirmation. Current generic native integrations use ANCOR Web for that confirmation. Configure `web.public_url` to an address accessible to the human.
 
+CLI-only native entries use the same frozen-proposal model. `ancor core` request mutations are proposal-only: they write a read-only confirmation file and return a `confirmation.reference`. The confirmation file is rendered from the frozen change presentation, not from model prose. After the human confirms that exact reference, `ancor core change commit <reference>` commits only the stored proposal; it accepts no title, fields, operations or other proposal content. A changed intent requires a new proposal and a new reference. The reference is an audit binding, not a separate authentication factor, so the eventual hardened boundary still belongs to the entry's confirmation UI.
+
 ## Business convergence
 
 Every entry calls the same versioned change logic. A notification answer is a business question reply, not just a transport receipt. Notification replies are proposed as business changes and committed by explicit human confirmation. The committed change writes the authoritative reply and a durable event before returning; outbox projection can then be retried without requiring another model-facing query to wake Root. Replying does not automatically resolve a question.

@@ -46,6 +46,11 @@ class SendSignalBody(BaseModel):
     text: str = Field(min_length=1)
 
 
+class SetInboxDimmedBody(BaseModel):
+    key: str = Field(min_length=1, max_length=300)
+    dimmed: bool = True
+
+
 class CreateThreadBody(BaseModel):
     thread_id: str | None = None
     scope_key: str | None = None
@@ -303,10 +308,13 @@ def create_web_router(
         if all_reqs is None:
             all_reqs = ancor_core.store.list_requests_raw()
         req_by_id = {r['id']: r for r in all_reqs}
+        # Paused requests are intentionally parked: their open questions and
+        # notifications stay out of the human inbox until the user resumes them.
+        paused_ids = {r['id'] for r in all_reqs if r['status'] == 'paused'}
 
         open_questions = []
         for q in ancor_core.store.questions():
-            if q['state'] == 'open':
+            if q['state'] == 'open' and q['request_id'] not in paused_ids:
                 req = req_by_id.get(q['request_id'])
                 open_questions.append({
                     **q,
@@ -332,6 +340,7 @@ def create_web_router(
             notification_detail(n)
             for n in actionable_notifications(ancor_core._notifications())
             if n['kind'] == 'question' and n['id'] not in q_ids
+            and n.get('request_id') not in paused_ids
         ]
 
         total = len(proposals) + len(open_questions) + len(acceptances) + len(notifs)
@@ -341,6 +350,7 @@ def create_web_router(
             'acceptances': acceptances,
             'notifications': notifs,
             'total': total,
+            'dimmed': ancor_core.store.list_dimmed_inbox(),
         }
 
     # --- Bootstrap & Live Sync ---
@@ -408,6 +418,18 @@ def create_web_router(
     @router.get('/inbox')
     def inbox():
         return _build_inbox()
+
+    @router.get('/inbox/dimmed')
+    def inbox_dimmed():
+        return {'items': ancor_core.store.list_dimmed_inbox()}
+
+    @router.post('/inbox/dimmed')
+    def set_inbox_dimmed(body: SetInboxDimmedBody):
+        try:
+            items = ancor_core.store.set_inbox_dimmed(body.key, body.dimmed)
+        except Exception as exc:
+            raise _http_error(exc)
+        return {'items': items}
 
     @router.get('/requests')
     def list_requests(include_closed: bool = Query(default=True)):

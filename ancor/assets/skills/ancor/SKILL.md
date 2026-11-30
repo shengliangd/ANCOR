@@ -9,15 +9,81 @@ Before handling any ANCOR request in a native entry, read:
 
 - `references/ROLE.md` relative to this skill for the authoritative Interactor role, workflow, entry-point confirmation rules, and Request Standard.
 
-Use the `ancor core` CLI (e.g., `ancor core overview`, `ancor core request show <id>`, `ancor core change propose`, `ancor core question answer`, `ancor core delivery accept`, `ancor core signal`) to inspect state and propose changes. Run `ancor core --help` or `ancor core <subcommand> --help` for exact flags. When hosted by ANCOR Web, follow Web-injected instructions instead of this native skill.
+## Tool contract
 
-## Commands
+This skill works with either ANCOR MCP tools or the `ancor core` CLI. Use whichever
+your entry actually exposes; do not invent tool names.
 
-- `/ancor create <request intent>`
-- `/ancor revise <request> <change request>`
-- `/ancor`
-- `/ancor list`
-- `/ancor show <request>`
-- `/ancor answer <question> <reply>`
-- `/ancor accept <request>`
-- `/ancor help`
+| MCP tool | CLI equivalent |
+|---|---|
+| `ancor_overview` | `ancor core overview` |
+| `ancor_request_get` | `ancor core request get <id> --include-content` |
+| `ancor_request_read` | `ancor core request read <id>` |
+| `ancor_change_get` | `ancor core change get <change or confirmation reference>` |
+| `ancor_change_history` | `ancor core change history <request>` |
+| `ancor_question_list` | `ancor core question list` |
+| `ancor_question_get` | `ancor core question get <id>` |
+| `ancor_notification_list` | `ancor core notification list` |
+| `ancor_notification_get` | `ancor core notification get <id>` |
+| `ancor_change_propose` | `ancor core change propose --json ...` |
+| `ancor_request_pause_propose` | `ancor core request pause <id> --reason ...` |
+| `ancor_request_resume_propose` | `ancor core request resume <id> --reason ...` |
+| `ancor_request_cancel_propose` | `ancor core request cancel <id> --reason ...` |
+| `ancor_request_accept_propose` | `ancor core request accept <id>` |
+| `ancor_request_changes_propose` | `ancor core request request-changes <id> --feedback ...` |
+| `ancor_signal_propose` | `ancor core signal <text>` (informational; no formal change) |
+
+Reads are always safe. Every formal mutation is **proposal-only**: it writes a frozen
+confirmation file and returns a `confirmation.reference`; it does not commit.
+
+## Proposal and confirmation flow
+
+1. Run a proposal command (for example `ancor core request create --json ...`).
+   The result contains `confirmation.reference` and
+   `confirmation.path`; it does not contain the proposal body.
+2. Open `confirmation.path` with your harness's file viewer / show / read tool. If that path is outside the files your harness can display, pass `--proposal-dir <workspace-readable-dir>` when proposing, or regenerate the same proposal with `ancor core --proposal-dir <dir> change file <reference>`.
+   Do not paste the file body into chat yourself, and do not paraphrase it as the
+   authoritative proposal.
+3. Ask the user to confirm that exact `confirmation.reference`.
+4. After the user confirms, commit only the frozen proposal:
+
+   ```bash
+   ancor core change commit <reference>
+   ```
+
+   The commit command accepts no title, fields, operations, or other proposal
+   content. It commits exactly the stored proposal. Do not create a second
+   proposal and commit that instead.
+5. If the user wants changes, propose again and show the new file/`confirmation.reference`.
+   The old `confirmation.reference` does not authorize the new content.
+
+If the user only says "confirm" and exactly one proposal is pending, use that
+proposal's `confirmation.reference`; if several are pending, ask which one.
+
+## Slash commands
+
+These are user-facing commands; map them to the contract above.
+
+- `/ancor` — action inbox from `ancor core overview`.
+- `/ancor list` — all open requests from `ancor core request list`.
+- `/ancor show <request>` — `ancor core request show <request>`.
+- `/ancor answer <question> <reply>` — propose a `reply` change with
+  `ancor core change propose`; include `resolve_question` only when the answer
+  actually settles the question.
+- `/ancor accept <request>` — `ancor core request accept <request>`, then show
+  the confirmation file and commit the `confirmation.reference` after the user confirms.
+- `/ancor create <request intent>` — propose creation with
+  `ancor core request create` or `ancor core change propose`.
+- `/ancor revise <request> <change request>` — `ancor core request revise`.
+- `/ancor help` — list these forms.
+
+Do not use `question answer` or `notification respond` as agent mutation paths;
+those are trusted direct APIs. Propose the `reply` / `resolve_question` change
+instead so the confirmed content is frozen.
+
+## Request IDs
+
+`request get/read/show`, `accept`, `revise`, pause/resume/cancel, and the other
+request commands accept the full ID or a unique prefix of at least 8 characters.
+Responses include `short_id` for display. Always prefer `short_id` in
+conversation; keep full internal IDs out of ordinary chat except when needed.

@@ -111,13 +111,28 @@ def build_role_tools(
                 actor='web-interactor' if is_web_interactor else 'interactor',
                 source_kind='web_interactor' if is_web_interactor else 'native_interactor',
                 entry_point=entry_name,
+                materialize=not is_web_interactor,
             )
             return _proposal_result(proposal)
         raise ValueError(f'unknown change action {action!r}')
 
     def _proposal_result(proposal):
+        if not is_web_interactor:
+            view = core.proposal_view(proposal)
+            confirmation = dict(view.get('confirmation') or {})
+            confirmation.update({'entry_point': entry_name})
+            return {
+                **view,
+                'entry_point': entry_name,
+                'confirmation': confirmation,
+                'message': (
+                    'Proposal saved. Show the confirmation file with your harness file viewer; '
+                    'do not paste its body. Commit only the frozen proposal after the user confirms '
+                    'the 确认单.'
+                ),
+            }
         return {
-            'status': 'awaiting_web_confirmation' if is_web_interactor else 'awaiting_confirmation',
+            'status': 'awaiting_web_confirmation',
             'entry_point': entry_name,
             'change_id': proposal['id'], 'request_id': proposal['request_id'],
             'proposal': proposal,
@@ -131,6 +146,7 @@ def build_role_tools(
             actor='web-interactor' if is_web_interactor else 'interactor',
             source_kind='web_interactor' if is_web_interactor else 'native_interactor',
             entry_point=entry_name,
+            materialize=not is_web_interactor,
         ))
 
     def _request(args):

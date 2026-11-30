@@ -14,3 +14,9 @@ def default_test_request_title(monkeypatch):
 
     create.__wrapped__ = original
     monkeypatch.setattr(Store, 'create_draft', create)
+
+
+@pytest.fixture(autouse=True)
+def proposal_files_in_tmp(tmp_path, monkeypatch):
+    """Never write proposal confirmation files into the repository during tests."""
+    monkeypatch.setenv('ANCOR_PROPOSAL_DIR', str(tmp_path / 'ancor-proposals'))

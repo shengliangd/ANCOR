@@ -73,7 +73,7 @@ ancor web
 
 `ancor web` 默认监听 `127.0.0.1:8765`，提供需求、进度、确认卡、交付产物、对话草稿、记忆和运行状态。草稿随编辑自动保存在当前浏览器，当前 REST API 位于 `/api/web/`。
 
-命令详见 `ancor --help`、`ancor daemon --help` 和 `ancor core --help`。面向机器的 `ancor core` 假定调用方已处理授权和确认，不能替代用户确认。
+命令详见 `ancor --help`、`ancor daemon --help` 和 `ancor core --help`。面向机器的 `ancor core` 采用「先提案、后确认」：请求变更会生成只读确认文件并返回 `confirmation.reference`。向用户展示该文件，用户确认后用 `ancor core change commit <reference>` 提交；提交命令不接受提案内容。
 
 本仓库只初始化当前数据库结构，不提供迁移工具，也不自动升级不支持的历史数据库结构。
 

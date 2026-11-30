@@ -250,6 +250,47 @@
   background: var(--warn-soft);
   border-color: transparent;
 }
+/* Pulled-gray items stay in place (sort order and counts unchanged) and only fade
+   back visually, so the eye can skip them while the list keeps its history. */
+.disclosure-card.is-dimmed {
+  opacity: 0.4;
+  transition: opacity 140ms ease;
+}
+.disclosure-card.is-dimmed:hover,
+.disclosure-card.is-dimmed:focus-within {
+  opacity: 0.85;
+}
+.disclosure-card.is-dimmed .disclosure-title {
+  color: var(--fg-muted);
+}
+.dim-toggle {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.55;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+.disclosure-row:hover .dim-toggle,
+.dim-toggle:focus-visible,
+.dim-toggle.is-dimmed {
+  opacity: 1;
+}
+.dim-toggle:hover {
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+}
+.dim-toggle.is-dimmed {
+  color: var(--fg-secondary);
+  border-color: var(--border-subtle);
+}
 .disclosure-item + .disclosure-item {
   border-top: 1px solid var(--border-subtle);
 }
@@ -304,6 +345,31 @@
 }
 .disclosure-chevron.open {
   transform: rotate(180deg);
+}
+.section-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+  cursor: pointer;
+  user-select: none;
+}
+.section-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg-muted);
+  transition: color 120ms ease;
+}
+.section-toggle:hover .section-label {
+  color: var(--fg-secondary);
+}
+.time-ago {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 .disclosure-body {
   padding: 12px 16px 14px;

@@ -19,7 +19,7 @@ A batch may combine an answer, point changes and question resolution. At most on
 
 Confirmation belongs to the entry point. ANCOR Web displays a proposal card and commits through its explicit confirmation action. The native Codex MCP entry leaves proposals pending for review in Web. Model-generated approval claims are never confirmation.
 
-The machine-facing `ancor core` API assumes its caller already handled authorization and confirmation. It is intended for trusted integration code.
+The machine-facing `ancor core` CLI is proposal-first. A request mutation writes a frozen confirmation file and returns a `confirmation.reference`; `ancor core change commit <reference>` commits only that stored proposal and accepts no title, fields, operations or other content. A changed intent requires a new proposal and a new reference. Trusted integration code may still use the Python API directly.
 
 ## Progressive reads and audit
 

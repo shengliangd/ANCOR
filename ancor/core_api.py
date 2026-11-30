@@ -1,14 +1,13 @@
-"""Platform-neutral, confirmation-free machine API facade for ANCOR.
+"""Platform-neutral machine API facade for ANCOR.
 
 Used by:
-  - ``ancor core`` CLI (machine-facing control plane; assumes caller already confirmed)
+  - ``ancor core`` CLI (machine-facing control plane; mutations are proposal-first)
   - ``ancor mcp`` server (per-role native tool calls for root / goal / judge / interactor)
   - ``ancor web`` (interactive workbench and confirmation cards)
   - Python callers / tests / host adapters
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import time
 from typing import Any
@@ -19,6 +18,7 @@ from .goals import GoalStore
 from .judge import JudgeGate
 from .memory import MemoryStore
 from .notification import COMPLETION_MAX_CHARS, NotificationOutbox
+from .proposals import write_proposal_file
 from .quota_guard import QuotaGuard
 from .store import Store
 from .views import (
@@ -127,15 +127,6 @@ class AncorCore:
         from .responses import record_response_event
         return record_response_event(self.store, row)
 
-    def _default_ref(self, kind: str, *, actor: str, confirmation_ref: str | None = None) -> str:
-        if confirmation_ref and confirmation_ref.strip():
-            return confirmation_ref.strip()
-        return json.dumps({
-            'source': 'ancor_core',
-            'kind': kind,
-            'actor': actor,
-            'at': float(self.clock()),
-        }, sort_keys=True)
 
     def _base_versions(self, request_id: str) -> dict[str, int]:
         req = self.store.get_request(request_id)
@@ -164,6 +155,11 @@ class AncorCore:
             if r['status'] in {'active', 'paused', 'pending'} or r.get('target_status') is not None
         ]
         active_goals = self.goal_store.list_goals(include_terminal=False)
+        pending_coordination_ids = {row['id'] for row in self.store.pending_coordination()}
+        pending_coordination = [
+            request_ref(row) for row in data['requests']
+            if row['id'] in pending_coordination_ids
+        ]
         reviews = awaiting_acceptances(data['requests'], notification_rows)
         notification_source = (
             notification_rows if include_closed_notifications
@@ -178,9 +174,11 @@ class AncorCore:
                 'backend': self.cluster_backend.summary(),
             },
             'awaiting_acceptance': collection(reviews),
+            'pending_coordination': collection(pending_coordination),
             'counts': {
                 'requests': request_counts(data['requests']),
                 'active_goals': len(active_goals),
+                'pending_coordination': len(pending_coordination),
                 'events': event_counts(pending),
                 'notifications': notification_counts(notification_rows),
                 'awaiting_acceptance': len(reviews),
@@ -218,6 +216,7 @@ class AncorCore:
         before_id: int | None = None,
     ) -> dict:
         from .host import goal_summary
+        request_id = self.store.resolve_request_id(request_id)
         request = self.store.get_request(request_id)
         goals = self.goal_store.list_goals(request_id=request_id, include_terminal=True)
         verdicts = self.judge_gate.list_verdicts(request_id)
@@ -261,7 +260,9 @@ class AncorCore:
 
     def request_read(self, request_id: str, *, goal_id: str | None = None) -> dict:
         if goal_id and goal_id != 'root':
+            request_id = self.store.resolve_request_id(request_id)
             return self.goal_store.read_request_for_goal(goal_id, request_id)
+        request_id = self.store.resolve_request_id(request_id)
         req = self.store.get_request(request_id)
         content = self.store.content(request_id)
         grants = self.store.active_grants(request_id)
@@ -283,10 +284,14 @@ class AncorCore:
         actor: str = 'ancor-core',
         source_kind: str = 'core_api',
         entry_point: str | None = None,
+        materialize: bool = False,
+        out_dir: str | Path | None = None,
     ) -> dict:
+        if request_id:
+            request_id = self.store.resolve_request_id(request_id)
         if request_id and base is None:
             base = self._base_versions(request_id)
-        return self.store.propose_change(
+        proposal = self.store.propose_change(
             request_id,
             operations,
             actor=actor,
@@ -294,6 +299,88 @@ class AncorCore:
                     **({'entry_point': entry_point} if entry_point else {})},
             base=base,
         )
+        if materialize:
+            return self._with_confirmation(proposal, out_dir=out_dir)
+        return proposal
+
+    def _resolve_change(self, value: str) -> str:
+        """Resolve a full change ID or its frozen 12-character confirmation reference."""
+        if not isinstance(value, str) or not value.strip():
+            raise KeyError(value)
+        identifier = value.strip()
+        try:
+            self.store.get_change(identifier)
+            return identifier
+        except KeyError:
+            pass
+        try:
+            return self.store.change_by_reference(identifier)
+        except ValueError:
+            raise KeyError(identifier) from None
+
+    def _change_title(self, change: dict) -> str:
+        operations = change.get('operations') or []
+        if operations and isinstance(operations[0], dict) and operations[0].get('op') == 'create':
+            return str(operations[0].get('title') or '')
+        request_id = change.get('request_id')
+        if request_id:
+            try:
+                return str(self.store.get_request(request_id)['title'])
+            except KeyError:
+                pass
+        return ''
+
+    def _with_confirmation(
+        self,
+        change: dict,
+        *,
+        out_dir: str | Path | None = None,
+        write: bool = True,
+    ) -> dict:
+        presentation = self.store.change_presentation_args(change['id'])
+        title = self._change_title(change)
+        if presentation is None:
+            raise ValueError('change has no frozen confirmation presentation')
+        if write:
+            confirmation = write_proposal_file(
+                change, presentation, out_dir=out_dir, title=title)
+        else:
+            confirmation = {'reference': change['id'][:12], 'title': title}
+        return {**change, 'confirmation': confirmation}
+
+    def proposal_view(self, change: dict) -> dict:
+        """Compact proposal payload for agents: no full operations, no prose."""
+        if 'confirmation' not in change:
+            change = self._with_confirmation(change, write=False)
+        operations = change.get('operations') or []
+        kinds = sorted({str(op.get('op')) for op in operations if isinstance(op, dict)})
+        status = 'committed' if change.get('committed_at') else 'awaiting_confirmation'
+        return {
+            'status': status,
+            'change_id': change['id'],
+            'request_id': change.get('request_id'),
+            'short_id': change['id'][:8],
+            'summary': {
+                'title': change.get('confirmation', {}).get('title') or self._change_title(change),
+                'operation_count': len(operations),
+                'kinds': kinds,
+            },
+            'confirmation': change.get('confirmation') or {},
+        }
+
+    def change_materialize(
+        self,
+        reference: str,
+        *,
+        out_dir: str | Path | None = None,
+    ) -> dict:
+        cid = self._resolve_change(reference)
+        change = self.store.get_change(cid)
+        presentation = self.store.change_presentation_args(cid)
+        if presentation is None:
+            raise ValueError('change has no frozen confirmation presentation')
+        return write_proposal_file(
+            change, presentation, out_dir=out_dir, title=self._change_title(change))
 
     def change_commit(
         self,
@@ -302,18 +389,27 @@ class AncorCore:
         actor: str = 'ancor-core',
         confirmation_ref: str | None = None,
     ) -> dict:
-        ref = self._default_ref('change', actor=actor, confirmation_ref=confirmation_ref)
-        res = self.store.commit_change(change_id, ref)
+        cid = self._resolve_change(change_id)
+        try:
+            ref = self.store.change_presentation_reference(cid)
+        except ValueError:
+            # Legacy proposals predate frozen confirmation presentations.
+            ref = cid[:12]
+        provided = (confirmation_ref or '').strip()
+        if provided and provided != ref:
+            raise ValueError('confirmation reference does not match the proposal')
+        res = self.store.commit_change(cid, ref)
         req_id = res.get('request_id')
         if req_id:
             try:
                 res = {**res, 'request': request_detail(self.store.get_request(req_id), include_text=False)}
             except KeyError:
                 pass
-        return res
+        return {**res, 'confirmation_reference': ref, 'short_id': cid[:8]}
 
     def change_get(self, change_id: str) -> dict:
-        return self.store.get_change(change_id)
+        return self.store.get_change(self._resolve_change(change_id))
+
 
     def change_history(
         self,
@@ -323,6 +419,7 @@ class AncorCore:
         limit: int = 50,
         include_notes: bool = False,
     ) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         return self.store.list_changes(request_id, before=before, limit=limit, include_notes=include_notes)
 
     def request_create(
@@ -415,6 +512,7 @@ class AncorCore:
         actor: str = 'ancor-core',
         confirmation_ref: str | None = None,
     ) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         verification = self.store.latest_verification(request_id)
         if verification is None:
             raise ValueError('verification required before acceptance')
@@ -456,6 +554,7 @@ class AncorCore:
 
     def request_advance(self, request_id: str) -> dict:
         # The committed target_status is already the durable execution intent.
+        request_id = self.store.resolve_request_id(request_id)
         request = self.store.get_request(request_id)
         return {'request_id': request_id, 'status': request['status'],
                 'target_status': request.get('target_status'),
@@ -471,7 +570,7 @@ class AncorCore:
         confirmation_ref: str | None = None,
     ) -> dict:
         proposal = self.store.propose_signal(text, actor)
-        ref = self._default_ref('signal', actor=actor, confirmation_ref=confirmation_ref)
+        ref = (confirmation_ref or '').strip() or str(proposal['id'])[:12]
         return self.store.confirm_signal(proposal['id'], ref)
 
     # --- Questions ---
@@ -483,12 +582,16 @@ class AncorCore:
         include_closed: bool = False,
         limit: int = 50,
     ) -> dict:
+        if request_id:
+            request_id = self.store.resolve_request_id(request_id)
         rows = self.store.questions(request_id)
         if not include_closed:
             rows = [r for r in rows if r['state'] == 'open']
         return collection([question_ref(r) for r in rows[:limit]], total=len(rows))
 
     def question_get(self, question_id: str, *, request_id: str | None = None) -> dict:
+        if request_id:
+            request_id = self.store.resolve_request_id(request_id)
         for row in self.store.questions(request_id):
             if row['id'] == question_id:
                 return row
@@ -504,6 +607,7 @@ class AncorCore:
         point_ids: list[str] | None = None,
         actor: str = 'root',
     ) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         return self.store.create_question(
             request_id,
             identifier=question_id,
@@ -622,6 +726,8 @@ class AncorCore:
         status: str | None = None,
         include_terminal: bool = False,
     ) -> dict:
+        if request_id:
+            request_id = self.store.resolve_request_id(request_id)
         goals = self.goal_store.list_goals(
             request_id=request_id,
             parent_goal_id=parent_goal_id,
@@ -789,6 +895,7 @@ class AncorCore:
         artifacts: list[dict],
         eval_evidence: str | None = None,
     ) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         packet = self.judge_gate.build_judge_packet(
             request_id,
             summary=summary,
@@ -818,6 +925,7 @@ class AncorCore:
         actor: str = 'ancor-judge',
         runtime: list[dict] | None = None,
     ) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         return self.judge_gate.apply_verdict(
             request_id,
             delivery_event_id=delivery_event_id,
@@ -842,22 +950,60 @@ class AncorCore:
         open_only: bool = False,
         limit: int = 50,
     ) -> dict:
+        if request_id:
+            request_id = self.store.resolve_request_id(request_id)
         rows = self._notifications()
+        real_open_ids = {
+            row['id'] for row in rows
+            if row.get('kind') == 'completion' and row.get('closed_at') is None
+        }
+        # Completion notices are optional transport records.  A request can be
+        # awaiting acceptance even when no completion row was enqueued, so the
+        # read surface derives an actionable completion entry from request state.
+        derived = [
+            {
+                'id': item['notice_id'],
+                'kind': 'completion',
+                'state': 'awaiting_acceptance',
+                'derived': True,
+                'request_id': item['id'],
+                'request_title': item['title'],
+                'message_preview': item.get('result_preview'),
+                'queued_at': item.get('completed_at'),
+                'verification_id': item.get('verification_id'),
+                'notice_present': False,
+                'accept_via': item.get('accept_via'),
+                'request_changes_via': item.get('request_changes_via'),
+                'read_via': item.get('read_via'),
+            }
+            for item in awaiting_acceptances(self.store.list_requests_raw(), rows)
+            if item['notice_id'] not in real_open_ids
+        ]
+        derived_ids = {item['id'] for item in derived}
+        rows = [row for row in rows if row['id'] not in derived_ids]
+        combined: list[dict[str, Any]] = [*derived, *rows]
         if notification_id:
-            rows = [r for r in rows if r['id'] == notification_id]
-            if not rows:
+            combined = [row for row in combined if row['id'] == notification_id]
+            if not combined:
                 raise KeyError(notification_id)
         if state:
-            rows = [r for r in rows if r['state'] == state]
+            combined = [row for row in combined if row['state'] == state]
         if request_id:
-            rows = [r for r in rows if r.get('request_id') == request_id]
+            combined = [row for row in combined if row.get('request_id') == request_id]
         if open_only:
-            rows = [r for r in rows if is_open_question(r)]
-        total = len(rows)
-        rows = rows[-limit:]
+            combined = [row for row in combined if not row.get('derived') and is_open_question(row)]
+        total = len(combined)
+        if notification_id:
+            page = combined
+        else:
+            derived_page = [row for row in combined if row.get('derived')][:limit]
+            real_page = [row for row in combined if not row.get('derived')]
+            real_page = real_page[-max(0, limit - len(derived_page)):]
+            page = [*derived_page, *real_page]
         items = (
-            [notification_detail(r) for r in rows] if notification_id
-            else [notification_summary(r) for r in rows]
+            [row if row.get('derived') else notification_detail(row) for row in page]
+            if notification_id
+            else [row if row.get('derived') else notification_summary(row) for row in page]
         )
         return {'notifications': collection(items, total=total)}
 
@@ -903,14 +1049,13 @@ class AncorCore:
         if replies and replies[-1]['body'] == answer:
             ref = self.store.get_change(replies[-1]['change_id'])['confirmation_reference']
         else:
-            ref = self._default_ref('response', actor=actor, confirmation_ref=confirmation_ref)
             proposal = self.change_propose(
                 request_id=question['request_id'],
                 operations=[{'op': 'reply', 'question_id': question['id'],
                              'revision': question['revision'], 'body': answer}],
                 input_text=answer, actor=actor,
             )
-            self.change_commit(proposal['id'], actor=actor, confirmation_ref=ref)
+            ref = self.change_commit(proposal['id'], actor=actor)['confirmation_reference']
         # The notification owner projects this reply with its own destination.
         # A reply must not create an outbox row with another entry's target.
         if existing is None:

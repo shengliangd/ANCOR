@@ -133,6 +133,7 @@ class AncorDaemon:
             retry_base=15,
             command=self._root_command,
             output_path=self.config.runtime_dir / 'ancor-root.log',
+            on_failure=self._on_root_failure,
         )
 
     def _stat_config_mtime(self) -> int | None:
@@ -222,7 +223,11 @@ class AncorDaemon:
             mcp_auto_approve=True,
         )
         cmd, env, files = route.backend.build_command(spec)
-        return ProcessLaunch(cmd, env, files)
+        return ProcessLaunch(cmd, env, files, backend_name=route.backend.name)
+
+    def _on_root_failure(self, launch: ProcessLaunch, returncode: int) -> None:
+        if launch.backend_name:
+            self.router.mark_backend_cooldown(launch.backend_name)
 
     async def _launch_judge_process(self, packet: dict) -> int:
         prompt = (

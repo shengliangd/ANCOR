@@ -1,4 +1,4 @@
-"""Machine-facing ``ancor core`` CLI subcommands (JSON in/out, no interactive confirmation)."""
+"""Machine-facing ``ancor core`` CLI subcommands (JSON in/out, proposal-first mutations)."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ from typing import Any
 from ..config import load_config
 from ..core_api import AncorCore
 from ..goals import AttenuationError, QuotaExceededError
+from ..proposals import clean_proposal_files
 
 
 def _read_json_arg(raw: str | None) -> dict[str, Any]:
@@ -45,10 +46,12 @@ def _emit_error(exc: Exception) -> int:
 def register_core_parser(subparsers) -> None:
     p = subparsers.add_parser(
         'core',
-        help='Machine-facing control interface (JSON in/out, assumes caller already confirmed)',
+        help='Machine-facing control interface (JSON in/out, mutations are proposal-first)',
     )
-    p.add_argument('--actor', default='ancor-core', help='Audit actor label')
+    p.add_argument('--actor', default='ancor-agent', help='Audit actor label')
     p.add_argument('--confirmation-ref', default=None, help='Optional upstream confirmation reference')
+    p.add_argument('--proposal-dir', default=None,
+                   help='Directory for proposal confirmation files (default: ./.ancor/proposals)')
     sub = p.add_subparsers(dest='core_domain', required=True)
 
     # overview
@@ -66,11 +69,38 @@ def register_core_parser(subparsers) -> None:
     r_get.add_argument('--include-content', action='store_true')
     r_get.add_argument('--include-history', action='store_true')
 
+    r_show = req_sub.add_parser('show', help='Alias for request get')
+    r_show.add_argument('request_id')
+    r_show.add_argument('--include-content', action='store_true')
+    r_show.add_argument('--include-history', action='store_true')
+
     r_read = req_sub.add_parser('read')
     r_read.add_argument('request_id')
     r_read.add_argument('--goal-id', default=None)
 
-    r_create = req_sub.add_parser('create')
+    r_create = req_sub.add_parser(
+        'create',
+        help='Propose a new request; nothing is committed until the confirmation reference is committed',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            'JSON shape (canonical):\n'
+            '  {"title": "Short result",\n'
+            '   "fields": {"outcome": ["..."], "constraint": ["..."],\n'
+            '              "advice": ["..."], "context": ["..."]},\n'
+            '   "input": "the user\'s exact request text"}\n'
+            '\n'
+            'Flat top-level field lists are also accepted:\n'
+            '  {"title": "Short result", "outcome": ["..."]}\n'
+            '\n'
+            'Examples:\n'
+            '  ancor core request create --title "Sync report" --outcome "CSV ready"\n'
+            '  ancor core request create --json \'{"title":"Sync report","fields":{"outcome":["CSV ready"]}}\'\n'
+            '\n'
+            'The command writes a confirmation file and returns its path and confirmation reference.\n'
+            'Commit only that proposal after the user confirms:\n'
+            '  ancor core change commit <reference>'
+        ),
+    )
     r_create.add_argument('--json', dest='json_payload', default=None)
     r_create.add_argument('--title', default=None)
     r_create.add_argument('--outcome', action='append', default=[])
@@ -78,19 +108,33 @@ def register_core_parser(subparsers) -> None:
     r_create.add_argument('--advice', action='append', default=[])
     r_create.add_argument('--context', action='append', default=[])
 
-    r_rev = req_sub.add_parser('revise')
+    r_rev = req_sub.add_parser(
+        'revise',
+        help='Propose a request revision; nothing is committed until confirmed',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            'JSON shape:\n'
+            '  {"request_id": "...", "input": "exact user change request",\n'
+            '   "operations": [{"op": "append", "field": "outcome", "body": "..."}],\n'
+            '   "base": {"generation": 1, "title_version": 1, "control_version": 1}}\n'
+            '\n'
+            'Examples:\n'
+            '  ancor core request revise <id> --json \'{"input":"add","operations":[{"op":"append","field":"context","body":"..."}]}\'\n'
+            '  ancor core change commit <reference>'
+        ),
+    )
     r_rev.add_argument('request_id')
     r_rev.add_argument('--json', dest='json_payload', default=None)
 
     for act in ('pause', 'resume', 'cancel'):
-        rp = req_sub.add_parser(act)
+        rp = req_sub.add_parser(act, help=f'Propose {act}; nothing is committed until confirmed')
         rp.add_argument('request_id')
         rp.add_argument('--reason', default=act)
 
-    r_acc = req_sub.add_parser('accept')
+    r_acc = req_sub.add_parser('accept', help='Propose acceptance; nothing is committed until confirmed')
     r_acc.add_argument('request_id')
 
-    r_chg = req_sub.add_parser('request-changes')
+    r_chg = req_sub.add_parser('request-changes', help='Propose changes; nothing is committed until confirmed')
     r_chg.add_argument('request_id')
     r_chg.add_argument('--feedback', required=True)
 
@@ -100,10 +144,28 @@ def register_core_parser(subparsers) -> None:
     # change (two-phase primitives)
     chg = sub.add_parser('change', help='Two-phase change primitives (propose / commit / get / history)')
     chg_sub = chg.add_subparsers(dest='core_action', required=True)
-    c_prop = chg_sub.add_parser('propose')
+    c_prop = chg_sub.add_parser(
+        'propose',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            'JSON shape:\n'
+            '  {"input": "exact user intent",\n'
+            '   "request_id": "..." (omit for create),\n'
+            '   "operations": [{"op": "create", "title": "...", "fields": {"outcome": ["..."]}}],\n'
+            '   "base": {"generation": 1, "title_version": 1, "control_version": 1}}\n'
+            '\n'
+            'Examples:\n'
+            '  ancor core change propose --json \'{"input":"create","operations":[{"op":"create","title":"T","fields":{"outcome":["O"]}}]}\'\n'
+            '  ancor core change commit <reference>'
+        ),
+    )
     c_prop.add_argument('--json', dest='json_payload', default=None)
-    c_com = chg_sub.add_parser('commit')
-    c_com.add_argument('change_id')
+    c_com = chg_sub.add_parser('commit', help='Commit one frozen proposal by its confirmation reference')
+    c_com.add_argument('reference')
+    c_file = chg_sub.add_parser('file', help='Regenerate and print the confirmation file for one proposal')
+    c_file.add_argument('reference')
+    c_clean = chg_sub.add_parser('clean', help='Remove old proposal confirmation files')
+    c_clean.add_argument('--older-than-days', type=int, default=30)
     c_get = chg_sub.add_parser('get')
     c_get.add_argument('change_id')
     c_hist = chg_sub.add_parser('history')
@@ -189,7 +251,8 @@ def register_core_parser(subparsers) -> None:
     q_get.add_argument('question_id')
     q_create = q_sub.add_parser('create')
     q_create.add_argument('--json', dest='json_payload', default=None)
-    q_ans = q_sub.add_parser('answer')
+    q_ans = q_sub.add_parser(
+        'answer', help='Direct trusted answer; agents should propose a reply change instead')
     q_ans.add_argument('question_id')
     q_ans.add_argument('--body', required=True)
     q_wd = q_sub.add_parser('withdraw')
@@ -229,7 +292,10 @@ def register_core_parser(subparsers) -> None:
     nf_list = nf_sub.add_parser('list')
     nf_list.add_argument('--request-id', default=None)
     nf_list.add_argument('--open-only', action='store_true')
-    nf_resp = nf_sub.add_parser('respond')
+    nf_get = nf_sub.add_parser('get')
+    nf_get.add_argument('notification_id')
+    nf_resp = nf_sub.add_parser(
+        'respond', help='Direct trusted notification answer; agents should propose a reply change instead')
     nf_resp.add_argument('notification_id')
     nf_resp.add_argument('--answer', required=True)
 
@@ -293,10 +359,15 @@ def handle_core(args: argparse.Namespace) -> int:
             return _emit(core.visualize(request_id=args.request_id, output_path=args.output_path))
 
         action = args.core_action
+        proposal_dir = getattr(args, 'proposal_dir', None)
+
+        def emit_proposal(proposal):
+            return _emit(core.proposal_view(proposal))
+
         if domain == 'request':
             if action == 'list':
                 return _emit(core.request_list(include_closed=args.include_closed))
-            if action == 'get':
+            if action in {'get', 'show'}:
                 return _emit(core.request_get(
                     args.request_id,
                     include_content=args.include_content,
@@ -311,57 +382,100 @@ def handle_core(args: argparse.Namespace) -> int:
                 if fields is None:
                     fields = {}
                     for k in ('outcome', 'constraint', 'advice', 'context'):
-                        vals = getattr(args, k)
+                        vals = payload.get(k)
+                        if vals is None:
+                            vals = getattr(args, k)
+                        if isinstance(vals, str):
+                            vals = [vals]
                         if vals:
                             fields[k] = list(vals)
                 if not title or not fields:
-                    raise ValueError('request create requires title and fields (via --json or flags)')
-                return _emit(core.request_create(
-                    title=title,
-                    fields=fields,
-                    input_text=payload.get('input'),
+                    raise ValueError(
+                        'request create requires title and fields; '
+                        'example: {"title":"...","fields":{"outcome":["..."]},"input":"..."} '
+                        '(flat outcome/constraint/advice/context lists are accepted too)')
+                proposal = core.change_propose(
+                    operations=[{'op': 'create', 'title': title, 'fields': fields}],
+                    input_text=payload.get('input') or title,
                     actor=actor,
-                    confirmation_ref=cref,
-                ))
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
             if action == 'revise':
                 payload = _read_json_arg(args.json_payload)
-                return _emit(core.request_revise(
-                    args.request_id,
+                proposal = core.change_propose(
+                    request_id=args.request_id,
                     operations=payload['operations'],
                     input_text=payload.get('input', 'revise'),
                     base=payload.get('base'),
                     actor=actor,
-                    confirmation_ref=cref,
-                ))
-            if action == 'pause':
-                return _emit(core.request_pause(args.request_id, reason=args.reason, actor=actor, confirmation_ref=cref))
-            if action == 'resume':
-                return _emit(core.request_resume(args.request_id, reason=args.reason, actor=actor, confirmation_ref=cref))
-            if action == 'cancel':
-                return _emit(core.request_cancel(args.request_id, reason=args.reason, actor=actor, confirmation_ref=cref))
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
+            if action in {'pause', 'resume', 'cancel'}:
+                proposal = core.change_propose(
+                    request_id=args.request_id,
+                    operations=[{'op': action, 'reason': args.reason}],
+                    input_text=args.reason,
+                    actor=actor,
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
             if action == 'accept':
-                return _emit(core.request_accept(args.request_id, actor=actor, confirmation_ref=cref))
+                request_id = core.store.resolve_request_id(args.request_id)
+                verification = core.store.latest_verification(request_id)
+                if verification is None:
+                    raise ValueError('verification required before acceptance')
+                proposal = core.change_propose(
+                    request_id=request_id,
+                    operations=[{'op': 'accept', 'verification_id': verification['id']}],
+                    input_text='accept',
+                    actor=actor,
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
             if action == 'request-changes':
-                return _emit(core.request_changes(args.request_id, feedback=args.feedback, actor=actor, confirmation_ref=cref))
+                proposal = core.change_propose(
+                    request_id=args.request_id,
+                    operations=[{'op': 'request_changes', 'feedback': args.feedback}],
+                    input_text=args.feedback,
+                    actor=actor,
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
             if action == 'advance':
                 return _emit(core.request_advance(args.request_id))
 
         if domain == 'change':
             if action == 'propose':
                 payload = _read_json_arg(args.json_payload)
-                return _emit(core.change_propose(
+                proposal = core.change_propose(
                     request_id=payload.get('request_id'),
                     operations=payload['operations'],
                     input_text=payload['input'],
                     base=payload.get('base'),
                     actor=actor,
-                ))
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
             if action == 'commit':
-                return _emit(core.change_commit(args.change_id, actor=actor, confirmation_ref=cref))
+                return _emit(core.change_commit(args.reference, actor=actor, confirmation_ref=cref))
+            if action == 'file':
+                return _emit(core.change_materialize(args.reference, out_dir=proposal_dir))
+            if action == 'clean':
+                return _emit(clean_proposal_files(
+                    older_than_days=args.older_than_days, out_dir=proposal_dir))
             if action == 'get':
                 return _emit(core.change_get(args.change_id))
             if action == 'history':
                 return _emit(core.change_history(args.request_id, limit=args.limit))
+
 
         if domain == 'goal':
             if action == 'list':
@@ -486,6 +600,10 @@ def handle_core(args: argparse.Namespace) -> int:
         if domain == 'notification':
             if action == 'list':
                 return _emit(core.notification_list(request_id=args.request_id, open_only=args.open_only))
+            if action == 'get':
+                result = core.notification_list(notification_id=args.notification_id)
+                items = result['notifications']['items']
+                return _emit(items[0] if items else {})
             if action == 'respond':
                 return _emit(core.notification_respond(
                     args.notification_id, answer=args.answer, actor=actor, confirmation_ref=cref))

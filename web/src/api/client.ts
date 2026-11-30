@@ -41,6 +41,12 @@ export const api = {
 
   inbox: () => reqJSON<InboxPayload>('/inbox'),
 
+  setInboxDimmed: (key: string, dimmed: boolean) =>
+    reqJSON<{ items: Record<string, number> }>('/inbox/dimmed', {
+      method: 'POST',
+      body: JSON.stringify({ key, dimmed }),
+    }),
+
   listRequests: (includeClosed = true) =>
     reqJSON<{ items: RequestSummary[]; count: number }>(
       `/requests?include_closed=${includeClosed ? 'true' : 'false'}`

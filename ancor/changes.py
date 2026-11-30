@@ -76,12 +76,38 @@ class Changes:
         return [dict(row) for row in db.execute(query + ' ORDER BY position, point_id, revision', (rid,))]
 
     def content(self, rid, *, history=False):
+        rid = self.resolve_request_id(rid)
         with self._readonly() as db:
             req = self._get(db, 'requests', rid)
             points = self._points(db, rid, history)
             return {'mode': req['content_mode'], 'generation': req['generation'],
                     'fields': {f: [p for p in points if p['field'] == f] for f in FIELDS},
                     **({'legacy_brief': req['brief']} if req['content_mode'] == 'legacy' else {})}
+
+    def resolve_request_id(self, identifier):
+        """Resolve a full request ID or a unique prefix (at least 8 characters)."""
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise KeyError(identifier)
+        value = identifier.strip()
+        with self._readonly() as db:
+            row = db.execute('SELECT id FROM requests WHERE id=?', (value,)).fetchone()
+            if row is not None:
+                return row['id']
+            if len(value) < 8:
+                raise KeyError(value)
+            pattern = value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+            rows = db.execute(
+                "SELECT id,title FROM requests WHERE id LIKE ? ESCAPE '\\' ORDER BY id LIMIT 3",
+                (pattern,),
+            ).fetchall()
+        if not rows:
+            raise KeyError(value)
+        if len(rows) > 1:
+            candidates = ', '.join(
+                f"{row['id'][:12]} ({str(row['title'])[:40]})" for row in rows)
+            raise ValueError(
+                f'ambiguous request id prefix {value!r}; matches: {candidates}')
+        return rows[0]['id']
 
     def _change(self, db, cid):
         row = self._get(db, 'changes', cid)
@@ -93,6 +119,14 @@ class Changes:
         with self._readonly() as db:
             row = db.execute('SELECT args FROM change_presentations WHERE change_id=?', (cid,)).fetchone()
             return json.loads(row['args']) if row else None
+
+    def change_presentation_reference(self, cid):
+        """Return the frozen 12-character confirmation reference for one change."""
+        with self._readonly() as db:
+            row = db.execute('SELECT reference FROM change_presentations WHERE change_id=?', (cid,)).fetchone()
+            if row is None:
+                raise ValueError('change has no confirmation presentation')
+            return row['reference']
 
     def change_by_reference(self, reference):
         with self._readonly() as db:
@@ -485,7 +519,11 @@ class Changes:
                 reply = question['replies'][-1]
                 change = self.get_change(reply['change_id'])
                 if change.get('committed_at'):
-                    box.respond(question['id'], reply['body'], change['confirmation_reference'])
+                    try:
+                        box.respond(question['id'], reply['body'], change['confirmation_reference'])
+                    except ValueError as exc:
+                        if 'question is closed' not in str(exc):
+                            raise
                     row = box.get(question['id'])
             if question['state'] != 'open' and row.get('answer') is None and not row.get('closed_at'):
                 box.close_question(question['id'], closed_by='request_store',

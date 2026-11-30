@@ -23,13 +23,14 @@ def _run_cli(argv: list[str], capsys) -> tuple[int, dict]:
     return rc, json.loads(out)
 
 
-def test_ancor_core_cli_confirmation_free_lifecycle(tmp_path, capsys):
+def test_ancor_core_cli_proposal_then_commit_lifecycle(tmp_path, capsys):
     db = str(tmp_path / 'requests.db')
+    proposals = str(tmp_path / 'proposals')
 
-    # 1. Create request directly (no clarify confirmation needed)
-    rc, created = _run_cli(
+    # 1. Create proposal, then commit the frozen proposal by its 确认单.
+    rc, proposal = _run_cli(
         [
-            '--db', db, 'core', 'request', 'create',
+            '--db', db, 'core', '--proposal-dir', proposals, 'request', 'create',
             '--title', 'Build pipeline',
             '--outcome', 'Clean CSVs and produce report',
             '--constraint', 'Do not modify raw files',
@@ -37,13 +38,24 @@ def test_ancor_core_cli_confirmation_free_lifecycle(tmp_path, capsys):
         capsys,
     )
     assert rc == 0
-    req_id = created['request']['id']
-    assert created['request']['status'] == 'active'
+    assert proposal['status'] == 'awaiting_confirmation'
+    assert Path(proposal['confirmation']['path']).is_file()
+    rc, committed = _run_cli(
+        ['--db', db, 'core', 'change', 'commit', proposal['confirmation']['reference']],
+        capsys,
+    )
+    assert rc == 0
+    req_id = committed['request']['id']
+    assert committed['request']['status'] == 'active'
+    assert committed['confirmation_reference'] == proposal['confirmation']['reference']
 
-    # 2. Overview & request get
+    # 2. Overview & request get (full and short IDs)
     rc, ov = _run_cli(['--db', db, 'core', 'overview'], capsys)
     assert rc == 0
     assert ov['requests']['count'] == 1
+    rc, shown = _run_cli(['--db', db, 'core', 'request', 'show', req_id[:8]], capsys)
+    assert rc == 0
+    assert shown['request']['id'] == req_id
 
     # 3. Spawn goal & report result via CLI
     goal_spec = json.dumps({
@@ -80,11 +92,20 @@ def test_ancor_core_cli_confirmation_free_lifecycle(tmp_path, capsys):
     assert rc == 0
     assert ans['request']['id'] == req_id
 
-    # 5. Pause & resume
-    rc, paused = _run_cli(['--db', db, 'core', 'request', 'pause', req_id, '--reason', 'maintenance'], capsys)
+    # 5. Pause is a proposal too; commit the frozen proposal.
+    rc, pause_proposal = _run_cli(
+        ['--db', db, 'core', '--proposal-dir', proposals,
+         'request', 'pause', req_id, '--reason', 'maintenance'],
+        capsys,
+    )
+    assert rc == 0
+    assert pause_proposal['status'] == 'awaiting_confirmation'
+    rc, paused = _run_cli(
+        ['--db', db, 'core', 'change', 'commit', pause_proposal['confirmation']['reference']],
+        capsys,
+    )
     assert rc == 0
     assert paused['request']['target_status'] == 'paused'
-
 
 def test_mcp_server_role_isolation_and_execution(tmp_path):
     cfg = load_config(store_path_override=tmp_path / 'requests.db')

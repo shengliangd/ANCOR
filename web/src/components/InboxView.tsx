@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { HandledInboxItem, InboxPayload, RequestSummary } from '../types';
+import type { HandledInboxItem, InboxPayload, QuestionItem, RequestSummary } from '../types';
+import { formatAbsolute, formatRelative, toMillis } from '../time';
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
 import { AcceptanceButton } from './AcceptanceButton';
@@ -8,6 +9,53 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { Artifacts } from './Artifacts';
 import { useDraft } from '../useDraft';
 import { DraftStatus } from './DraftStatus';
+
+type PendingEntry =
+  | { kind: 'question'; ts: number | null; question: QuestionItem }
+  | { kind: 'notification'; ts: number | null; notification: InboxPayload['notifications'][number] }
+  | { kind: 'acceptance'; ts: number | null; acceptance: InboxPayload['acceptances'][number] };
+
+function useNow(intervalMs = 30_000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
+
+function TimeAgo({ ts, now }: { ts: number | null; now: number }) {
+  if (ts == null || !Number.isFinite(ts) || ts <= 0) return null;
+  return (
+    <time className="time-ago" dateTime={new Date(ts).toISOString()} title={formatAbsolute(ts)}>
+      {formatRelative(ts, now)}
+    </time>
+  );
+}
+
+function dimKeyOf(item: PendingEntry): string {
+  if (item.kind === 'question') return `q:${item.question.id}`;
+  if (item.kind === 'notification') return `n:${item.notification.id}`;
+  return `acc:${item.acceptance.request.id}:${item.acceptance.request.generation}`;
+}
+
+function DimToggle({ dimmed, onToggle }: { dimmed: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      className={`dim-toggle ${dimmed ? 'is-dimmed' : ''}`}
+      aria-pressed={dimmed}
+      title={dimmed ? '恢复为正常显示' : '拉灰：暂时不关注（不影响排序与数量）'}
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggle();
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      {dimmed ? '恢复' : '拉灰'}
+    </button>
+  );
+}
 
 interface Props {
   inbox: InboxPayload | null;
@@ -90,7 +138,68 @@ export function InboxView({
   >(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [handledOpen, setHandledOpen] = useState(false);
   const [serverHandled, setServerHandled] = useState<HandledInboxItem[]>([]);
+  const now = useNow();
+  const serverDimmedJson = useMemo(() => JSON.stringify(inbox?.dimmed || {}), [inbox]);
+  const [dimmedMap, setDimmedMap] = useState<Record<string, number>>(() => inbox?.dimmed || {});
+  const pendingDimRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (pendingDimRef.current.size > 0) return;
+    setDimmedMap(JSON.parse(serverDimmedJson) as Record<string, number>);
+  }, [serverDimmedJson]);
+
+  // One-time migration from the earlier browser-local version of this toggle.
+  useEffect(() => {
+    let keys: string[] = [];
+    try {
+      const raw = localStorage.getItem('ancor.dimmedInbox.v1');
+      if (!raw) return;
+      localStorage.removeItem('ancor.dimmedInbox.v1');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        keys = Object.keys(parsed).filter(
+          (key) => parsed[key] && (key.startsWith('q:') || key.startsWith('n:') || key.startsWith('acc:'))
+        );
+      }
+    } catch {
+      return;
+    }
+    for (const key of keys) api.setInboxDimmed(key, true).catch(() => undefined);
+  }, []);
+
+  async function toggleDimmed(key: string) {
+    const nextDimmed = dimmedMap[key] === undefined;
+    setDimmedMap((prev) => {
+      const next = { ...prev };
+      if (nextDimmed) next[key] = Date.now();
+      else delete next[key];
+      return next;
+    });
+    pendingDimRef.current.add(key);
+    try {
+      const res = await api.setInboxDimmed(key, nextDimmed);
+      setDimmedMap((prev) => {
+        const merged = { ...res.items };
+        for (const pending of pendingDimRef.current) {
+          if (prev[pending] !== undefined) merged[pending] = prev[pending];
+          else delete merged[pending];
+        }
+        return merged;
+      });
+    } catch (err: any) {
+      setDimmedMap((prev) => {
+        const next = { ...prev };
+        if (nextDimmed) delete next[key];
+        else next[key] = Date.now();
+        return next;
+      });
+      onToast(`拉灰状态保存失败：${err?.message || err}`);
+    } finally {
+      pendingDimRef.current.delete(key);
+    }
+  }
 
   // Hydrate historical handled actions (request_changes, accept, resolved questions) from backend change history
   const reqIdsKey = useMemo(() => requests.slice(0, 12).map((r) => `${r.id}:${r.generation}:${r.status}`).join(','), [requests]);
@@ -169,6 +278,16 @@ export function InboxView({
   const acceptances = inbox?.acceptances || [];
   const notifications = inbox?.notifications || [];
   const total = proposals.length + questions.length + acceptances.length + notifications.length;
+  const pendingItems: PendingEntry[] = [
+    ...questions.map((q) => ({ kind: 'question' as const, ts: toMillis(q.created_at), question: q })),
+    ...notifications.map((n) => ({ kind: 'notification' as const, ts: toMillis(n.queued_at), notification: n })),
+    ...acceptances.map((a) => ({
+      kind: 'acceptance' as const,
+      ts: toMillis(a.latest_verdict?.created_at),
+      acceptance: a,
+    })),
+  ].sort((a, b) => (b.ts ?? -Infinity) - (a.ts ?? -Infinity));
+  const dimmedCount = pendingItems.reduce((count, item) => count + (dimmedMap[dimKeyOf(item)] ? 1 : 0), 0);
   const activeCount = requests.filter((r) => r.status === 'active' || r.status === 'pending').length;
   const pausedCount = requests.filter((r) => r.status === 'paused').length;
   const emptyTitle = activeCount > 0 ? '当前无需你处理'
@@ -396,108 +515,210 @@ export function InboxView({
           </section>
         )}
 
-        {(questions.length > 0 || notifications.length > 0) && (
+        {pendingItems.length > 0 && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <h2 style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--fg-muted)', margin: 0 }}>需要你澄清</h2>
-            {questions.map((q) => {
-              const open = isExpanded(q.id);
-              const isChatting = activeChatContext?.questionId === q.id;
-              return (
-                <div key={q.id} className={`card disclosure-card ${isChatting ? 'chat-focus-ring' : ''}`}>
-                  <div
-                    className="disclosure-row"
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={open}
-                    onClick={() => toggleExpand(q.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        toggleExpand(q.id);
-                      }
-                    }}
-                  >
-                    <div className="disclosure-summary">
-                      <span className="badge badge-warn">待澄清</span>
-                      {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px' }}>对话中</span>}
-                      <span className="disclosure-title">{q.request_title || '需求澄清'}</span>
+            <h2 style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--fg-muted)', margin: 0 }}>
+              待办事项（{pendingItems.length}）
+              {dimmedCount > 0 && (
+                <span style={{ fontWeight: 400, marginLeft: 6 }}>· 已拉灰 {dimmedCount}</span>
+              )}
+            </h2>
+            {pendingItems.map((item) => {
+              if (item.kind === 'question') {
+                const q = item.question;
+                const open = isExpanded(q.id);
+                const isChatting = activeChatContext?.questionId === q.id;
+                const dimKey = dimKeyOf(item);
+                const dimmed = Boolean(dimmedMap[dimKey]);
+                return (
+                  <div key={`q:${q.id}`} className={`card disclosure-card ${dimmed ? 'is-dimmed' : ''} ${isChatting ? 'chat-focus-ring' : ''}`}>
+                    <div
+                      className="disclosure-row"
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={open}
+                      onClick={() => toggleExpand(q.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleExpand(q.id);
+                        }
+                      }}
+                    >
+                      <div className="disclosure-summary">
+                        <span className="badge badge-warn">待处理</span>
+                        {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px' }}>对话中</span>}
+                        <span className="disclosure-title">{q.request_title || '需求澄清'}</span>
+                      </div>
+                      <div className="disclosure-right">
+                        <DimToggle dimmed={dimmed} onToggle={() => toggleDimmed(dimKey)} />
+                        <TimeAgo ts={item.ts} now={now} />
+                        <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
+                      </div>
                     </div>
-                    <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
-                  </div>
 
-                  {open && (
-                    <div className="disclosure-body">
-                      <p className="progress-text" style={{ margin: 0, fontSize: 14, lineHeight: 1.65, color: 'var(--fg-primary)' }}>
-                        {q.body}
-                      </p>
-                      {quickReplyId === q.id ? (
-                        <div style={{ background: 'var(--bg-elevated)', borderRadius: 11, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          <input
-                            className="input"
-                            style={{ background: 'var(--bg-surface)' }}
-                            placeholder="输入简短答复…"
-                            value={quickReplyText}
-                            onChange={(e) => setQuickReplyText(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                                requestQuickQuestionConfirm(q.request_id, q.id, q.revision, q.body, q.request_title);
-                              }
-                            }}
-                          />
-                          <DraftStatus active={!!quickReplyText} saved={replyDraft.saved} />
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setQuickReplyId(null)}>
-                              取消
-                            </button>
+                    {open && (
+                      <div className="disclosure-body">
+                        <p className="progress-text" style={{ margin: 0, fontSize: 14, lineHeight: 1.65, color: 'var(--fg-primary)' }}>
+                          {q.body}
+                        </p>
+                        {quickReplyId === q.id ? (
+                          <div style={{ background: 'var(--bg-elevated)', borderRadius: 11, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <input
+                              className="input"
+                              style={{ background: 'var(--bg-surface)' }}
+                              placeholder="输入简短答复…"
+                              value={quickReplyText}
+                              onChange={(e) => setQuickReplyText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                  requestQuickQuestionConfirm(q.request_id, q.id, q.revision, q.body, q.request_title);
+                                }
+                              }}
+                            />
+                            <DraftStatus active={!!quickReplyText} saved={replyDraft.saved} />
+                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setQuickReplyId(null)}>
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-human"
+                                disabled={busyId === q.id || !quickReplyText.trim()}
+                                onClick={() => requestQuickQuestionConfirm(q.request_id, q.id, q.revision, q.body, q.request_title)}
+                              >
+                                提交并解决
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                style={{ color: 'var(--fg-muted)' }}
+                                onClick={() => setQuickReplyId(q.id)}
+                              >
+                                直接简短回复
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                style={{ color: 'var(--fg-muted)' }}
+                                onClick={() => onOpenRequest(q.request_id)}
+                              >
+                                查看需求
+                              </button>
+                            </div>
                             <button
                               type="button"
                               className="btn btn-sm btn-human"
-                              disabled={busyId === q.id || !quickReplyText.trim()}
-                              onClick={() => requestQuickQuestionConfirm(q.request_id, q.id, q.revision, q.body, q.request_title)}
+                              onClick={() => onDiscussQuestion(q.request_id, q.id, q.request_title || '需求澄清', q.body)}
                             >
-                              提交并解决
+                              {Icons.spark} 和 AI 讨论并回复
                             </button>
                           </div>
-                        </div>
-                      ) : (
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              style={{ color: 'var(--fg-muted)' }}
-                              onClick={() => setQuickReplyId(q.id)}
-                            >
-                              直接简短回复
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              style={{ color: 'var(--fg-muted)' }}
-                              onClick={() => onOpenRequest(q.request_id)}
-                            >
-                              查看需求
-                            </button>
-                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (item.kind === 'acceptance') {
+                const { request, latest_verdict, artifacts } = item.acceptance;
+                const open = isExpanded(`acc:${request.id}`);
+                const isChatting = activeChatContext?.requestId === request.id && activeChatContext?.kind === 'request_changes';
+                const shownArtifacts = latestAcceptanceArtifacts(artifacts, latest_verdict);
+                const dimKey = dimKeyOf(item);
+                const dimmed = Boolean(dimmedMap[dimKey]);
+                return (
+                  <div key={`acc:${request.id}`} className={`card disclosure-card ${dimmed ? 'is-dimmed' : ''} ${isChatting ? 'chat-focus-ring' : ''}`}>
+                    <div
+                      className="disclosure-row"
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={open}
+                      onClick={() => toggleExpand(`acc:${request.id}`)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleExpand(`acc:${request.id}`);
+                        }
+                      }}
+                    >
+                      <div className="disclosure-summary">
+                        <span className="badge badge-review" style={{ flexShrink: 0 }}>待验收</span>
+                        {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px', flexShrink: 0 }}>对话中</span>}
+                        <span className="disclosure-title">{request.title}</span>
+                      </div>
+                      <div className="disclosure-right">
+                        {shownArtifacts.length > 0 && (
+                          <span className="chip" style={{ fontSize: 11 }}>{shownArtifacts.length} 个文件</span>
+                        )}
+                        <DimToggle dimmed={dimmed} onToggle={() => toggleDimmed(dimKey)} />
+                        <TimeAgo ts={item.ts} now={now} />
+                        <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
+                      </div>
+                    </div>
+
+                    {open && (
+                      <div className="disclosure-body">
+                        {latest_verdict?.summary && (
+                          <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)', lineHeight: 1.65 }}>
+                            {latest_verdict.summary}
+                          </p>
+                        )}
+                        {shownArtifacts.length > 0 && <Artifacts requestId={request.id} items={shownArtifacts} onToast={onToast} />}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 2, flexWrap: 'wrap' }}>
                           <button
                             type="button"
-                            className="btn btn-sm btn-human"
-                            onClick={() => onDiscussQuestion(q.request_id, q.id, q.request_title || '需求澄清', q.body)}
+                            className="btn btn-sm btn-ghost"
+                            style={{ color: 'var(--fg-muted)' }}
+                            onClick={() => onOpenRequest(request.id)}
                           >
-                            {Icons.spark} 和 AI 讨论并回复
+                            查看需求
                           </button>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => onDiscussAcceptanceFeedback(request.id, request.title)}
+                            >
+                              {Icons.spark} 和 AI 聊修改意见
+                            </button>
+                            <AcceptanceButton
+                              requestId={request.id}
+                              title={request.title}
+                              summary={latest_verdict?.summary}
+                              artifacts={shownArtifacts}
+                              onAccepted={() => {
+                                onRecordHandled?.({
+                                  id: `accept:${request.id}`,
+                                  tag: '已验收',
+                                  title: request.title,
+                                  detail: latest_verdict?.summary || '已确认验收并结项',
+                                  requestId: request.id,
+                                });
+                                onRefresh();
+                              }}
+                              onToast={onToast}
+                            />
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
 
-            {notifications.map((n) => {
+              const n = item.notification;
               const open = isExpanded(n.id);
+              const dimKey = dimKeyOf(item);
+              const dimmed = Boolean(dimmedMap[dimKey]);
               return (
-                <div key={n.id} className="card disclosure-card">
+                <div key={`n:${n.id}`} className={`card disclosure-card ${dimmed ? 'is-dimmed' : ''}`}>
                   <div
                     className="disclosure-row"
                     role="button"
@@ -515,7 +736,11 @@ export function InboxView({
                       <span className="badge badge-warn">等待回复</span>
                       <span className="disclosure-title">待回复通知</span>
                     </div>
-                    <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
+                    <div className="disclosure-right">
+                      <DimToggle dimmed={dimmed} onToggle={() => toggleDimmed(dimKey)} />
+                      <TimeAgo ts={item.ts} now={now} />
+                      <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
+                    </div>
                   </div>
 
                   {open && (
@@ -569,99 +794,25 @@ export function InboxView({
           </section>
         )}
 
-        {acceptances.length > 0 && (
-          <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <h2 style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--fg-muted)', margin: 0 }}>待你验收</h2>
-            {acceptances.map(({ request, latest_verdict, artifacts }) => {
-              const open = isExpanded(`acc:${request.id}`);
-              const isChatting = activeChatContext?.requestId === request.id && activeChatContext?.kind === 'request_changes';
-              const shownArtifacts = latestAcceptanceArtifacts(artifacts, latest_verdict);
-              return (
-                <div key={request.id} className={`card disclosure-card ${isChatting ? 'chat-focus-ring' : ''}`}>
-                  <div
-                    className="disclosure-row"
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={open}
-                    onClick={() => toggleExpand(`acc:${request.id}`)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        toggleExpand(`acc:${request.id}`);
-                      }
-                    }}
-                  >
-                    <div className="disclosure-summary">
-                      <span className="badge badge-review" style={{ flexShrink: 0 }}>待验收</span>
-                      {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px', flexShrink: 0 }}>对话中</span>}
-                      <span className="disclosure-title">{request.title}</span>
-                    </div>
-                    <div className="disclosure-right">
-                      {shownArtifacts.length > 0 && (
-                        <span className="chip" style={{ fontSize: 11 }}>{shownArtifacts.length} 个文件</span>
-                      )}
-                      <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
-                    </div>
-                  </div>
-
-                  {open && (
-                    <div className="disclosure-body">
-                      {latest_verdict?.summary && (
-                        <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)', lineHeight: 1.65 }}>
-                          {latest_verdict.summary}
-                        </p>
-                      )}
-                      {shownArtifacts.length > 0 && <Artifacts requestId={request.id} items={shownArtifacts} onToast={onToast} />}
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 2, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          style={{ color: 'var(--fg-muted)' }}
-                          onClick={() => onOpenRequest(request.id)}
-                        >
-                          查看需求
-                        </button>
-                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => onDiscussAcceptanceFeedback(request.id, request.title)}
-                          >
-                            {Icons.spark} 和 AI 聊修改意见
-                          </button>
-                          <AcceptanceButton
-                            requestId={request.id}
-                            title={request.title}
-                            summary={latest_verdict?.summary}
-                            artifacts={shownArtifacts}
-                            onAccepted={() => {
-                              onRecordHandled?.({
-                                id: `accept:${request.id}`,
-                                tag: '已验收',
-                                title: request.title,
-                                detail: latest_verdict?.summary || '已确认验收并结项',
-                                requestId: request.id,
-                              });
-                              onRefresh();
-                            }}
-                            onToast={onToast}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </section>
-        )}
-
         {allHandled.length > 0 && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
-            <h2 style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--fg-muted)', margin: 0 }}>
-              已处理（{allHandled.length}）
-            </h2>
-            {allHandled.map((item) => {
+            <div
+              className="section-toggle"
+              role="button"
+              tabIndex={0}
+              aria-expanded={handledOpen}
+              onClick={() => setHandledOpen((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setHandledOpen((v) => !v);
+                }
+              }}
+            >
+              <span className="section-label">已处理（{allHandled.length}）</span>
+              <span className={`disclosure-chevron ${handledOpen ? 'open' : ''}`} aria-hidden="true">▾</span>
+            </div>
+            {handledOpen && allHandled.map((item) => {
               const open = isExpanded(`handled:${item.id}`);
               return (
                 <div key={item.id} className="card disclosure-card" style={{ opacity: 0.85 }}>
@@ -682,7 +833,10 @@ export function InboxView({
                       <span className="badge badge-ok">{item.tag}</span>
                       <span className="disclosure-title">{item.title}</span>
                     </div>
-                    <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
+                    <div className="disclosure-right">
+                      <TimeAgo ts={item.ts} now={now} />
+                      <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
+                    </div>
                   </div>
 
                   {open && (

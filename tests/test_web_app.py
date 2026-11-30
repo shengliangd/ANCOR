@@ -12,6 +12,7 @@ import pytest
 from ancor.config import load_config
 from ancor.core_api import AncorCore
 from ancor.mcp_server import build_role_tools, execute_role_tool
+from ancor.notification import NotificationOutbox
 from ancor.serve_app import create_serve_app
 
 
@@ -489,3 +490,71 @@ def test_set_active_harness_persists_to_config_yaml(tmp_path):
     app2 = create_serve_app(reloaded)
     boot2 = TestClient(app2).get('/api/web/bootstrap').json()
     assert boot2['default_harness_id'] == 'preset:secondary-fast'
+
+
+def test_inbox_dimmed_state_is_shared_server_side(tmp_path):
+    cfg = load_config(_write_test_config(tmp_path))
+    client = TestClient(create_serve_app(cfg))
+    assert client.get('/api/web/inbox').json()['dimmed'] == {}
+
+    res = client.post('/api/web/inbox/dimmed', json={'key': 'q:question-1', 'dimmed': True})
+    assert res.status_code == 200
+    assert set(res.json()['items']) == {'q:question-1'}
+    assert set(client.get('/api/web/inbox').json()['dimmed']) == {'q:question-1'}
+    assert set(client.get('/api/web/inbox/dimmed').json()['items']) == {'q:question-1'}
+
+    # A different browser/app instance sharing the store sees the same state.
+    other = TestClient(create_serve_app(cfg))
+    assert set(other.get('/api/web/inbox').json()['dimmed']) == {'q:question-1'}
+
+    res = client.post('/api/web/inbox/dimmed', json={'key': 'q:question-1', 'dimmed': False})
+    assert res.json()['items'] == {}
+    assert client.get('/api/web/inbox').json()['dimmed'] == {}
+
+    assert client.post('/api/web/inbox/dimmed', json={'key': 'bogus:1', 'dimmed': True}).status_code == 400
+    assert client.post('/api/web/inbox/dimmed', json={'key': 'q:' + 'x' * 400, 'dimmed': True}).status_code == 422
+
+
+def test_inbox_hides_questions_and_notifications_from_paused_requests(tmp_path):
+    cfg = load_config(_write_test_config(tmp_path))
+    core = AncorCore(cfg)
+    paused_req = core.request_create(
+        title='Paused request', fields={'outcome': ['parked work']}
+    )['request']
+    active_req = core.request_create(
+        title='Active request', fields={'outcome': ['live work']}
+    )['request']
+    core.question_create(
+        request_id=paused_req['id'], question_id='q-paused',
+        body='Still needed?', reason='clarify',
+    )
+    core.question_create(
+        request_id=active_req['id'], question_id='q-active',
+        body='Which format?', reason='clarify',
+    )
+    box = NotificationOutbox(
+        cfg.notifications_path, coordinator_profile='coordinator', target='test:user'
+    )
+    box.enqueue(
+        'n-paused', 'question', 'Paused notification',
+        actor='coordinator', request_id=paused_req['id'],
+    )
+    box.enqueue(
+        'n-active', 'question', 'Active notification',
+        actor='coordinator', request_id=active_req['id'],
+    )
+
+    client = TestClient(create_serve_app(cfg))
+    before = client.get('/api/web/inbox').json()
+    assert {q['id'] for q in before['questions']} == {'q-paused', 'q-active'}
+    assert {n['id'] for n in before['notifications']} == {'n-paused', 'n-active'}
+    assert before['total'] == 4
+
+    core.request_pause(paused_req['id'], reason='user paused')
+    core.store.finalize_transition(paused_req['id'])
+    assert core.store.get_request(paused_req['id'])['status'] == 'paused'
+
+    after = client.get('/api/web/inbox').json()
+    assert [q['id'] for q in after['questions']] == ['q-active']
+    assert [n['id'] for n in after['notifications']] == ['n-active']
+    assert after['total'] == 2

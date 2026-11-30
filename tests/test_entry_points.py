@@ -48,7 +48,7 @@ def test_interactor_mutations_require_entry_confirmation(tmp_path, role, action)
     assert core.store.pending_events() == events
     if action == 'reply':
         assert core.question_get('q1')['replies'] == []
-        core.change_commit(result['change_id'], confirmation_ref='human-confirmed')
+        core.change_commit(result['change_id'])
         assert core.question_get('q1')['replies'][0]['body'] == 'Markdown'
         assert core.store.pending_events() != events
 
@@ -99,7 +99,7 @@ def test_reply_before_notification_does_not_choose_another_entry_target(tmp_path
     core = make_core(tmp_path)
     rid = core.request_create(title='Report', fields={'outcome': ['Report']})['request']['id']
     core.question_create(request_id=rid, question_id='q', body='Format?', reason='Need choice')
-    core.notification_respond('q', answer='Markdown', confirmation_ref='human:web')
+    core.notification_respond('q', answer='Markdown')
     assert core.question_get('q')['replies'][0]['body'] == 'Markdown'
     from ancor.notification import NotificationOutbox
     native = NotificationOutbox(core.config.notifications_path, coordinator_profile='runtime', target='webhook:configured-inbox')

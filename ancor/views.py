@@ -66,6 +66,7 @@ def request_ref(request, progression=None, *, exact_via=False):
     """Identity and health for one request in a collection."""
     item = {
         'id': request['id'],
+        'short_id': request['id'][:8],
         'title': request['title'],
         'status': request['status'],
         'replacement_of': request.get('replacement_of'),
@@ -75,6 +76,18 @@ def request_ref(request, progression=None, *, exact_via=False):
             item[key] = request[key]
     if request.get('target_status') is not None:
         item['target_status'] = request['target_status']
+    generation = request.get('generation')
+    observed = request.get('observed_generation')
+    if generation is not None:
+        item['coordination'] = {
+            'pending': (
+                request.get('status') == 'active'
+                and request.get('target_status') is None
+                and (observed or 0) < generation
+            ),
+            'generation': generation,
+            'observed_generation': observed,
+        }
     if progression is not None:
         item['progression'] = {
             'state': progression.get('state'),
@@ -118,7 +131,10 @@ def awaiting_acceptances(requests, notifications):
             'state': 'awaiting_human_acceptance',
             'reason': 'human_acceptance_pending',
             'notice_id': completion_id(request),
+            'notice_present': row is not None,
+            'verification_id': request.get('verification_id'),
             'result_preview': result_preview,
+            'read_via': request_exact_via(request_id),
             'accept_via': {
                 'tool': 'ancor_request',
                 'args': {'action': 'accept', 'request_id': request_id},
@@ -149,6 +165,7 @@ def request_detail(request, draft=None, *, include_text=True, include_audit=True
     """One request; compact model queries omit text, expanded details retain it."""
     item = {
         'id': request['id'],
+        'short_id': request['id'][:8],
         'title': request['title'],
         'status': request['status'],
         'target_status': request.get('target_status'),
@@ -160,6 +177,18 @@ def request_detail(request, draft=None, *, include_text=True, include_audit=True
     for key in keys:
         if key in request:
             item[key] = request[key]
+    generation = request.get('generation')
+    observed = request.get('observed_generation')
+    if generation is not None:
+        item['coordination'] = {
+            'pending': (
+                request.get('status') == 'active'
+                and request.get('target_status') is None
+                and (observed or 0) < generation
+            ),
+            'generation': generation,
+            'observed_generation': observed,
+        }
     if request.get('status') == 'awaiting_acceptance':
         item['completion_notice_id'] = completion_id(request)
     if include_text:

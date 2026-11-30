@@ -73,7 +73,7 @@ ancor web
 
 `ancor web` serves the workbench on `127.0.0.1:8765` by default. It provides requests, progress, confirmation cards, delivery artifacts, conversation drafts, memory and runtime status. Drafts save automatically in the current browser. The current REST API is under `/api/web/`.
 
-Use `ancor --help`, `ancor daemon --help`, and `ancor core --help` for commands. The machine-facing `ancor core` interface assumes authorization and confirmation have already been handled by its caller; it is not a substitute for user confirmation.
+Use `ancor --help`, `ancor daemon --help`, and `ancor core --help` for commands. The machine-facing `ancor core` CLI is proposal-first: request mutations write a read-only confirmation file and return a `confirmation.reference`. Show that file to the user and commit only the confirmed reference with `ancor core change commit <reference>`; commit accepts no proposal content.
 
 This repository initializes the current database schema. It does not provide migration tools or automatically upgrade unsupported historical database layouts.
 

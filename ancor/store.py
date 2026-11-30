@@ -73,6 +73,9 @@ class Store(Changes):
                     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
                     payload TEXT NOT NULL, source_key TEXT UNIQUE,
                     acknowledged INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS inbox_dimmed (
+                    item_key TEXT PRIMARY KEY,
+                    dimmed_at REAL NOT NULL);
             ''')
             self._init_changes(db)
             from .goals import init_goal_tables
@@ -518,6 +521,45 @@ class Store(Changes):
         with self._transaction() as db:
             db.executemany('UPDATE events SET acknowledged = 1 WHERE id = ?',
                            ((identifier,) for identifier in event_ids))
+
+    _INBOX_DIM_PREFIXES = ('q:', 'n:', 'acc:')
+    INBOX_DIM_TTL_SECONDS = 30 * 24 * 3600
+
+    @classmethod
+    def _inbox_dim_key(cls, value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError('nonempty inbox dim key required')
+        key = value.strip()
+        if len(key) > 300 or any(character.isspace() for character in key):
+            raise ValueError('invalid inbox dim key')
+        if not key.startswith(cls._INBOX_DIM_PREFIXES):
+            raise ValueError('unknown inbox dim key kind')
+        return key
+
+    def list_dimmed_inbox(self):
+        """Return {item_key: dimmed_at} for inbox rows the human pulled gray."""
+        with self._readonly() as db:
+            rows = db.execute(
+                'SELECT item_key, dimmed_at FROM inbox_dimmed ORDER BY dimmed_at').fetchall()
+        return {row['item_key']: row['dimmed_at'] for row in rows}
+
+    def set_inbox_dimmed(self, item_key, dimmed, *, now=None):
+        """Persist or clear one inbox row's pulled-gray state; return the full map."""
+        key = self._inbox_dim_key(item_key)
+        stamp = float(time.time() if now is None else now)
+        with self._transaction() as db:
+            if dimmed:
+                db.execute(
+                    'INSERT INTO inbox_dimmed(item_key, dimmed_at) VALUES(?, ?) '
+                    'ON CONFLICT(item_key) DO UPDATE SET dimmed_at=excluded.dimmed_at',
+                    (key, stamp))
+            else:
+                db.execute('DELETE FROM inbox_dimmed WHERE item_key=?', (key,))
+            db.execute('DELETE FROM inbox_dimmed WHERE dimmed_at < ?',
+                       (stamp - self.INBOX_DIM_TTL_SECONDS,))
+            rows = db.execute(
+                'SELECT item_key, dimmed_at FROM inbox_dimmed ORDER BY dimmed_at').fetchall()
+        return {row['item_key']: row['dimmed_at'] for row in rows}
 
     def confirm(self, draft_id, confirmation_reference):
         """Stage a confirmed draft and any replaced requests for transition."""

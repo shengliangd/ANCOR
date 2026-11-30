@@ -48,7 +48,7 @@ const STATUS_META: Record<string, { label: string; cls: string; dot: string }> =
 function resolveRequestBadge(status: string, openQuestionsCount: number, runningGoalsCount: number) {
   if (status === 'active' && openQuestionsCount > 0 && runningGoalsCount === 0) {
     return {
-      primary: { label: '待澄清', cls: 'badge-warn', dot: 'var(--warn)' },
+      primary: { label: '待处理', cls: 'badge-warn', dot: 'var(--warn)' },
       showPendingTag: false,
     };
   }
@@ -359,7 +359,11 @@ export function RequestsView({
 }: Props) {
   const isAdv = uiMode === 'advanced';
   const [filter, setFilter] = useState<'open' | 'attention' | 'all'>(() =>
-    requests.some((r) => !['accepted', 'cancelled', 'invalidated'].includes(r.status)) ? 'open' : 'all'
+    requests.some(
+      (r) => !['accepted', 'cancelled', 'invalidated', 'paused'].includes(r.status)
+    )
+      ? 'open'
+      : 'all'
   );
   const [query, setQuery] = useState('');
   const [subTab, setSubTab] = useState<'spec' | 'artifacts' | 'progress' | 'goals' | 'judge' | 'audit'>('spec');
@@ -436,8 +440,10 @@ export function RequestsView({
     const q = query.trim().toLowerCase();
     return requests.filter((r) => {
       const isTerm = r.status === 'accepted' || r.status === 'cancelled' || r.status === 'invalidated';
-      const needsAttn = !isTerm && (r.open_questions_count > 0 || r.status === 'awaiting_acceptance');
-      if (filter === 'open' && isTerm) return false;
+      const isPaused = r.status === 'paused';
+      const needsAttn = !isTerm && !isPaused && (r.open_questions_count > 0 || r.status === 'awaiting_acceptance');
+      // Paused requests only appear under "全部"; "进行中/待处理" show live work.
+      if (filter === 'open' && (isTerm || isPaused)) return false;
       if (filter === 'attention' && !needsAttn) return false;
       if (q && !`${r.title} ${isAdv ? r.id : ''}`.toLowerCase().includes(q)) return false;
       return true;
@@ -706,7 +712,7 @@ export function RequestsView({
                     )}
                     {isAdv && (
                       <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
-                        {item.id.slice(0, 6)} · g{item.generation}
+                        {item.id.slice(0, 8)} · g{item.generation}
                       </span>
                     )}
                   </div>
@@ -716,7 +722,9 @@ export function RequestsView({
             })}
             {filteredRequests.length === 0 && (
               <div style={{ textAlign: 'center', padding: '32px 12px', color: 'var(--fg-muted)', fontSize: 13 }}>
-                暂无匹配需求
+                {filter === 'open' && requests.some((r) => r.status === 'paused')
+                  ? '暂无进行中的需求，已暂停的需求可在“全部”中查看'
+                  : '暂无匹配需求'}
               </div>
             )}
           </div>

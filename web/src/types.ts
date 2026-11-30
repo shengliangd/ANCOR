@@ -205,8 +205,10 @@ export interface InboxPayload {
     message: string;
     request_id?: string;
     state: string;
+    queued_at?: number;
   }>;
   total: number;
+  dimmed?: Record<string, number>;
 }
 
 export interface ArtifactItem {
