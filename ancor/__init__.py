@@ -548,6 +548,14 @@ def _register_role(ctx, *, scan_runner=None, judge_runner=None, role_override=No
             wake_at=args.get('wake_at'),
             watch_path=args.get('watch_path'),
             reason=args.get('reason', ''),
+            handoff=args.get('handoff'),
+        )
+
+    def goal_handoff(args, **_native):
+        gid = _caller_goal_id()
+        return service.goal_store.handoff_goal(
+            gid,
+            handoff=args['handoff'],
         )
 
     def goal_update_budget(args, **_native):
@@ -653,6 +661,7 @@ def _register_role(ctx, *, scan_runner=None, judge_runner=None, role_override=No
         'goal_resume': goal_resume,
         'goal_stop': goal_stop,
         'goal_wait': goal_wait,
+        'goal_handoff': goal_handoff,
         'goal_update_budget': goal_update_budget,
         'goal_report': goal_report,
         'resource_acquire': resource_acquire,

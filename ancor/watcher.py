@@ -16,15 +16,19 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 from pathlib import Path
 import subprocess
 import time
 
-from .goals import ACTIVE_HANDLE_STATUSES, GoalStore, is_pid_alive
+from .goals import ACTIVE_HANDLE_STATUSES, GoalStore, goal_session_title, is_pid_alive
 
 log = logging.getLogger(__name__)
 
 TERMINAL_HANDLE_STATUSES = frozenset({'succeeded', 'failed', 'cancelled'})
+DEFAULT_MAX_COMPACTIONS_PER_SESSION = 2
+_ARCHIVE_LIST_MARKER = 'Archived tool output (exact originals;'
+_PRIOR_SUMMARY_MAX_CHARS = 12_000
 
 
 class ClusterBackend:
@@ -353,11 +357,108 @@ class GoalReconciler:
         }
 
 
-def build_goal_prompt(goal: dict, signals: list[dict], *, model_categories=None) -> str:
+def resolve_profile_state_db(profile: str) -> Path:
+    """Resolve the Hermes SQLite state.db path for *profile*."""
+    hermes_home = Path(os.environ.get('HERMES_HOME') or '~/.hermes').expanduser()
+    clean = (profile or '').strip()
+    if not clean or clean == 'default':
+        return hermes_home / 'state.db'
+    return hermes_home / 'profiles' / clean / 'state.db'
+
+
+def strip_archive_list_from_summary(text: str, *, max_chars: int = _PRIOR_SUMMARY_MAX_CHARS) -> str:
+    """Remove the unbounded 'Archived tool output' path list from a Hermes compaction summary."""
+    if not text:
+        return ''
+    out = text
+    idx = out.find(_ARCHIVE_LIST_MARKER)
+    if idx != -1:
+        tail = out[idx:]
+        end_offset = -1
+        for sentinel in ('\n## Skill Safety Rule', '\n--- END OF CONTEXT SUMMARY'):
+            pos = tail.find(sentinel)
+            if pos != -1:
+                end_offset = pos
+                break
+        if end_offset != -1:
+            out = out[:idx].rstrip() + '\n' + tail[end_offset:].lstrip('\n')
+        else:
+            out = out[:idx].rstrip()
+    out = out.strip()
+    if max_chars > 0 and len(out) > max_chars:
+        out = out[:max_chars].rstrip() + '\n...[truncated]'
+    return out
+
+
+def inspect_hermes_session_compactions(
+    state_db_path: Path | str | None,
+    session_id: str,
+    *,
+    max_summary_chars: int = _PRIOR_SUMMARY_MAX_CHARS,
+) -> tuple[int, str | None]:
+    """Read-only check of how many times Hermes has compacted *session_id* in state.db.
+
+    Returns ``(compaction_count, latest_cleaned_summary)``. Never raises on missing DB or I/O errors.
+    """
+    sid = (session_id or '').strip()
+    if not sid or state_db_path is None:
+        return 0, None
+    path = Path(state_db_path).expanduser()
+    if not path.is_file():
+        return 0, None
+    conn = None
+    try:
+        conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2.0)
+        row = conn.execute(
+            'SELECT COUNT(*) FROM messages WHERE session_id=? AND _compressed_summary=1',
+            (sid,),
+        ).fetchone()
+        count = int(row[0]) if row and row[0] is not None else 0
+        if count <= 0:
+            return 0, None
+        srow = conn.execute(
+            'SELECT content FROM messages WHERE session_id=? AND _compressed_summary=1 '
+            'ORDER BY id DESC LIMIT 1',
+            (sid,),
+        ).fetchone()
+        raw = srow[0] if srow and isinstance(srow[0], str) else ''
+        cleaned = strip_archive_list_from_summary(raw, max_chars=max_summary_chars) if raw else None
+        return count, cleaned or None
+    except Exception as exc:
+        log.debug('Failed to inspect Hermes compactions for session %s in %s: %s', sid, path, exc)
+        return 0, None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def decide_session_rotation(
+    goal: dict,
+    *,
+    compaction_count: int,
+    max_compactions_per_session: int = DEFAULT_MAX_COMPACTIONS_PER_SESSION,
+) -> tuple[bool, str | None]:
+    """Return ``(should_rotate, reason)`` for an existing goal session."""
+    if not (goal.get('session_id') or '').strip():
+        return False, None
+    if goal.get('handoff_requested'):
+        return True, 'explicit_handoff'
+    if int(compaction_count) >= max(1, int(max_compactions_per_session)):
+        return True, 'compaction_limit'
+    return False, None
+
+
+def build_goal_prompt(goal: dict, signals: list[dict], *, model_categories=None,
+                      resume: bool = False,
+                      rotation_reason: str | None = None,
+                      prior_session_summary: str | None = None) -> str:
     """Build the structured prompt passed to an independent persistent goal session."""
     packet = {
         'goal_id': goal['goal_id'],
-        'session_title': f"ancor-{goal['request_id']}-{goal['goal_id']}",
+        'session_title': goal_session_title(goal),
         'parent_goal_id': goal['parent_goal_id'],
         'request_ref': goal['request_ref'],
         'objective': goal['objective'],
@@ -369,12 +470,22 @@ def build_goal_prompt(goal: dict, signals: list[dict], *, model_categories=None)
         'external_handles': goal['external_job_ids'],
         'signals': signals,
     }
+    if not resume and goal.get('handoff'):
+        packet['handoff'] = goal['handoff']
+    if rotation_reason:
+        packet['session_rotated'] = {
+            'reason': rotation_reason,
+            'shift': int(goal.get('session_shift') or 0),
+        }
+    if not resume and prior_session_summary and not goal.get('handoff'):
+        packet['prior_session_summary'] = prior_session_summary
     return (
         'Execute or continue this ANCOR /goal within your authorized scope and budget '
         '(limits, allowed, and natural-language constraints). '
         'Read authoritative requirement text directly with ancor_request_read when needed. '
         'Use ancor_resource_acquire / ancor_resource_release for tracked resource accounting, '
         'ancor_goal_wait(wake_after_seconds=..., watch_path=...) to park and resume across long external jobs instead of sleeping in-session, '
+        'ancor_goal_handoff(handoff={verified_progress, next_step, dead_ends, artifact_refs}) when context grows heavy to cleanly rotate into a fresh session, '
         'ancor_goal_spawn only when parallel/nested sub-goals are needed, and ancor_goal_report when done/blocked/infeasible.\n'
         + json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
     )
@@ -398,7 +509,9 @@ class GoalRunner:
     """Launches independent persistent Hermes processes under ancor-exec with ANCOR_ROLE=goal."""
 
     def __init__(self, goal_store: GoalStore, *, profile: str = 'ancor-exec',
-                 command_builder=None, env_builder=None, category_router=None, native_sessions=None):
+                 command_builder=None, env_builder=None, category_router=None, native_sessions=None,
+                 max_compactions_per_session: int = DEFAULT_MAX_COMPACTIONS_PER_SESSION,
+                 state_db_path: Path | str | None = None):
         self.goal_store = goal_store
         self.profile = profile
         self.command_builder = command_builder or default_goal_command
@@ -406,11 +519,23 @@ class GoalRunner:
         self.category_router = category_router if category_router is not None else goal_store.category_router
         self.tasks: dict[str, asyncio.Task] = {}
         self.native_sessions = command_builder is None if native_sessions is None else native_sessions
+        self.max_compactions_per_session = max(1, int(max_compactions_per_session))
+        self.state_db_path = Path(state_db_path) if state_db_path is not None else None
 
-    def _launch(self, goal: dict, signals: list[dict], *, resume: bool) -> list[str]:
+    def _effective_state_db_path(self) -> Path:
+        return self.state_db_path if self.state_db_path is not None else resolve_profile_state_db(self.profile)
+
+    def _launch(self, goal: dict, signals: list[dict], *, resume: bool,
+                rotation_reason: str | None = None,
+                prior_session_summary: str | None = None) -> list[str]:
         router = self.category_router
         names = router.alias_names() if router is not None else None
-        prompt = build_goal_prompt(goal, signals, model_categories=names)
+        prompt = build_goal_prompt(
+            goal, signals, model_categories=names,
+            resume=resume,
+            rotation_reason=rotation_reason,
+            prior_session_summary=prior_session_summary,
+        )
         category = goal.get('category')
         if category and router is not None and (names is None or category not in names):
             # Alias was removed from ancor-exec/config.yaml after spawn: fail loud via a
@@ -472,8 +597,37 @@ class GoalRunner:
         interrupted = False
         readers = []
         try:
+            rotation_reason = None
+            prior_summary = None
+            if goal['session_id']:
+                compaction_count, cleaned_summary = inspect_hermes_session_compactions(
+                    self._effective_state_db_path(), goal['session_id'])
+                if compaction_count != int(goal.get('session_compactions') or 0):
+                    self.goal_store.update_session_compactions(goal_id, compaction_count)
+                should_rotate, rotation_reason = decide_session_rotation(
+                    goal,
+                    compaction_count=compaction_count,
+                    max_compactions_per_session=self.max_compactions_per_session,
+                )
+                if should_rotate:
+                    log.info(
+                        'Rotating ANCOR goal %s session %s -> fresh shift (reason=%s, compactions=%d/%d)',
+                        goal_id, goal['session_id'], rotation_reason,
+                        compaction_count, self.max_compactions_per_session,
+                    )
+                    goal = self.goal_store.rotate_session(goal_id)
+                    if rotation_reason == 'compaction_limit' and not goal.get('handoff'):
+                        prior_summary = cleaned_summary
+            elif goal.get('handoff_requested'):
+                # Edge case: handoff requested before any session_id was bound.
+                goal = self.goal_store.rotate_session(goal_id)
+                rotation_reason = 'explicit_handoff'
             resume = bool(goal['session_id'])
-            cmd = self._launch(goal, signals, resume=resume)
+            cmd = self._launch(
+                goal, signals, resume=resume,
+                rotation_reason=rotation_reason,
+                prior_session_summary=prior_summary,
+            )
             if self.native_sessions:
                 self.goal_store.prepare_native_session(goal_id, self.profile)
             spawn = asyncio.create_task(asyncio.create_subprocess_exec(

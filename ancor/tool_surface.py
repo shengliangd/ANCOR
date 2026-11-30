@@ -181,6 +181,23 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
             ['request_generation', 'status', 'summary'],
             methods['goal_report'],
         )
+        handoff_schema = {
+            'type': 'object',
+            'description': 'Bounded (<= 4KB) structured shift handoff record for the next fresh session.',
+            'properties': {
+                'verified_progress': {
+                    'oneOf': [
+                        TEXT,
+                        STRINGS,
+                    ],
+                },
+                'next_step': TEXT,
+                'dead_ends': STRINGS,
+                'artifact_refs': STRINGS,
+            },
+            'required': ['verified_progress', 'next_step'],
+            'additionalProperties': False,
+        }
         add(
             'ancor_goal_wait',
             'Park this running /goal in waiting_external until wake_after_seconds, wake_at, or watch_path exists (zero LLM cost). '
@@ -190,9 +207,20 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
                 'wake_at': {'type': 'number', 'exclusiveMinimum': 0},
                 'watch_path': OPTIONAL_TEXT,
                 'reason': OPTIONAL_TEXT,
+                'handoff': handoff_schema,
             },
             [],
             methods['goal_wait'],
+        )
+        add(
+            'ancor_goal_handoff',
+            'Record a structured shift handoff and rotate this running /goal into a fresh session on immediate next wake. '
+            'Use when context grows heavy or after a clean milestone so long goals avoid repeated context compaction.',
+            {
+                'handoff': handoff_schema,
+            },
+            ['handoff'],
+            methods['goal_handoff'],
         )
         add(
             'ancor_goal_update_budget',

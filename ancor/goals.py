@@ -95,7 +95,11 @@ def init_goal_tables(db) -> None:
             updated_at REAL NOT NULL,
             deadline_at REAL,
             category TEXT,
-            observed_models TEXT NOT NULL DEFAULT '[]'
+            observed_models TEXT NOT NULL DEFAULT '[]',
+            handoff_json TEXT,
+            handoff_requested INTEGER NOT NULL DEFAULT 0,
+            session_compactions INTEGER NOT NULL DEFAULT 0,
+            session_shift INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS active_goals_parent ON active_goals(parent_goal_id);
         CREATE INDEX IF NOT EXISTS active_goals_request ON active_goals(request_id, status);
@@ -117,6 +121,15 @@ def init_goal_tables(db) -> None:
         CREATE INDEX IF NOT EXISTS judge_verdicts_request
             ON judge_verdicts(request_id, generation, id);
     ''')
+    existing_cols = {row['name'] for row in db.execute('PRAGMA table_info(active_goals)').fetchall()}
+    for col, col_def in (
+        ('handoff_json', 'TEXT'),
+        ('handoff_requested', 'INTEGER NOT NULL DEFAULT 0'),
+        ('session_compactions', 'INTEGER NOT NULL DEFAULT 0'),
+        ('session_shift', 'INTEGER NOT NULL DEFAULT 0'),
+    ):
+        if col not in existing_cols:
+            db.execute(f'ALTER TABLE active_goals ADD COLUMN {col} {col_def}')
 
 
 def default_process_killer(pid: int) -> bool:
@@ -494,6 +507,53 @@ def validate_goal_result(result: dict, *, expected_goal_id: str | None = None) -
     }
 
 
+MAX_HANDOFF_BYTES = 4096
+
+
+def validate_handoff(handoff: dict) -> dict:
+    """Validate a bounded structured shift handoff payload for explicit session rotation."""
+    if not isinstance(handoff, dict):
+        raise ValueError('handoff must be an object')
+    allowed_keys = {'verified_progress', 'dead_ends', 'next_step', 'artifact_refs'}
+    extra = sorted(set(handoff) - allowed_keys)
+    if extra:
+        raise ValueError(f'handoff has unsupported fields: {extra}')
+    raw_progress = handoff.get('verified_progress')
+    if isinstance(raw_progress, str):
+        progress = _nonempty_str(raw_progress, 'handoff.verified_progress')
+    elif isinstance(raw_progress, list) and raw_progress and all(isinstance(x, str) and x.strip() for x in raw_progress):
+        progress = [x.strip() for x in raw_progress]
+    else:
+        raise ValueError('handoff.verified_progress must be a non-empty string or list of non-empty strings')
+    next_step = _nonempty_str(handoff.get('next_step'), 'handoff.next_step')
+
+    def _opt_str_list(key: str) -> list[str]:
+        val = handoff.get(key)
+        if val is None:
+            return []
+        if not isinstance(val, list) or any(not isinstance(x, str) or not x.strip() for x in val):
+            raise ValueError(f'handoff.{key} must be a list of non-empty strings')
+        return [x.strip() for x in val]
+
+    cleaned = {
+        'verified_progress': progress,
+        'next_step': next_step,
+        'dead_ends': _opt_str_list('dead_ends'),
+        'artifact_refs': _opt_str_list('artifact_refs'),
+    }
+    encoded = json.dumps(cleaned, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if len(encoded) > MAX_HANDOFF_BYTES:
+        raise ValueError(f'handoff exceeds {MAX_HANDOFF_BYTES} bytes ({len(encoded)} bytes)')
+    return cleaned
+
+
+def goal_session_title(goal: dict) -> str:
+    """Deterministic native Hermes session title, suffixed by shift index after rotation."""
+    base = f"ancor-{goal['request_id']}-{goal['goal_id']}"
+    shift = int(goal.get('session_shift') or 0)
+    return f'{base}-s{shift}' if shift > 0 else base
+
+
 def _decode_goal(row) -> dict:
     item = dict(row)
     item['scope'] = json.loads(item['scope'])
@@ -503,6 +563,10 @@ def _decode_goal(row) -> dict:
     item['result'] = json.loads(item['result_json']) if item.get('result_json') else None
     item['needs_wake'] = bool(item['needs_wake'])
     item['observed_models'] = json.loads(item.get('observed_models') or '[]')
+    item['handoff'] = json.loads(item['handoff_json']) if item.get('handoff_json') else None
+    item['handoff_requested'] = bool(item.get('handoff_requested') or 0)
+    item['session_compactions'] = int(item.get('session_compactions') or 0)
+    item['session_shift'] = int(item.get('session_shift') or 0)
     item['request_ref'] = {'id': item['request_id'], 'generation': item['generation']}
     return item
 
@@ -805,9 +869,10 @@ class GoalStore:
 
     def wait_goal(self, goal_id: str, *, wake_after_seconds: float | None = None,
                   wake_at: float | None = None, watch_path: str | None = None,
-                  reason: str = '') -> dict:
+                  reason: str = '', handoff: dict | None = None) -> dict:
         """Park a running goal in waiting_external until wake_at or watch_path exists (zero LLM cost)."""
         now = float(self.clock())
+        clean_handoff = validate_handoff(handoff) if handoff is not None else None
         target_wake = None
         if wake_after_seconds is not None:
             if isinstance(wake_after_seconds, bool) or not isinstance(wake_after_seconds, (int, float)) or not math.isfinite(wake_after_seconds) or wake_after_seconds <= 0:
@@ -833,9 +898,15 @@ class GoalStore:
                 'INSERT OR REPLACE INTO goal_waits(goal_id, wake_at, watch_path, reason, created_at) '
                 'VALUES (?, ?, ?, ?, ?)',
                 (goal_id, target_wake, clean_path, clean_reason, now))
-            db.execute(
-                "UPDATE active_goals SET status='waiting_external', needs_wake=0, updated_at=? WHERE goal_id=?",
-                (now, goal_id))
+            if clean_handoff is not None:
+                db.execute(
+                    "UPDATE active_goals SET status='waiting_external', needs_wake=0, "
+                    'handoff_json=?, updated_at=? WHERE goal_id=?',
+                    (json.dumps(clean_handoff, ensure_ascii=False), now, goal_id))
+            else:
+                db.execute(
+                    "UPDATE active_goals SET status='waiting_external', needs_wake=0, updated_at=? WHERE goal_id=?",
+                    (now, goal_id))
             db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
             return {
                 'goal_id': goal_id,
@@ -843,11 +914,57 @@ class GoalStore:
                 'wake_at': target_wake,
                 'watch_path': clean_path,
                 'reason': clean_reason,
+                'handoff_saved': clean_handoff is not None,
                 'hint': (
                     'Goal is now parked in waiting_external; end this turn now without further '
                     'tool calls so the watcher can resume you when ready.'
                 ),
             }
+
+    def handoff_goal(self, goal_id: str, *, handoff: dict) -> dict:
+        """Record an explicit structured handoff and request rotation to a fresh session on next wake."""
+        clean_handoff = validate_handoff(handoff)
+        now = float(self.clock())
+        with self.store._transaction() as db:
+            goal = self._get(db, goal_id)
+            if goal['status'] != 'running':
+                raise RuntimeError(f"goal {goal_id} is {goal['status']}, not running")
+            if db.execute('SELECT 1 FROM goal_stop_intents WHERE goal_id=?', (goal_id,)).fetchone():
+                raise RuntimeError('execution stop is unconfirmed; handoff rejected')
+            db.execute(
+                'UPDATE active_goals SET handoff_json=?, handoff_requested=1, needs_wake=1, '
+                'updated_at=? WHERE goal_id=?',
+                (json.dumps(clean_handoff, ensure_ascii=False), now, goal_id))
+            db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+            return {
+                'goal_id': goal_id,
+                'status': 'running',
+                'handoff_requested': True,
+                'handoff': clean_handoff,
+                'hint': (
+                    'Explicit handoff recorded; end this turn now without further tool calls '
+                    'so GoalRunner immediately rotates to a fresh session with your handoff.'
+                ),
+            }
+
+    def update_session_compactions(self, goal_id: str, count: int) -> None:
+        """Persist observed compaction count for the current goal session."""
+        value = max(0, int(count))
+        with self.store._transaction() as db:
+            db.execute('UPDATE active_goals SET session_compactions=? WHERE goal_id=?', (value, goal_id))
+
+    def rotate_session(self, goal_id: str) -> dict:
+        """Detach the current session and advance session_shift so the next launch starts fresh."""
+        now = float(self.clock())
+        with self.store._transaction() as db:
+            goal = self._get(db, goal_id)
+            next_shift = int(goal.get('session_shift') or 0) + 1
+            db.execute(
+                "UPDATE active_goals SET session_id='', session_compactions=0, "
+                'handoff_requested=0, session_shift=?, updated_at=? WHERE goal_id=?',
+                (next_shift, now, goal_id))
+            db.execute('DELETE FROM goal_native_sessions WHERE goal_id=?', (goal_id,))
+            return self._get(db, goal_id)
 
     def update_goal_budget(self, goal_id: str, budget: dict, *, caller_goal_id: str = 'root',
                            reason: str | None = None) -> dict:
@@ -1304,7 +1421,14 @@ class GoalStore:
     def bind_session(self, goal_id: str, session_id: str) -> None:
         session_id = _nonempty_str(session_id, 'session_id')
         with self.store._transaction() as db:
-            db.execute('UPDATE active_goals SET session_id=? WHERE goal_id=?', (session_id, goal_id))
+            before = self._get(db, goal_id)
+            if not (before.get('session_id') or '').strip():
+                # First session_id bound for a fresh/rotated shift: the delivered handoff has been consumed.
+                db.execute(
+                    'UPDATE active_goals SET session_id=?, handoff_json=NULL, handoff_requested=0 WHERE goal_id=?',
+                    (session_id, goal_id))
+            else:
+                db.execute('UPDATE active_goals SET session_id=? WHERE goal_id=?', (session_id, goal_id))
             goal = self._get(db, goal_id)
             if goal['status'] == 'paused' or goal['status'] in TERMINAL_GOAL_STATUSES:
                 db.execute('INSERT INTO goal_stop_intents(goal_id, mode) VALUES (?, ?) '
@@ -1314,7 +1438,7 @@ class GoalStore:
     def prepare_native_session(self, goal_id: str, profile: str) -> None:
         with self.store._transaction() as db:
             goal = self._get(db, goal_id)
-            title = f"ancor-{goal['request_id']}-{goal_id}"
+            title = goal_session_title(goal)
             db.execute('INSERT OR REPLACE INTO goal_native_sessions VALUES (?, ?, ?)', (goal_id, title, profile))
 
     def request_execution_stop(self, goal_id: str) -> None:
@@ -1353,6 +1477,10 @@ class GoalStore:
                                (json.dumps([*signals, *goal['pending_signals']], ensure_ascii=False), goal_id))
                 return self._get(db, goal_id)
             pending = goal['pending_signals']
+            if error is None and not interrupted and goal.get('handoff_requested'):
+                db.execute('UPDATE active_goals SET needs_wake=1, updated_at=? WHERE goal_id=?', (now, goal_id))
+                db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+                return self._get(db, goal_id)
             has_active = any(h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
                              for h in goal['external_job_ids'])
             if error is None and has_active and not pending and not interrupted:

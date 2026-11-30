@@ -40,6 +40,7 @@ provides_tools:
   - ancor_goal_resume
   - ancor_goal_stop
   - ancor_goal_wait
+  - ancor_goal_handoff
   - ancor_goal_update_budget
   - ancor_goal_report
   - ancor_resource_acquire
@@ -81,6 +82,10 @@ config_schema:
     type: integer
     minimum: 1
     default: 3
+  max_compactions_per_session:
+    type: integer
+    minimum: 1
+    default: 2
   global_limits:
     type: object
   cluster_state_path:

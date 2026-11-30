@@ -168,10 +168,14 @@ class Host:
             category_router=self.router)
         self.watcher = GoalWatcher(self.goals, self.cluster, clock=clock)
         self.reconciler = GoalReconciler(self.goals, self.cluster, clock=clock)
+        max_compactions = ctx.get_config('max_compactions_per_session', 2)
+        if type(max_compactions) is not int or max_compactions < 1:
+            raise ValueError('max_compactions_per_session must be a positive integer')
         self.runner = GoalRunner(
             self.goals, profile=self.exec_profile,
             command_builder=goal_command_builder,
-            env_builder=child_environment)
+            env_builder=child_environment,
+            max_compactions_per_session=max_compactions)
         self.judge = JudgeGate(
             self.store, self.goals,
             max_rejects=ctx.get_config('max_judge_rejects', DEFAULT_MAX_JUDGE_REJECTS),
