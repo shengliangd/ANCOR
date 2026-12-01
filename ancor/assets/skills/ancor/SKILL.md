@@ -17,8 +17,13 @@ your entry actually exposes; do not invent tool names.
 | MCP tool | CLI equivalent |
 |---|---|
 | `ancor_overview` | `ancor core overview` |
+| `ancor_request_show` | `ancor core request show <id>` |
 | `ancor_request_get` | `ancor core request get <id> --include-content` |
 | `ancor_request_read` | `ancor core request read <id>` |
+| `ancor_goal_list` | `ancor core goal list` |
+| `ancor_goal_get` | `ancor core goal get <goal_id>` |
+| `ancor_note_list` | `ancor core note list <request_id>` |
+| `ancor_note_get` | `ancor core note get <request_id> <note_id>` |
 | `ancor_change_get` | `ancor core change get <change or confirmation reference>` |
 | `ancor_change_history` | `ancor core change history <request>` |
 | `ancor_question_list` | `ancor core question list` |
@@ -32,6 +37,14 @@ your entry actually exposes; do not invent tool names.
 | `ancor_request_accept_propose` | `ancor core request accept <id>` |
 | `ancor_request_changes_propose` | `ancor core request request-changes <id> --feedback ...` |
 | `ancor_signal_propose` | `ancor core signal <text>` (informational; no formal change) |
+
+For progress questions (e.g. "what is the status/progress of X" or `/ancor show <id>`),
+prefer `ancor core request show <id>`: it returns active goals with inline `handoff`
+(`verified_progress`, `next_step`, `artifact_refs`), recent terminal goal summaries,
+recent notifications, and recent notes without historical `budget.constraints` bloat.
+Only call `ancor core request get <id> --include-content` when revising or auditing
+the full requirement text, and `ancor core goal get <goal_id>` only when you need one
+specific goal's full objective or result payload.
 
 Reads are always safe. Every formal mutation is **proposal-only**: it writes a frozen
 confirmation file and returns a `confirmation.reference`; it does not commit.

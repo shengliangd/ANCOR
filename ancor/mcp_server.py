@@ -254,6 +254,15 @@ def build_role_tools(
 
     methods = {
         'get_context': _get_context,
+        'request_show': lambda args: core.request_show(
+            args['request_id'],
+            include_content=bool(args.get('include_content', False)),
+            include_history=bool(args.get('include_history', False)),
+            recent_goal_limit=args.get('recent_goals', 5),
+            recent_notification_limit=args.get('recent_notifications', 3),
+            recent_note_limit=args.get('recent_notes', 3),
+            include_events=(role == 'root'),
+        ),
         'visualize': lambda args: core.visualize(request_id=args.get('request_id'), output_path=args.get('output_path')),
         'ack_events': lambda args: core.event_ack(args['event_ids'], reason=args.get('reason')),
         'notify': _notify,
@@ -335,31 +344,6 @@ def build_role_tools(
         change_properties = atomic_defs['ancor_change'][1]
 
     definitions, handlers = build_surface(role=surface_role, methods=methods, change_properties=change_properties)
-
-    if is_web_interactor:
-        definitions['ancor_goal_list'] = (
-            'List active (or all) /goal nodes in the execution tree (read-only).',
-            {
-                'request_id': {'type': 'string'},
-                'parent_goal_id': {'type': 'string'},
-                'status': {'type': 'string'},
-                'include_terminal': {'type': 'boolean'},
-            },
-            [],
-        )
-        handlers['goal_list'] = methods['goal_list']
-        definitions['ancor_goal_get'] = (
-            'Read one /goal node, its children, active handles, handoff, and shifts (read-only).',
-            {'goal_id': {'type': 'string', 'minLength': 1}},
-            ['goal_id'],
-        )
-        handlers['goal_get'] = methods['goal_get']
-        definitions['ancor_cluster_status'] = (
-            'Inspect global active resource utilization across active goals (read-only).',
-            {},
-            [],
-        )
-        handlers['cluster_status'] = methods['cluster_status']
 
     # Cross-backend ANCOR Memory tools (role-scoped read/write; judge is read-only & cannot see episodes).
     definitions['ancor_memory_index'] = (

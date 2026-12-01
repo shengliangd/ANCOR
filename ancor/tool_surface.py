@@ -309,6 +309,19 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         {}, [], lambda _args: methods['get_context']({}),
     )
     add(
+        'ancor_request_show',
+        'Read a compact progress view of one request: active goals with inline handoff, recent terminal goal summaries, recent notifications, and recent notes.',
+        {
+            'request_id': TEXT,
+            'include_content': BOOLEAN,
+            'include_history': BOOLEAN,
+            'recent_goals': LIMIT,
+            'recent_notifications': LIMIT,
+            'recent_notes': LIMIT,
+        },
+        ['request_id'], methods['request_show'],
+    )
+    add(
         'ancor_request_get',
         'Read one request and its current state, active goals, and judge verdicts. Expand content or history when needed.',
         {
@@ -320,6 +333,32 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
             'include_closed_notifications': BOOLEAN,
         },
         ['request_id'], lambda args: methods['get_context'](args),
+    )
+    add(
+        'ancor_goal_list', 'List active (or all) /goal nodes in the execution tree (read-only).',
+        {'request_id': OPTIONAL_TEXT, 'parent_goal_id': OPTIONAL_TEXT,
+         'status': OPTIONAL_TEXT, 'include_terminal': BOOLEAN}, [],
+        methods['goal_list'],
+    )
+    add(
+        'ancor_goal_get', 'Read one /goal node, its subtree, active handles, handoff, and latest GoalResult (read-only).',
+        {'goal_id': TEXT}, ['goal_id'],
+        methods['goal_get'],
+    )
+    add(
+        'ancor_note_list', 'List bounded Root Agent working-note previews for one request (read-only).',
+        {'request_id': TEXT, 'limit': LIMIT, 'include_deleted': BOOLEAN}, ['request_id'],
+        delegate('note', {'action': 'list'}),
+    )
+    add(
+        'ancor_note_get', 'Read one complete Root Agent working note (read-only).',
+        {'request_id': TEXT, 'note_id': TEXT}, ['request_id', 'note_id'],
+        delegate('note', {'action': 'get'}),
+    )
+    add(
+        'ancor_cluster_status', 'Inspect global active resource utilization across all active goal subtrees (read-only).',
+        {}, [],
+        methods['cluster_status'],
     )
     add(
         'ancor_visualize',
@@ -409,35 +448,9 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         lambda args: methods['get_context'](args),
     )
     add(
-        'ancor_note_list', 'List bounded Root Agent working-note previews for one request.',
-        {'request_id': TEXT, 'limit': LIMIT, 'include_deleted': BOOLEAN}, ['request_id'],
-        delegate('note', {'action': 'list'}),
-    )
-    add(
-        'ancor_note_get', 'Read one complete Root Agent working note.',
-        {'request_id': TEXT, 'note_id': TEXT}, ['request_id', 'note_id'],
-        delegate('note', {'action': 'get'}),
-    )
-    add(
         'ancor_note_history', 'Read retained revisions of one Root Agent working note.',
         {'request_id': TEXT, 'note_id': TEXT}, ['request_id', 'note_id'],
         delegate('note', {'action': 'history'}),
-    )
-    add(
-        'ancor_goal_list', 'List active (or all) /goal nodes in the execution tree.',
-        {'request_id': OPTIONAL_TEXT, 'parent_goal_id': OPTIONAL_TEXT,
-         'status': OPTIONAL_TEXT, 'include_terminal': BOOLEAN}, [],
-        methods['goal_list'],
-    )
-    add(
-        'ancor_goal_get', 'Read one /goal node, its subtree, active handles, and latest GoalResult.',
-        {'goal_id': TEXT}, ['goal_id'],
-        methods['goal_get'],
-    )
-    add(
-        'ancor_cluster_status', 'Inspect global active resource utilization across all active goal subtrees.',
-        {}, [],
-        methods['cluster_status'],
     )
     add(
         'ancor_event_ack', 'Acknowledge only event IDs whose consequences have been handled.',

@@ -69,10 +69,13 @@ def register_core_parser(subparsers) -> None:
     r_get.add_argument('--include-content', action='store_true')
     r_get.add_argument('--include-history', action='store_true')
 
-    r_show = req_sub.add_parser('show', help='Alias for request get')
+    r_show = req_sub.add_parser('show', help='Compact progress view for one request (active goals with handoff, recent history)')
     r_show.add_argument('request_id')
     r_show.add_argument('--include-content', action='store_true')
     r_show.add_argument('--include-history', action='store_true')
+    r_show.add_argument('--recent-goals', type=int, default=5)
+    r_show.add_argument('--recent-notifications', type=int, default=3)
+    r_show.add_argument('--recent-notes', type=int, default=3)
 
     r_read = req_sub.add_parser('read')
     r_read.add_argument('request_id')
@@ -264,6 +267,9 @@ def register_core_parser(subparsers) -> None:
     nt_sub = nt.add_subparsers(dest='core_action', required=True)
     n_list = nt_sub.add_parser('list')
     n_list.add_argument('request_id')
+    n_get = nt_sub.add_parser('get')
+    n_get.add_argument('request_id')
+    n_get.add_argument('note_id')
     n_add = nt_sub.add_parser('add')
     n_add.add_argument('request_id')
     n_add.add_argument('--body', required=True)
@@ -367,11 +373,20 @@ def handle_core(args: argparse.Namespace) -> int:
         if domain == 'request':
             if action == 'list':
                 return _emit(core.request_list(include_closed=args.include_closed))
-            if action in {'get', 'show'}:
+            if action == 'get':
                 return _emit(core.request_get(
                     args.request_id,
                     include_content=args.include_content,
                     include_history=args.include_history,
+                ))
+            if action == 'show':
+                return _emit(core.request_show(
+                    args.request_id,
+                    include_content=args.include_content,
+                    include_history=args.include_history,
+                    recent_goal_limit=args.recent_goals,
+                    recent_notification_limit=args.recent_notifications,
+                    recent_note_limit=args.recent_notes,
                 ))
             if action == 'read':
                 return _emit(core.request_read(args.request_id, goal_id=args.goal_id))
@@ -566,6 +581,8 @@ def handle_core(args: argparse.Namespace) -> int:
         if domain == 'note':
             if action == 'list':
                 return _emit(core.note_list(args.request_id))
+            if action == 'get':
+                return _emit(core.note_get(args.request_id, args.note_id))
             if action == 'add':
                 return _emit(core.note_add(args.request_id, args.body, actor=actor))
 

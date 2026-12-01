@@ -14,7 +14,7 @@ from typing import Any
 
 from .atomic_tools import question_ref
 from .config import AncorConfig, load_config
-from .goals import GoalStore
+from .goals import ACTIVE_GOAL_STATUSES, ACTIVE_HANDLE_STATUSES, GoalStore
 from .judge import JudgeGate
 from .memory import MemoryStore
 from .notification import COMPLETION_MAX_CHARS, NotificationOutbox
@@ -37,6 +37,7 @@ from .views import (
     notification_detail,
     notification_selection,
     notification_summary,
+    preview,
     request_content,
     request_counts,
     request_detail,
@@ -251,6 +252,162 @@ class AncorCore:
                 bounded_latest([transition_summary(e) for e in transitions], TRANSITION_LIMIT, before_id=before_id)
                 if include_history else {'count': len(transitions)}
             )
+        if include_events:
+            pending = self.store.pending_events()
+            req_events = [e for e in pending if (e.get('payload') or {}).get('request_id') == request_id]
+            result['pending_events'] = collection(
+                event_summaries(req_events, 50, exact_via=True), total=len(req_events))
+        return result
+
+    @staticmethod
+    def _clean_goal_view(goal: dict) -> dict:
+        """Remove redundant raw JSON columns that are already decoded as structured fields."""
+        return {
+            k: v for k, v in goal.items()
+            if k not in {'result_json', 'handoff_json', 'checklist_json'}
+        }
+
+    @staticmethod
+    def _compact_active_goal(goal: dict) -> dict:
+        obj_preview, obj_truncated = preview(goal.get('objective') or '', 240)
+        handles = [
+            {
+                'handle_id': h.get('handle_id'),
+                'status': h.get('status', 'running'),
+                **({'usage': h['usage']} if h.get('usage') else {}),
+            }
+            for h in (goal.get('external_job_ids') or [])
+            if h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
+        ]
+        item: dict[str, Any] = {
+            'goal_id': goal['goal_id'],
+            'parent_goal_id': goal['parent_goal_id'],
+            'generation': goal['generation'],
+            'status': goal['status'],
+            'paused_by_ancestor': goal.get('paused_by_ancestor'),
+            'objective_preview': obj_preview,
+            'budget_limits': (goal.get('budget') or {}).get('limits') or {},
+            'active_handles': handles,
+            'needs_wake': goal.get('needs_wake'),
+            'pid': goal.get('pid'),
+            'updated_at': goal.get('updated_at'),
+            'handoff': goal.get('handoff'),
+            'exact_via': {'command': f"ancor core goal get {goal['goal_id']}"},
+        }
+        if obj_truncated:
+            item['objective_truncated'] = True
+        if goal.get('checklist'):
+            item['checklist'] = goal['checklist']
+        return item
+
+    @staticmethod
+    def _compact_terminal_goal(goal: dict) -> dict:
+        obj_preview, _ = preview(goal.get('objective') or '', 140)
+        item: dict[str, Any] = {
+            'goal_id': goal['goal_id'],
+            'parent_goal_id': goal['parent_goal_id'],
+            'generation': goal['generation'],
+            'status': goal['status'],
+            'objective_preview': obj_preview,
+            'updated_at': goal.get('updated_at'),
+            'exact_via': {'command': f"ancor core goal get {goal['goal_id']}"},
+        }
+        result = goal.get('result')
+        if isinstance(result, dict):
+            summary = result.get('summary')
+            if summary:
+                summary_preview, summary_truncated = preview(str(summary), 240)
+                item['result_summary'] = summary_preview
+                if summary_truncated:
+                    item['result_summary_truncated'] = True
+            if result.get('open_issues'):
+                item['open_issues_count'] = len(result['open_issues'])
+            if result.get('artifacts'):
+                item['artifacts_count'] = len(result['artifacts'])
+        elif isinstance(goal.get('handoff'), dict) and goal['handoff'].get('next_step'):
+            next_preview, _ = preview(str(goal['handoff']['next_step']), 160)
+            item['handoff_next_step'] = next_preview
+        return item
+
+    def request_show(
+        self,
+        request_id: str,
+        *,
+        include_content: bool = False,
+        include_history: bool = False,
+        recent_goal_limit: int = 5,
+        recent_notification_limit: int = 3,
+        recent_note_limit: int = 3,
+        include_events: bool = True,
+    ) -> dict:
+        """Compact progress-oriented view of one request (avoids historical constraint bloat)."""
+        request_id = self.store.resolve_request_id(request_id)
+        request = self.store.get_request(request_id)
+        goals = self.goal_store.list_goals(request_id=request_id, include_terminal=True)
+        active_goals = [g for g in goals if g['status'] in ACTIVE_GOAL_STATUSES]
+        terminal_goals = [g for g in goals if g['status'] not in ACTIVE_GOAL_STATUSES]
+        terminal_goals.sort(
+            key=lambda g: (float(g.get('updated_at') or g.get('created_at') or 0.0), g['goal_id']),
+            reverse=True,
+        )
+        verdicts = self.judge_gate.list_verdicts(request_id)
+        notification_rows = self._notifications()
+        relevant = [row for row in notification_rows if row.get('request_id') == request_id]
+        actionable = actionable_notifications(relevant)
+        selected_actionable = notification_selection(actionable, 10)
+        recent_notifs = notification_selection(relevant, max(0, int(recent_notification_limit)))
+        notes_res = self.store.list_notes(
+            request_id, limit=max(0, int(recent_note_limit)), include_deleted=False)
+        recent_notes = notes_res['items']
+        notes_total = notes_res['count']
+        content = request_content(
+            self.store.content(request_id), request['brief'], expanded=include_content)
+        grants = self.store.active_grants(request_id)
+        open_questions = [
+            question_ref(q) for q in self.store.questions(request_id) if q['state'] == 'open'
+        ]
+        result: dict[str, Any] = {
+            'request': request_detail(request, include_text=False, include_audit=include_history),
+            'content': content,
+            'grants': (
+                collection([{k: g[k] for k in ('id', 'action', 'target', 'scope')} for g in grants])
+                if include_content else {'count': len(grants)}
+            ),
+            'active_goals': collection([self._compact_active_goal(g) for g in active_goals]),
+            'recent_goals': collection(
+                [self._compact_terminal_goal(g) for g in terminal_goals[:max(0, int(recent_goal_limit))]],
+                total=len(terminal_goals),
+            ),
+            'judge_verdicts': collection(verdicts[-3:], total=len(verdicts)),
+            'questions': collection(open_questions),
+            'notifications': collection(
+                [notification_summary(row, exact_via=True) for row in selected_actionable],
+                total=len(actionable),
+            ),
+            'recent_notifications': collection(
+                [notification_summary(row, exact_via=True) for row in recent_notifs],
+                total=len(relevant),
+            ),
+            'recent_notes': collection(
+                [note_summary(n) for n in recent_notes],
+                total=notes_total,
+            ),
+            'counts': {
+                'goals': {
+                    'total': len(goals),
+                    'active': len(active_goals),
+                    'terminal': len(terminal_goals),
+                },
+                'notifications': notification_counts(relevant),
+                'open_questions': len(open_questions),
+                'notes': notes_total,
+            },
+        }
+        if include_history:
+            transitions = self.store.request_transitions(request_id)
+            if transitions:
+                result['transitions'] = bounded_latest(
+                    [transition_summary(e) for e in transitions], TRANSITION_LIMIT)
         if include_events:
             pending = self.store.pending_events()
             req_events = [e for e in pending if (e.get('payload') or {}).get('request_id') == request_id]
@@ -645,10 +802,12 @@ class AncorCore:
     # --- Notes ---
 
     def note_list(self, request_id: str, *, limit: int = 50, include_deleted: bool = False) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         res = self.store.list_notes(request_id, limit=limit, include_deleted=include_deleted)
         return collection([note_summary(n) for n in res['items']], total=res['count'])
 
     def note_get(self, request_id: str, note_id: str) -> dict:
+        request_id = self.store.resolve_request_id(request_id)
         return note_detail(self.store.get_note(request_id, note_id))
 
     def note_history(self, request_id: str, note_id: str) -> dict:
@@ -734,11 +893,14 @@ class AncorCore:
             status=status,
             include_terminal=include_terminal,
         )
-        return collection(goals)
+        return collection([self._clean_goal_view(g) for g in goals])
 
     def goal_get(self, goal_id: str) -> dict:
-        goal = self.goal_store.get_goal(goal_id)
-        children = self.goal_store.list_goals(parent_goal_id=goal_id, include_terminal=True)
+        goal = self._clean_goal_view(self.goal_store.get_goal(goal_id))
+        children = [
+            self._clean_goal_view(g)
+            for g in self.goal_store.list_goals(parent_goal_id=goal_id, include_terminal=True)
+        ]
         return {
             'goal': goal,
             'children': collection(children),
