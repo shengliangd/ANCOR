@@ -75,13 +75,13 @@ def test_shipped_adapters_and_named_routes_remain_configurable(tmp_path):
     from ancor.backends.registry import ADAPTER_CLASSES
     from ancor.installer import TARGETS
 
-    assert set(ADAPTER_CLASSES) == {'codex', 'dsh'}
+    assert set(ADAPTER_CLASSES) == {'agy', 'codex', 'dsh'}
     assert set(TARGETS) == {'codex', 'hermes'}
     path = tmp_path / 'config.yaml'
     path.write_text(default_config_yaml(tmp_path / 'requests.db'))
     config = load_config(path)
-    assert set(config.backends) == {'codex', 'dsh'}
-    assert config.default_backend == 'codex'
+    assert set(config.backends) == {'agy', 'codex', 'dsh'}
+    assert config.default_backend == 'agy'
 
     path.write_text('backends:\n  research:\n    adapter: codex\n')
     config = load_config(path)
@@ -90,7 +90,7 @@ def test_shipped_adapters_and_named_routes_remain_configurable(tmp_path):
     assert route.backend.command == 'codex'
 
 
-@pytest.mark.parametrize('adapter', ['hermes', 'agy', 'unknown'])
+@pytest.mark.parametrize('adapter', ['hermes', 'unknown'])
 def test_unregistered_adapters_fail_explicitly(tmp_path, adapter):
     path = tmp_path / 'config.yaml'
     path.write_text(f'backends:\n  old:\n    adapter: {adapter}\n')

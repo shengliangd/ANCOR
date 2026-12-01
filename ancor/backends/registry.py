@@ -6,11 +6,13 @@ import time
 
 from ..config import AncorConfig, BackendConfig, CategoryRouteTarget
 from ..model_routing import CategoryError, DEFAULT_PROVIDER_COOLDOWN_SECONDS, normalize_category
+from .agy import AgyBackend
 from .base import ExecutionBackend, RoleName
 from .codex import CodexBackend
 from .dsh import DshBackend
 
 ADAPTER_CLASSES: dict[str, type[ExecutionBackend]] = {
+    'agy': AgyBackend,
     'codex': CodexBackend,
     'dsh': DshBackend,
 }
