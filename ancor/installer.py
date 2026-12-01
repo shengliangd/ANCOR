@@ -34,6 +34,12 @@ class TargetSpec:
 
 
 TARGETS: dict[str, TargetSpec] = {
+    'agy': TargetSpec(
+        name='agy',
+        description='Google Antigravity (~/.gemini/antigravity/skills/ancor)',
+        env_override='ANCOR_AGY_SKILLS_DIR',
+        default_rel_path='.gemini/antigravity/skills/ancor',
+    ),
     'codex': TargetSpec(
         name='codex',
         description='OpenAI Codex CLI (~/.codex/skills/ancor)',

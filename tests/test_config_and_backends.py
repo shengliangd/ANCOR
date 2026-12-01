@@ -76,7 +76,7 @@ def test_shipped_adapters_and_named_routes_remain_configurable(tmp_path):
     from ancor.installer import TARGETS
 
     assert set(ADAPTER_CLASSES) == {'agy', 'codex', 'dsh'}
-    assert set(TARGETS) == {'codex', 'hermes'}
+    assert set(TARGETS) == {'agy', 'codex', 'hermes'}
     path = tmp_path / 'config.yaml'
     path.write_text(default_config_yaml(tmp_path / 'requests.db'))
     config = load_config(path)
