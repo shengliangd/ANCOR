@@ -53,6 +53,22 @@ export const api = {
     ),
 
   getRequest: (id: string) => reqJSON<RequestDetailPayload>(`/requests/${encodeURIComponent(id)}`),
+  getRequestOrganization: () =>
+    reqJSON<{ groups: Array<{ id: string; name: string; collapsed: boolean; requestIds: string[] }>; ungroupedOrder: string[]; ungroupedCollapsed: boolean }>(
+      '/requests/organization',
+    ),
+  saveRequestOrganization: (body: {
+    groups: Array<{ id: string; name: string; collapsed: boolean; requestIds: string[] }>;
+    ungroupedOrder: string[];
+    ungroupedCollapsed: boolean;
+  }) =>
+    reqJSON<{ groups: Array<{ id: string; name: string; collapsed: boolean; requestIds: string[] }>; ungroupedOrder: string[]; ungroupedCollapsed: boolean }>(
+      '/requests/organization',
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      },
+    ),
   acceptRequest: (id: string) => reqJSON<Record<string, any>>(`/requests/${encodeURIComponent(id)}/accept`, { method: 'POST' }),
   artifactURL: (id: string, path: string) => `${BASE}/requests/${encodeURIComponent(id)}/artifact?${new URLSearchParams({ path })}`,
   previewArtifact: (id: string, path: string) => reqJSON<{ content: string; truncated: boolean }>(
@@ -90,6 +106,17 @@ export const api = {
     reqJSON<Record<string, any>>('/signals', { method: 'POST', body: JSON.stringify({ text }) }),
 
   systemStatus: () => reqJSON<Record<string, any>>('/system/status'),
+
+  updateCategories: (
+    categories: Record<
+      string,
+      { backend: string; args: string[]; fallbacks: Array<{ backend: string; args: string[] }> }
+    >
+  ) =>
+    reqJSON<{ categories: Record<string, any>; persisted: boolean }>('/system/categories', {
+      method: 'PUT',
+      body: JSON.stringify({ categories }),
+    }),
 
   memoryIndex: (q?: string) =>
     reqJSON<{ items: Array<Record<string, any>> }>(

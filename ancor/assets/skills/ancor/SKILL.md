@@ -51,14 +51,26 @@ confirmation file and returns a `confirmation.reference`; it does not commit.
 
 ## Proposal and confirmation flow
 
-1. Run a proposal command (for example `ancor core request create --json ...`).
-   The result contains `confirmation.reference` and
-   `confirmation.path`; it does not contain the proposal body.
-2. Open `confirmation.path` with your harness's file viewer / show / read tool. If that path is outside the files your harness can display, pass `--proposal-dir <workspace-readable-dir>` when proposing, or regenerate the same proposal with `ancor core --proposal-dir <dir> change file <reference>`.
-   Do not paste the file body into chat yourself, and do not paraphrase it as the
-   authoritative proposal.
-3. Ask the user to confirm that exact `confirmation.reference`.
-4. After the user confirms, commit only the frozen proposal:
+1. When clarifying ambiguous intent, presenting choices (such as answering open
+   questions or selecting among pending proposals), or asking for confirmation,
+   prefer the current harness's native interactive questioning / choice UI when
+   available rather than listing numbered options in plain chat text; fall back
+   to concise chat text when unavailable.
+2. Run a proposal command (for example `ancor core request create --json ...`).
+   The result contains `confirmation.reference`, `confirmation.summary`,
+   `confirmation.path`, `confirmation.file_url`, and optionally
+   `confirmation.web_url`; it does not contain the proposal body.
+3. Show the user `confirmation.summary` together with a clickable Markdown link
+   to `confirmation.path` (using `confirmation.file_url`, and
+   `confirmation.web_url` when present). If the default path is outside what the
+   current harness can open, pass `--proposal-dir <readable-dir>` when proposing
+   or regenerate with `ancor core --proposal-dir <dir> change file <reference>`.
+   Do not read the proposal file back into chat, do not paste the file body into
+   chat, and do not paraphrase it as the authoritative proposal.
+4. Ask the user to confirm that exact `confirmation.reference` (using the
+   harness's native choice UI when available, e.g. confirm `<reference>` /
+   request changes / cancel).
+5. After the user confirms, commit only the frozen proposal:
 
    ```bash
    ancor core change commit <reference>
@@ -67,8 +79,9 @@ confirmation file and returns a `confirmation.reference`; it does not commit.
    The commit command accepts no title, fields, operations, or other proposal
    content. It commits exactly the stored proposal. Do not create a second
    proposal and commit that instead.
-5. If the user wants changes, propose again and show the new file/`confirmation.reference`.
-   The old `confirmation.reference` does not authorize the new content.
+6. If the user wants changes, propose again and show the new link and
+   `confirmation.reference`. The old `confirmation.reference` does not authorize
+   the new content.
 
 If the user only says "confirm" and exactly one proposal is pending, use that
 proposal's `confirmation.reference`; if several are pending, ask which one.

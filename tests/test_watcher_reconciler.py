@@ -1,11 +1,10 @@
-"""Tests for zero-LLM GoalWatcher, Crash-Safe GoalReconciler, and GoalRunner (2-profile Plan A)."""
+"""Tests for zero-LLM GoalWatcher, Crash-Safe GoalReconciler, and GoalRunner."""
 import json
 import sys
 
 from ancor.goals import GoalStore
-from ancor.quota_guard import QuotaGuard
 from ancor.store import Store
-from ancor.watcher import FileClusterBackend, GoalReconciler, GoalRunner, GoalWatcher
+from ancor.watcher import GoalReconciler, GoalRunner, GoalWatcher
 
 
 def _create_goal(tmp_path, now_box):
@@ -18,7 +17,6 @@ def _create_goal(tmp_path, now_box):
     )
     rid = store.commit_change(p['id'], 'confirm-1')['request_id']
     goals = GoalStore(store, clock=lambda: now_box[0])
-    backend = FileClusterBackend(tmp_path / 'cluster.json', clock=lambda: now_box[0])
     g = goals.spawn_goal({
         'goal_id': 'g_watch',
         'request_ref': {'id': rid, 'generation': 1},
@@ -27,65 +25,54 @@ def _create_goal(tmp_path, now_box):
         'scope': {'readable_requests': [rid], 'can_ask_human': False},
         'budget': {'limits': {'gpu.alaya': 2, 'wall_hours': 2}, 'allowed': {'clusters': ['alaya']}},
     })
-    return store, goals, backend, g
+    return store, goals, g
 
 
 def test_watcher_zero_llm_poll_and_drain_pause_semantics(tmp_path):
     now = [1000.0]
-    _store, goals, backend, _g = _create_goal(tmp_path, now)
-    guard = QuotaGuard(goals, backend)
-    guard.acquire(usage={'gpu.alaya': 2}, tags={'clusters': 'alaya'}, handle_id='dlc_1', goal_id='g_watch')
-    goals.mark_waiting_external('g_watch')
+    _store, goals, _g = _create_goal(tmp_path, now)
+    marker = tmp_path / 'finished.json'
+    goals.wait_goal('g_watch', watch_path=str(marker), reason='waiting dlc_1', usage={'gpu.alaya': 2})
 
-    watcher = GoalWatcher(goals, backend, clock=lambda: now[0])
+    watcher = GoalWatcher(goals, clock=lambda: now[0])
     assert watcher.poll() == {'transitions': [], 'timeouts': [], 'woken_goals': []}
 
     goals.pause_goal('g_watch', mode='drain')
     goals.settle_stops(process_killer=lambda _: True)
-    backend.set_status('dlc_1', 'succeeded', detail='val_sr=0.74')
+    marker.write_text('{"val_sr": 0.74}')
     poll2 = watcher.poll()
-    assert len(poll2['transitions']) == 1
     assert poll2['woken_goals'] == []
     paused_goal = goals.get_goal('g_watch')
     assert paused_goal['status'] == 'paused'
     assert paused_goal['needs_wake'] is False
-    assert paused_goal['pending_signals'][-1]['payload']['handle_id'] == 'dlc_1'
 
     goals.resume_goal('g_watch')
     resumed = goals.get_goal('g_watch')
-    assert resumed['status'] == 'running'
-    assert resumed['needs_wake'] is True
+    assert resumed['status'] == 'waiting_external'
+    poll3 = watcher.poll()
+    assert poll3['woken_goals'] == ['g_watch']
+    assert goals.get_goal('g_watch')['status'] == 'running'
+    assert goals.get_goal('g_watch')['needs_wake'] is True
 
 
-def test_watcher_wakes_on_handle_transition_and_wall_clock_timeout(tmp_path):
+def test_watcher_wakes_on_wall_clock_timeout(tmp_path):
     now = [1000.0]
-    _store, goals, backend, _g = _create_goal(tmp_path, now)
-    guard = QuotaGuard(goals, backend)
-    guard.acquire(usage={'gpu.alaya': 1}, tags={'clusters': 'alaya'}, handle_id='dlc_2', goal_id='g_watch')
-    goals.mark_waiting_external('g_watch')
+    _store, goals, _g = _create_goal(tmp_path, now)
+    goals.wait_goal('g_watch', wake_after_seconds=99999, reason='long wait', usage={'gpu.alaya': 1})
 
-    watcher = GoalWatcher(goals, backend, clock=lambda: now[0])
-    backend.set_status('dlc_2', 'failed', detail='OOM')
-    poll = watcher.poll()
-    assert poll['woken_goals'] == ['g_watch']
-    g = goals.get_goal('g_watch')
-    assert g['status'] == 'running'
-    assert g['pending_signals'][-1]['payload']['status'] == 'failed'
-
-    goals.consume_signals('g_watch')
+    watcher = GoalWatcher(goals, clock=lambda: now[0])
     now[0] += 3 * 3600
-    assert len(watcher.poll()['timeouts']) == 1
+    poll = watcher.poll()
+    assert len(poll['timeouts']) == 1
+    assert poll['woken_goals'] == ['g_watch']
     assert watcher.poll()['timeouts'] == []
 
 
 def test_crash_safe_reconciler(tmp_path):
     now = [2000.0]
-    _store, goals, backend, _g = _create_goal(tmp_path, now)
+    _store, goals, _g = _create_goal(tmp_path, now)
     rid = goals.get_goal('g_watch')['request_id']
-    guard = QuotaGuard(goals, backend)
-
-    guard.acquire(usage={'gpu.alaya': 1}, tags={'clusters': 'alaya'}, handle_id='cloud_j1', goal_id='g_watch')
-    goals.mark_waiting_external('g_watch')
+    goals.wait_goal('g_watch', wake_after_seconds=600, reason='cloud_j1', usage={'gpu.alaya': 1})
 
     goals.spawn_goal({
         'goal_id': 'g_crashed',
@@ -95,21 +82,21 @@ def test_crash_safe_reconciler(tmp_path):
         'scope': {'readable_requests': [rid], 'can_ask_human': False},
         'budget': {'limits': {'gpu.alaya': 1, 'wall_hours': 4}, 'allowed': {'clusters': ['alaya']}},
     })
-    guard.acquire(usage={'gpu.alaya': 1}, tags={'clusters': 'alaya'}, handle_id='cloud_j2', goal_id='g_crashed')
+    goals.set_resource_usage('g_crashed', {'gpu.alaya': 1})
     goals.set_process('g_crashed', 999999)
 
-    reconciler = GoalReconciler(goals, backend, clock=lambda: now[0], pid_alive=lambda pid: False)
+    reconciler = GoalReconciler(goals, clock=lambda: now[0], pid_alive=lambda pid: False)
     report = reconciler.reconcile()
     assert report['waiting_external'] == ['g_watch']
     assert report['recovered_running'] == ['g_crashed']
     g_rec = goals.get_goal('g_crashed')
     assert g_rec['pid'] is None and g_rec['needs_wake'] is True
-    assert g_rec['pending_signals'][-1]['payload']['external_handles'][0]['handle_id'] == 'cloud_j2'
+    assert g_rec['pending_signals'][-1]['payload']['resource_usage'] == {'gpu.alaya': 1.0}
 
 
 def test_goal_runner_launches_under_ancor_exec_with_role_and_goal_id(tmp_path):
     now = [3000.0]
-    _store, goals, _backend, _g = _create_goal(tmp_path, now)
+    _store, goals, _g = _create_goal(tmp_path, now)
     out_file = tmp_path / 'child_env.json'
 
     def toy_cmd(profile, session_id, prompt, *, resume, model_args=()):
@@ -139,7 +126,7 @@ def test_dispatch_returns_with_live_process_and_can_launch_more_work(tmp_path):
     import os
     import pytest
 
-    _, goals, _, goal = _create_goal(tmp_path, [3000.0])
+    _, goals, goal = _create_goal(tmp_path, [3000.0])
 
     async def scenario():
         runner = GoalRunner(goals, command_builder=lambda *a, **kw: [
@@ -184,7 +171,7 @@ def test_dispatch_returns_with_live_process_and_can_launch_more_work(tmp_path):
 
 def test_process_failure_retries_preserve_signals_and_eventually_notify_root(tmp_path):
     now = [4000.0]
-    store, goals, _, _ = _create_goal(tmp_path, now)
+    store, goals, _ = _create_goal(tmp_path, now)
     goals.signal_goal('g_watch', 'steer', {'message': 'do not lose this'})
     runner = GoalRunner(goals, command_builder=lambda *a, **kw: [sys.executable, '-c', 'raise SystemExit(2)'])
     for attempt in range(3):
@@ -206,7 +193,7 @@ def test_process_failure_retries_preserve_signals_and_eventually_notify_root(tmp
 
 def test_launch_failure_and_zero_exit_without_report_are_recoverable(tmp_path):
     import pytest
-    _, goals, _, _ = _create_goal(tmp_path, [4000.0])
+    _, goals, _ = _create_goal(tmp_path, [4000.0])
     goals.signal_goal('g_watch', 'steer', {'message': 'retain work'})
     runner = GoalRunner(goals, command_builder=lambda *a, **kw: ['/no/such/executable'])
     with pytest.raises(FileNotFoundError):
@@ -219,28 +206,23 @@ def test_launch_failure_and_zero_exit_without_report_are_recoverable(tmp_path):
     assert goals.get_goal('g_watch')['needs_wake']
 
 
-def test_watcher_preserves_concurrent_new_signals_and_handles(tmp_path):
-    _, goals, backend, _ = _create_goal(tmp_path, [1000.0])
-    goals.register_resource_usage('g_watch', handle_id='first')
-    backend.submit_handle(handle_id='first', goal_id='g_watch', usage={}, tags={})
-    backend.set_status('first', 'succeeded')
-    original = backend.query_handle
-    def query(handle_id, tags=None):
-        goals.signal_goal('g_watch', 'steer', {'message': 'arrived during poll'})
-        goals.register_resource_usage('g_watch', handle_id='second')
-        return original(handle_id, tags)
-    backend.query_handle = query
-    GoalWatcher(goals, backend).poll()
+def test_watcher_preserves_concurrent_new_signals(tmp_path):
+    now = [1000.0]
+    _, goals, _ = _create_goal(tmp_path, now)
+    marker = tmp_path / 'ready.json'
+    marker.write_text('ok')
+    goals.wait_goal('g_watch', watch_path=str(marker), reason='wait')
+    goals.signal_goal('g_watch', 'steer', {'message': 'arrived before poll'})
+    GoalWatcher(goals, clock=lambda: now[0]).poll()
     current = goals.get_goal('g_watch')
-    assert {h['handle_id'] for h in current['external_job_ids']} == {'first', 'second'}
-    assert any(s['payload'].get('message') == 'arrived during poll' for s in current['pending_signals'])
+    assert any(s['payload'].get('message') == 'arrived before poll' for s in current['pending_signals'])
 
 
 def test_reconciler_discovers_later_exit_of_orphan_without_repeating_wakeup(tmp_path):
-    _, goals, backend, _ = _create_goal(tmp_path, [1000.0])
+    _, goals, _ = _create_goal(tmp_path, [1000.0])
     goals.set_process('g_watch', 99999)
     alive = [True]
-    reconciler = GoalReconciler(goals, backend, pid_alive=lambda _: alive[0])
+    reconciler = GoalReconciler(goals, pid_alive=lambda _: alive[0])
     assert reconciler.reconcile()['still_alive'] == ['g_watch']
     alive[0] = False
     assert reconciler.reconcile()['recovered_running'] == ['g_watch']
@@ -250,12 +232,12 @@ def test_reconciler_discovers_later_exit_of_orphan_without_repeating_wakeup(tmp_
 
 def test_wait_goal_wakes_on_timer_and_watch_path(tmp_path):
     now = [1000.0]
-    _, goals, backend, _ = _create_goal(tmp_path, now)
+    _, goals, _ = _create_goal(tmp_path, now)
     marker = tmp_path / 'done.flag'
     res = goals.wait_goal('g_watch', wake_after_seconds=600, watch_path=str(marker), reason='wait for eval')
     assert res['status'] == 'waiting_external'
     assert goals.get_goal('g_watch')['status'] == 'waiting_external'
-    watcher = GoalWatcher(goals, backend, clock=lambda: now[0])
+    watcher = GoalWatcher(goals, clock=lambda: now[0])
     assert watcher.poll()['woken_goals'] == []
     marker.write_text('ok')
     polled = watcher.poll()
@@ -273,32 +255,34 @@ def test_wait_goal_wakes_on_timer_and_watch_path(tmp_path):
     assert any(t['event'] == 'scheduled_wake' for t in polled2['transitions'])
 
 
-def test_resource_release_and_terminal_goal_auto_release(tmp_path):
+def test_usage_snapshot_on_wait_and_handoff_and_terminal_auto_clear(tmp_path):
     now = [1000.0]
-    _, goals, _, _ = _create_goal(tmp_path, now)
-    goals.register_resource_usage('g_watch', handle_id='h1', usage={'gpu': 1})
-    goals.register_resource_usage('g_watch', handle_id='h2', usage={'gpu': 1})
+    _, goals, _ = _create_goal(tmp_path, now)
+    goals.handoff_goal(
+        'g_watch',
+        handoff={'verified_progress': ['started 2-gpu job'], 'next_step': 'wait'},
+        usage={'gpu': 2},
+    )
     assert goals.total_active_usage()['active_usage']['gpu'] == 2.0
 
-    rel = goals.release_resource_usage('g_watch', handle_id='h1', status='succeeded')
-    assert rel['released'] == ['h1']
+    goals.wait_goal('g_watch', wake_after_seconds=60, reason='scaled down', usage={'gpu': 1})
+    assert goals.total_active_usage()['active_usage']['gpu'] == 1.0
+
+    # Omitting usage preserves current snapshot
+    goals.wait_goal('g_watch', wake_after_seconds=60, reason='still 1 gpu')
     assert goals.total_active_usage()['active_usage']['gpu'] == 1.0
 
     goals.report_result('g_watch', {
         'goal_id': 'g_watch', 'request_generation': 1,
         'status': 'completed', 'summary': 'done',
     })
-    # Unreleased live handle on completed goal stays accounted until explicitly released
-    assert goals.total_active_usage()['active_usage']['gpu'] == 1.0
-    rel2 = goals.release_resource_usage('g_watch', status='released', detail='confirmed stopped')
-    assert rel2['released'] == ['h2']
     assert goals.total_active_usage()['active_usage'] == {}
     assert goals.subtree_active_usage('g_watch') == {}
 
 
 def test_update_goal_budget_dynamically(tmp_path):
     now = [1000.0]
-    _, goals, _, _ = _create_goal(tmp_path, now)
+    _, goals, _ = _create_goal(tmp_path, now)
     updated = goals.update_goal_budget(
         'g_watch', {'limits': {'gpu': 1}, 'constraints': ['yield 1 GPU']}, reason='yield to high priority')
     assert updated['budget']['limits']['gpu'] == 1
@@ -309,7 +293,7 @@ def test_update_goal_budget_dynamically(tmp_path):
 def test_blocked_goal_can_be_unblocked_in_place_by_parent(tmp_path):
     import pytest
     now = [1000.0]
-    _, goals, _, _ = _create_goal(tmp_path, now)
+    _, goals, _ = _create_goal(tmp_path, now)
     goals.bind_session('g_watch', 'sess-keep-context')
     goals.report_result('g_watch', {
         'goal_id': 'g_watch', 'request_generation': 1,

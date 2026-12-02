@@ -8,7 +8,7 @@ from typing import Any
 
 from ..config import load_config
 from ..core_api import AncorCore
-from ..goals import AttenuationError, QuotaExceededError
+from ..goals import AttenuationError
 from ..proposals import clean_proposal_files
 
 
@@ -33,7 +33,6 @@ def _emit(payload: Any) -> int:
 def _emit_error(exc: Exception) -> int:
     code = (
         'attenuation_violation' if isinstance(exc, AttenuationError) else
-        'quota_exceeded' if isinstance(exc, QuotaExceededError) else
         'forbidden' if isinstance(exc, PermissionError) else
         'not_found' if isinstance(exc, KeyError) else
         'invalid_request' if isinstance(exc, (ValueError, json.JSONDecodeError)) else
@@ -235,14 +234,6 @@ def register_core_parser(subparsers) -> None:
     res = sub.add_parser('resource', help='Resource accounting operations')
     res_sub = res.add_subparsers(dest='core_action', required=True)
     res_sub.add_parser('status')
-    res_acq = res_sub.add_parser('acquire')
-    res_acq.add_argument('goal_id')
-    res_acq.add_argument('--json', dest='json_payload', default=None)
-    res_rel = res_sub.add_parser('release')
-    res_rel.add_argument('goal_id')
-    res_rel.add_argument('--handle-id', default=None)
-    res_rel.add_argument('--status', default='released')
-    res_rel.add_argument('--detail', default=None)
 
     # question
     q = sub.add_parser('question', help='Question operations')
@@ -341,6 +332,13 @@ def register_core_parser(subparsers) -> None:
     m_wr.add_argument('--summary', default=None)
     m_wr.add_argument('--verified-at', default=None)
     m_wr.add_argument('--owner', default=None)
+    m_wr.add_argument('--supersedes', action='append', default=None)
+
+    m_ar = mem_sub.add_parser('archive')
+    m_ar.add_argument('paths', nargs='+')
+    m_ar.add_argument('--role', default='human')
+    m_ar.add_argument('--reason', default=None)
+    m_ar.add_argument('--superseded-by', default=None)
 
     m_pr = mem_sub.add_parser('prompt')
     m_pr.add_argument('--role', default='goal')
@@ -526,6 +524,7 @@ def handle_core(args: argparse.Namespace) -> int:
                     reason=payload.get('reason', args.reason),
                     handoff=payload.get('handoff'),
                     checklist=payload.get('checklist'),
+                    usage=payload.get('usage'),
                 ))
             if action == 'handoff':
                 payload = _read_json_arg(args.json_payload)
@@ -533,6 +532,7 @@ def handle_core(args: argparse.Namespace) -> int:
                     args.goal_id,
                     handoff=payload['handoff'],
                     checklist=payload.get('checklist'),
+                    usage=payload.get('usage'),
                 ))
             if action == 'shifts':
                 return _emit(core.goal_shifts(args.goal_id))
@@ -543,19 +543,6 @@ def handle_core(args: argparse.Namespace) -> int:
         if domain == 'resource':
             if action == 'status':
                 return _emit(core.cluster_status())
-            if action == 'acquire':
-                payload = _read_json_arg(args.json_payload)
-                return _emit(core.resource_acquire(
-                    args.goal_id,
-                    usage=payload.get('usage'),
-                    tags=payload.get('tags'),
-                    handle_id=payload.get('handle_id'),
-                    command=payload.get('command'),
-                    metadata=payload.get('metadata'),
-                ))
-            if action == 'release':
-                return _emit(core.resource_release(
-                    args.goal_id, handle_id=args.handle_id, status=args.status, detail=args.detail))
 
         if domain == 'question':
             if action == 'list':
@@ -637,6 +624,10 @@ def handle_core(args: argparse.Namespace) -> int:
                 content = payload.get('content') or args.content
                 if not content:
                     raise ValueError('memory write requires --content or --json with content')
+                raw_sup = payload.get('supersedes')
+                if isinstance(raw_sup, str):
+                    raw_sup = [raw_sup]
+                supersedes = raw_sup if raw_sup is not None else args.supersedes
                 return _emit(core.memory_write(
                     args.path,
                     content,
@@ -646,6 +637,14 @@ def handle_core(args: argparse.Namespace) -> int:
                     summary=payload.get('summary') or args.summary,
                     verified_at=payload.get('verified_at') or args.verified_at,
                     owner=payload.get('owner') or args.owner,
+                    supersedes=supersedes,
+                ))
+            if action == 'archive':
+                return _emit(core.memory_archive(
+                    args.paths,
+                    role=args.role,
+                    reason=args.reason,
+                    superseded_by=args.superseded_by,
                 ))
             if action == 'prompt':
                 return _emit({'prompt': core.memory_prompt_context(role=args.role, hostname=args.hostname)})

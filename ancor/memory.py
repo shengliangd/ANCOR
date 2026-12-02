@@ -5,11 +5,17 @@ Layout under ``~/.ancor/memory/``:
   - ``environment/*.md``    Objective host/cluster facts (scoped, dated via ``verified_at``)
   - ``playbooks/*.md``      Procedural runbooks & domain conventions (lazy-loaded via INDEX.md)
   - ``episodes/*.md``       Dated troubleshooting summaries (hidden from ``judge``)
+  - ``archive/<cat>/*.md``  Superseded or consolidated historical records (excluded from INDEX.md)
   - ``INDEX.md``            Auto-generated one-line table of contents (never hand-edited)
 
-Concurrency & Integrity:
-  - All writes take an exclusive ``fcntl.flock`` on ``.memory.lock`` and support optimistic
+Concurrency, Anti-Drift & Integrity:
+  - All writes/archives take an exclusive ``fcntl.flock`` on ``.memory.lock`` and support optimistic
     concurrency via ``expected_hash`` (SHA-256 of existing file content).
+  - Summaries are capped to single-line pointers (<= 120 chars), and ``INDEX.md`` has a dedicated
+    prompt budget separate from pinned ``principles``/``environment`` blocks so index entries are
+    never silently starved.
+  - Every write or archive is automatically committed to a local Git repository in the memory root
+    (when ``git`` is available) for full auditability and zero-loss rollback.
   - Derived SQLite FTS5 index (``.index.db``) is rebuilt lazily from Markdown files and can be
     deleted at any time without data loss.
 """
@@ -19,20 +25,29 @@ from contextlib import contextmanager
 from datetime import date, datetime
 import fcntl
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
+import subprocess
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 ALLOWED_CATEGORIES = frozenset({'principles', 'environment', 'playbooks', 'episodes'})
 WRITABLE_AGENT_CATEGORIES = frozenset({'environment', 'playbooks', 'episodes'})
 DEFAULT_STALE_DAYS = 30
-DEFAULT_PROMPT_CHAR_BUDGET = 6000
+MAX_SUMMARY_CHARS = 120
+DEFAULT_PROMPT_CHAR_BUDGET = 16000
+MAX_PINNED_ENV_CHARS = 8000
+MAX_INDEX_ITEMS = 120
 
 _FRONTMATTER_RE = re.compile(r'^---\s*\n(.*?)\n---\s*\n?', re.DOTALL)
 _SAFE_SEGMENT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_GITIGNORE_CONTENT = '.index.db\n.index.db-*\n.memory.lock\n*.tmp\n'
 
 
 def _sha256_text(text: str) -> str:
@@ -53,7 +68,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
         k = key.strip().lower()
         v = val.strip()
         if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-            v = v[1:-1]
+            v = v[1:-1].replace('\\"', '"')
         if k:
             meta[k] = v
     return meta, text[match.end():]
@@ -66,11 +81,13 @@ def _render_frontmatter(meta: dict[str, str], body: str) -> str:
         if key in meta and meta[key]:
             val = str(meta[key]).replace('\n', ' ').strip()
             if any(ch in val for ch in (':', '#', '"', "'")):
-                val = '"' + val.replace('"', '\\"') + '"'
+                val = '"' + val.replace('\\', '\\\\').replace('"', '\\"') + '"'
             lines.append(f'{key}: {val}')
     for key in sorted(meta):
         if key not in ordered and meta[key]:
             val = str(meta[key]).replace('\n', ' ').strip()
+            if any(ch in val for ch in (':', '#', '"', "'")):
+                val = '"' + val.replace('\\', '\\\\').replace('"', '\\"') + '"'
             lines.append(f'{key}: {val}')
     lines.append('---')
     clean_body = body.lstrip('\n')
@@ -91,24 +108,44 @@ def _first_summary_line(body: str) -> str:
     for line in body.splitlines():
         s = line.strip().lstrip('#').strip()
         if s:
-            return s[:140]
+            return s
     return ''
 
 
-class MemoryStore:
-    """Concurrency-safe, role-aware Markdown memory store with derived FTS5 search."""
+def _normalize_summary(summary: str | None, body: str = '', *, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+    raw = (summary or '').strip() or _first_summary_line(body)
+    cleaned = re.sub(r'\s+', ' ', raw.replace('\\"', '"')).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    clipped = cleaned[: max(1, max_chars - 1)].rstrip()
+    return clipped + '…'
 
-    def __init__(self, root: str | Path, *, stale_days: int = DEFAULT_STALE_DAYS, today_fn=None):
+
+class MemoryStore:
+    """Concurrency-safe, role-aware Markdown memory store with git audit trail and FTS5 search."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        stale_days: int = DEFAULT_STALE_DAYS,
+        today_fn=None,
+        git_enabled: bool = True,
+    ):
         self.root = Path(root).expanduser().resolve()
         self.stale_days = max(1, int(stale_days))
         self._today_fn = today_fn or date.today
+        self._git_enabled = bool(git_enabled)
         self._lock_path = self.root / '.memory.lock'
         self._index_db_path = self.root / '.index.db'
 
     def ensure_layout(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        for sub in ('environment', 'playbooks', 'episodes'):
+        for sub in ('environment', 'playbooks', 'episodes', 'archive'):
             (self.root / sub).mkdir(exist_ok=True)
+        gitignore = self.root / '.gitignore'
+        if not gitignore.is_file():
+            gitignore.write_text(_GITIGNORE_CONTENT, encoding='utf-8')
 
     @contextmanager
     def _locked(self):
@@ -119,6 +156,58 @@ class MemoryStore:
                 yield
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _run_git(self, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        if not self._git_enabled or not shutil.which('git'):
+            return None
+        env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'ANCOR Memory',
+            'GIT_AUTHOR_EMAIL': 'memory@ancor.local',
+            'GIT_COMMITTER_NAME': 'ANCOR Memory',
+            'GIT_COMMITTER_EMAIL': 'memory@ancor.local',
+        }
+        try:
+            return subprocess.run(
+                ['git', *args],
+                cwd=str(self.root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.debug('Memory git command %s failed: %s', args, exc)
+            return None
+
+    def ensure_git_repo(self) -> bool:
+        """Initialize local git repository in memory root if missing and commit baseline."""
+        if not self._git_enabled or not shutil.which('git'):
+            return False
+        self.ensure_layout()
+        if not (self.root / '.git').exists():
+            res = self._run_git(['init', '-q'])
+            if res is None or res.returncode != 0:
+                return False
+        self._git_commit('chore(memory): initialize baseline')
+        return (self.root / '.git').exists()
+
+    def _git_commit(self, message: str) -> bool:
+        if not self._git_enabled or not shutil.which('git'):
+            return False
+        if not (self.root / '.git').exists():
+            init_res = self._run_git(['init', '-q'])
+            if init_res is None or init_res.returncode != 0:
+                return False
+        add_res = self._run_git(['add', '-A'])
+        if add_res is None or add_res.returncode != 0:
+            return False
+        diff_res = self._run_git([' status', '--porcelain'] if False else ['status', '--porcelain'])
+        if diff_res is None or not diff_res.stdout.strip():
+            return False
+        commit_res = self._run_git(['commit', '-q', '--no-gpg-sign', '-m', message])
+        return bool(commit_res and commit_res.returncode == 0)
 
     def _normalize_rel_path(self, rel_path: str) -> tuple[str, str]:
         """Validate relative memory path and return (category, normalized_rel_path)."""
@@ -172,7 +261,7 @@ class MemoryStore:
             'owner': meta.get('owner') or ('human' if cat == 'principles' else 'agent'),
             'verified_at': verified_at,
             'stale': stale,
-            'summary': meta.get('summary') or _first_summary_line(body),
+            'summary': _normalize_summary(meta.get('summary'), body),
             'hash': _sha256_text(raw),
             'size_bytes': len(raw.encode('utf-8')),
         }
@@ -190,13 +279,23 @@ class MemoryStore:
             items.append(rec)
         return items
 
-    def render_index_markdown(self, *, role: str = 'human') -> str:
-        items = self.list_index(role=role)
+    def render_index_markdown(self, *, role: str = 'human', max_items: int = MAX_INDEX_ITEMS) -> str:
+        items = [item for item in self.list_index(role=role) if item['category'] != 'principles']
+        omitted = 0
+        if max_items > 0 and len(items) > max_items:
+            # Keep environment & playbooks prioritized, then newest episodes.
+            priority = {'environment': 0, 'playbooks': 1, 'episodes': 2}
+            ranked = sorted(
+                items,
+                key=lambda it: (priority.get(it['category'], 9), '' if it.get('verified_at') else 'z'),
+            )
+            kept_paths = {it['path'] for it in ranked[:max_items]}
+            omitted = len(items) - len(kept_paths)
+            items = [it for it in items if it['path'] in kept_paths]
+
         lines = ['# ANCOR Memory Index (auto-generated)', '']
         by_cat: dict[str, list[dict]] = {}
         for item in items:
-            if item['category'] == 'principles':
-                continue
             by_cat.setdefault(item['category'], []).append(item)
         for cat in ('environment', 'playbooks', 'episodes'):
             cat_items = by_cat.get(cat)
@@ -208,17 +307,20 @@ class MemoryStore:
                 if item['scope']:
                     flags.append(f"scope={item['scope']}")
                 if item['verified_at']:
-                    flags.append(f"verified={item['verified_at']}")
+                    flags.append(f"verified={item['verified_at'][:10]}")
                 if item['stale']:
                     flags.append('stale?')
                 meta_str = f" ({', '.join(flags)})" if flags else ''
                 lines.append(f"- `{item['path']}`{meta_str}: {item['summary']}")
             lines.append('')
+        if omitted > 0:
+            lines.append(f'_({omitted} additional entries omitted from index; query via `ancor_memory_search`)_')
+            lines.append('')
         return '\n'.join(lines).rstrip() + '\n'
 
     def _regenerate_index_file(self) -> None:
         self.ensure_layout()
-        content = self.render_index_markdown(role='human')
+        content = self.render_index_markdown(role='human', max_items=0)
         target = self.root / 'INDEX.md'
         tmp = target.with_suffix('.tmp')
         tmp.write_text(content, encoding='utf-8')
@@ -236,6 +338,95 @@ class MemoryStore:
         rec = self._doc_record(cat, norm, target)
         return {**rec, 'content': raw, 'body': body, 'meta': meta}
 
+    def _validate_archive_targets(
+        self,
+        paths: list[str],
+        *,
+        role: str,
+        exclude_norm: str | None = None,
+    ) -> list[tuple[str, str, Path]]:
+        is_agent = role in {'root', 'goal', 'judge', 'interactor'}
+        if role == 'judge':
+            raise PermissionError('judge role has read-only access to ANCOR memory')
+        validated: list[tuple[str, str, Path]] = []
+        seen: set[str] = set()
+        for raw_p in paths:
+            cat, norm = self._normalize_rel_path(raw_p)
+            if cat == 'principles':
+                raise PermissionError('principles.md cannot be archived')
+            if norm == exclude_norm or norm in seen:
+                continue
+            seen.add(norm)
+            src = self.root / norm
+            if not src.is_file():
+                continue
+            if is_agent:
+                meta, _ = _parse_frontmatter(src.read_text(encoding='utf-8'))
+                if meta.get('owner', '').lower() == 'human':
+                    raise PermissionError(f'{norm} has owner=human and cannot be archived by role {role!r}')
+            validated.append((cat, norm, src))
+        return validated
+
+    def _archive_validated_unlocked(
+        self,
+        targets: list[tuple[str, str, Path]],
+        *,
+        role: str,
+        reason: str | None = None,
+        superseded_by: str | None = None,
+    ) -> list[dict[str, str]]:
+        archived: list[dict[str, str]] = []
+        now_stamp = datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')
+        today_iso = self._today_fn().isoformat()
+        for cat, norm, src in targets:
+            raw = src.read_text(encoding='utf-8')
+            meta, body = _parse_frontmatter(raw)
+            meta['archived_at'] = today_iso
+            meta['archived_by'] = role
+            if superseded_by:
+                meta['superseded_by'] = superseded_by
+            if reason:
+                meta['archive_reason'] = reason.strip()
+            dest_dir = self.root / 'archive' / cat
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / src.name
+            if dest.exists():
+                stem = src.stem
+                dest = dest_dir / f'{stem}.{now_stamp}.md'
+            tmp = dest.with_suffix('.md.tmp')
+            tmp.write_text(_render_frontmatter(meta, body), encoding='utf-8')
+            tmp.replace(dest)
+            src.unlink(missing_ok=True)
+            archived.append({
+                'path': norm,
+                'archived_to': dest.relative_to(self.root).as_posix(),
+            })
+        return archived
+
+    def archive(
+        self,
+        rel_paths: str | list[str],
+        *,
+        role: str = 'human',
+        reason: str | None = None,
+        superseded_by: str | None = None,
+    ) -> dict[str, Any]:
+        """Soft-archive obsolete or consolidated memory documents into ``archive/<cat>/``."""
+        paths = [rel_paths] if isinstance(rel_paths, str) else list(rel_paths or [])
+        if not paths:
+            raise ValueError('at least one memory path is required to archive')
+        with self._locked():
+            self.ensure_layout()
+            targets = self._validate_archive_targets(paths, role=role)
+            archived = self._archive_validated_unlocked(
+                targets, role=role, reason=reason, superseded_by=superseded_by
+            )
+            if archived:
+                self._regenerate_index_file()
+                names = ', '.join(item['path'] for item in archived)
+                self._git_commit(f'memory({role}): archive {names}')
+            return {'archived': archived, 'count': len(archived)}
+
     def write(
         self,
         rel_path: str,
@@ -247,6 +438,7 @@ class MemoryStore:
         summary: str | None = None,
         verified_at: str | None = None,
         owner: str | None = None,
+        supersedes: list[str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip():
             raise ValueError('memory content must be a non-empty string')
@@ -275,6 +467,11 @@ class MemoryStore:
                         f'concurrent write conflict on {norm}: expected_hash={expected_hash}, current={existing_hash}'
                     )
 
+            archive_targets = (
+                self._validate_archive_targets(list(supersedes), role=role, exclude_norm=norm)
+                if supersedes else []
+            )
+
             if cat == 'principles':
                 final_text = content if content.endswith('\n') else content + '\n'
             else:
@@ -289,17 +486,28 @@ class MemoryStore:
                 elif 'owner' not in merged_meta:
                     merged_meta['owner'] = 'agent' if is_agent else 'human'
                 merged_meta['verified_at'] = verified_at or merged_meta.get('verified_at') or self._today_fn().isoformat()
-                if summary:
-                    merged_meta['summary'] = summary
-                elif 'summary' not in merged_meta:
-                    merged_meta['summary'] = _first_summary_line(body)
+                raw_sum = summary if summary is not None else merged_meta.get('summary')
+                merged_meta['summary'] = _normalize_summary(raw_sum, body)
                 final_text = _render_frontmatter(merged_meta, body)
 
             tmp = target.with_suffix('.md.tmp')
             tmp.write_text(final_text, encoding='utf-8')
             tmp.replace(target)
+
+            archived = (
+                self._archive_validated_unlocked(archive_targets, role=role, reason='superseded', superseded_by=norm)
+                if archive_targets else []
+            )
             self._regenerate_index_file()
-            return self._doc_record(cat, norm, target)
+            commit_msg = f'memory({role}): write {norm}'
+            if archived:
+                commit_msg += f" (supersedes {', '.join(a['path'] for a in archived)})"
+            self._git_commit(commit_msg)
+
+            rec = self._doc_record(cat, norm, target)
+            if archived:
+                rec['superseded'] = archived
+            return rec
 
     def _sync_fts_index(self) -> sqlite3.Connection:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -345,7 +553,7 @@ class MemoryStore:
             meta, body = _parse_frontmatter(raw)
             scope = meta.get('scope') or 'global'
             verified_at = meta.get('verified_at')
-            summary = meta.get('summary') or _first_summary_line(body)
+            summary = _normalize_summary(meta.get('summary'), body)
             conn.execute(
                 'INSERT OR REPLACE INTO memory_files(path, category, scope, verified_at, summary, mtime_ns, size_bytes) '
                 'VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -438,21 +646,21 @@ class MemoryStore:
     ) -> str:
         """Assemble a deterministic, KV-cache-friendly pinned memory block for a role.
 
-        Fixed order:
-          1. ``principles.md`` (human governance, read-only)
-          2. ``environment/*.md`` matching ``global`` or ``host:<hostname>``
-          3. Auto-generated ``INDEX.md`` (pointer table for lazy-loading playbooks/episodes)
+        Fixed order with separate budgets so ``INDEX.md`` is never silently starved
+        by verbose ``environment/*.md`` files:
+          1. ``principles.md`` + matching ``environment/*.md`` (capped at ``pinned_budget``)
+          2. Auto-generated ``INDEX.md`` (pointer table for lazy-loading playbooks/episodes)
         """
         if not self.root.exists():
             return ''
         host = (hostname or socket.gethostname()).strip().lower()
-        sections: list[str] = []
+        pinned_sections: list[str] = []
 
         p_file = self.root / 'principles.md'
         if p_file.is_file():
             text = p_file.read_text(encoding='utf-8').strip()
             if text:
-                sections.append('## ANCOR Principles (read-only)\n' + text)
+                pinned_sections.append('## ANCOR Principles (read-only)\n' + text)
 
         env_dir = self.root / 'environment'
         if env_dir.is_dir():
@@ -467,17 +675,32 @@ class MemoryStore:
                     ) else ''
                     env_blocks.append(f"### environment/{path.name}{stale_tag}\n{body.strip()}")
             if env_blocks:
-                sections.append('## ANCOR Environment Facts\n' + '\n\n'.join(env_blocks))
+                pinned_sections.append('## ANCOR Environment Facts\n' + '\n\n'.join(env_blocks))
 
+        index_block = ''
         index_md = self.render_index_markdown(role=role).strip()
         if index_md and len(index_md.splitlines()) > 1:
-            sections.append(
+            index_block = (
                 '## ANCOR Memory Index (lazy-load via ancor_memory_read / ancor_memory_search)\n' + index_md
             )
 
-        if not sections:
+        pinned_text = '\n\n'.join(pinned_sections)
+        if not pinned_text and not index_block:
             return ''
-        combined = '\n\n'.join(sections)
+        if not index_block:
+            if len(pinned_text) > max_chars:
+                return pinned_text[: max(0, max_chars - 32)].rstrip() + '\n... [memory truncated]\n'
+            return pinned_text
+
+        # Guarantee INDEX.md gets at least half of max_chars (or its full length when smaller).
+        pinned_budget = min(MAX_PINNED_ENV_CHARS, max(1000, max_chars // 2))
+        if len(pinned_text) + 2 + len(index_block) > max_chars and len(pinned_text) > pinned_budget:
+            pinned_text = (
+                pinned_text[: max(0, pinned_budget - 44)].rstrip()
+                + '\n... [environment truncated; read via ancor_memory_read]'
+            )
+
+        combined = f'{pinned_text}\n\n{index_block}' if pinned_text else index_block
         if len(combined) > max_chars:
             combined = combined[: max(0, max_chars - 32)].rstrip() + '\n... [memory truncated]\n'
         return combined

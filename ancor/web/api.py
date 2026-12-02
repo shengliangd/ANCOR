@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..backends import BackendRegistry
-from ..config import AncorConfig, save_web_active_preset
+from ..config import AncorConfig, _parse_categories, save_categories, save_web_active_preset
 from ..core_api import AncorCore
 from ..daemon import daemon_status
 from ..request_contract import FIELDS, LABELS
@@ -51,6 +51,19 @@ class SetInboxDimmedBody(BaseModel):
     dimmed: bool = True
 
 
+class RequestGroupBody(BaseModel):
+    id: str
+    name: str
+    collapsed: bool = False
+    requestIds: list[str] = Field(default_factory=list)
+
+
+class RequestOrganizationBody(BaseModel):
+    groups: list[RequestGroupBody] = Field(default_factory=list)
+    ungroupedOrder: list[str] = Field(default_factory=list)
+    ungroupedCollapsed: bool = False
+
+
 class CreateThreadBody(BaseModel):
     thread_id: str | None = None
     scope_key: str | None = None
@@ -71,6 +84,21 @@ class SendMessageBody(BaseModel):
 
 class SetActiveHarnessBody(BaseModel):
     preset_id: str = Field(min_length=1)
+
+
+class CategoryRouteTargetBody(BaseModel):
+    backend: str = Field(min_length=1)
+    args: list[str] = Field(default_factory=list)
+
+
+class CategoryEntryBody(BaseModel):
+    backend: str = Field(min_length=1)
+    args: list[str] = Field(default_factory=list)
+    fallbacks: list[CategoryRouteTargetBody] = Field(default_factory=list)
+
+
+class UpdateCategoriesBody(BaseModel):
+    categories: dict[str, CategoryEntryBody] = Field(default_factory=dict)
 
 
 class WriteMemoryBody(BaseModel):
@@ -295,6 +323,17 @@ def create_web_router(
 
     router = APIRouter()
     active_preset_ref = [config.web.active_preset]
+    categories_ref = [dict(config.categories)]
+
+    def _serialize_categories(cats: dict) -> dict[str, dict[str, Any]]:
+        return {
+            name: {
+                'backend': c.backend,
+                'args': list(c.args),
+                'fallbacks': [{'backend': fb.backend, 'args': list(fb.args)} for fb in c.fallbacks],
+            }
+            for name, c in cats.items()
+        }
 
     def _effective_default_harness_id(harnesses: list[dict[str, Any]]) -> str:
         saved = active_preset_ref[0]
@@ -431,6 +470,38 @@ def create_web_router(
             raise _http_error(exc)
         return {'items': items}
 
+    @router.get('/requests/organization')
+    def get_request_organization():
+        saved = ancor_core.store.get_ui_state('request_organization')
+        if not isinstance(saved, dict):
+            return {'groups': [], 'ungroupedOrder': [], 'ungroupedCollapsed': False}
+        return {
+            'groups': saved.get('groups', []),
+            'ungroupedOrder': saved.get('ungroupedOrder', []),
+            'ungroupedCollapsed': bool(saved.get('ungroupedCollapsed', False)),
+        }
+
+    @router.put('/requests/organization')
+    def put_request_organization(body: RequestOrganizationBody):
+        payload = body.model_dump()
+        ancor_core.store.set_ui_state('request_organization', payload)
+        return payload
+
+    def _sum_goal_resources(goals_list: list[dict[str, Any]], by_goal: dict[str, dict[str, float]]) -> tuple[dict[str, float], list[dict[str, Any]]]:
+        totals: dict[str, float] = {}
+        goal_items: list[dict[str, Any]] = []
+        for g in goals_list:
+            gid = g.get('goal_id')
+            if not gid:
+                continue
+            usage = by_goal.get(gid) or {}
+            clean = {k: float(v) for k, v in usage.items() if isinstance(v, (int, float)) and float(v) > 0}
+            if clean:
+                goal_items.append({'goal_id': gid, 'usage': clean})
+                for k, v in clean.items():
+                    totals[k] = round(totals.get(k, 0.0) + v, 4)
+        return totals, goal_items
+
     @router.get('/requests')
     def list_requests(include_closed: bool = Query(default=True)):
         rows = ancor_core.store.list_requests_raw()
@@ -444,6 +515,8 @@ def create_web_router(
             if q['state'] == 'open':
                 qs_by_req.setdefault(q['request_id'], []).append(q)
         verdicts_by_req = ancor_core.judge_gate.list_all_verdicts_by_request()
+        cluster = ancor_core.cluster_status()
+        by_goal = cluster.get('by_goal') or {}
 
         items = []
         for r in reversed(rows):
@@ -453,14 +526,16 @@ def create_web_router(
             r_goals = goals_by_req.get(r['id'], [])
             r_qs = qs_by_req.get(r['id'], [])
             verdicts = list(reversed(verdicts_by_req.get(r['id'], [])))
+            req_usage, _ = _sum_goal_resources(r_goals, by_goal)
             items.append({
                 **request_detail(r, include_text=False),
                 'open_questions_count': len(r_qs),
                 'goals_count': len(r_goals),
                 'running_goals_count': sum(1 for g in r_goals if g['status'] == 'running'),
+                'resource_usage': req_usage,
                 'progress_summary': _human_progress_summary(r, r_goals, r_qs, verdicts),
             })
-        return {'items': items, 'count': len(items)}
+        return {'items': items, 'count': len(items), 'resources': cluster}
 
     @router.get('/requests/{request_id}')
     def get_request(request_id: str):
@@ -473,12 +548,19 @@ def create_web_router(
         goals = ancor_core.goal_store.list_goals(request_id=request_id, include_terminal=True)
         waits = _load_waits_by_goal(ancor_core)
         shifts_by_goal = _load_shifts_by_goal(ancor_core, [g['goal_id'] for g in goals])
+        cluster = ancor_core.cluster_status()
+        by_goal = cluster.get('by_goal') or {}
+        req_usage, _ = _sum_goal_resources(goals, by_goal)
         safe_goals = []
         for g in goals:
             item = dict(g)
             item.pop('session_id', None)
             item['wait'] = waits.get(g['goal_id'])
             item['shifts'] = shifts_by_goal.get(g['goal_id'], [])
+            item['resource_usage'] = {
+                k: float(v) for k, v in (by_goal.get(g['goal_id']) or {}).items()
+                if isinstance(v, (int, float)) and float(v) > 0
+            }
             safe_goals.append(item)
 
         verdicts = list(reversed(ancor_core.judge_gate.list_verdicts(request_id)))
@@ -498,6 +580,7 @@ def create_web_router(
             'field_labels': LABELS,
             'grants': grants,
             'goals': safe_goals,
+            'resource_usage': req_usage,
             'judge_verdicts': verdicts,
             'artifacts': _request_artifacts(req, safe_goals, verdicts, store=ancor_core.store),
             'questions': questions,
@@ -643,22 +726,62 @@ def create_web_router(
     @router.get('/system/status')
     def system_status():
         harnesses = [h.to_dict() for h in list_harnesses(config, registry)]
+        cluster = ancor_core.cluster_status()
+        by_goal = cluster.get('by_goal') or {}
+        rows = ancor_core.store.list_requests_raw()
+        all_goals = ancor_core.goal_store.list_goals(include_terminal=True)
+        goals_by_req: dict[str, list[dict[str, Any]]] = {}
+        for g in all_goals:
+            goals_by_req.setdefault(g['request_id'], []).append(g)
+        resources_by_request: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            usage, goal_items = _sum_goal_resources(goals_by_req.get(r['id'], []), by_goal)
+            if usage:
+                resources_by_request.append({
+                    'request_id': r['id'],
+                    'short_id': r['id'][:8],
+                    'title': r.get('title') or r['id'][:8],
+                    'status': r.get('status') or '',
+                    'usage': usage,
+                    'goals': goal_items,
+                })
+        resources_by_request.sort(key=lambda item: sum(item['usage'].values()), reverse=True)
         return {
             'config_path': str(config.config_path) if config.config_path else None,
             'store_path': str(config.store_path),
             'daemon': daemon_status(config),
-            'resources': ancor_core.cluster_status(),
+            'resources': cluster,
+            'resources_by_request': resources_by_request,
             'harnesses': harnesses,
             'session_pool': relay.session_pool.status_summary(),
             'mcp_http_url': relay.mcp_url,
-            'categories': {
-                name: {
-                    'backend': c.backend,
-                    'args': c.args,
-                    'fallbacks': [{'backend': fb.backend, 'args': fb.args} for fb in c.fallbacks],
-                }
-                for name, c in config.categories.items()
-            },
+            'backends': sorted(config.backends.keys()),
+            'categories': _serialize_categories(categories_ref[0]),
+        }
+
+    @router.put('/system/categories')
+    def update_categories(body: UpdateCategoriesBody):
+        raw = {
+            name: {
+                'backend': entry.backend,
+                'args': list(entry.args),
+                'fallbacks': [{'backend': fb.backend, 'args': list(fb.args)} for fb in entry.fallbacks],
+            }
+            for name, entry in body.categories.items()
+        }
+        try:
+            if config.config_path is not None:
+                parsed = save_categories(config.config_path, raw, config.backends)
+                persisted = True
+            else:
+                parsed = _parse_categories(raw, config.backends)
+                persisted = False
+        except Exception as exc:
+            raise _http_error(exc)
+        categories_ref[0] = parsed
+        return {
+            'categories': _serialize_categories(parsed),
+            'persisted': persisted,
         }
 
     @router.get('/memory')

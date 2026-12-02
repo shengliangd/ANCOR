@@ -2,8 +2,7 @@
 
 Replaces the legacy ``wake.due`` LLM polling loop and backend-specific
 ``delegate_task`` with:
-  - FileClusterBackend / pluggable ClusterBackend for external jobs/resources
-  - GoalWatcher: polls external handles & wall-clock deadlines with zero LLM cost;
+  - GoalWatcher: polls wall-clock deadlines & goal_waits (wake_at / watch_path) with zero LLM cost;
     wakes a goal session only on real state transitions (and never while paused)
   - GoalReconciler: crash-safe startup recovery for active_goals
   - GoalRunner: launches independent persistent sessions via the backend registry
@@ -23,124 +22,16 @@ from pathlib import Path
 import subprocess
 import time
 
-from .goals import ACTIVE_HANDLE_STATUSES, GoalStore, is_pid_alive
+from .goals import GoalStore, is_pid_alive
 
 log = logging.getLogger(__name__)
 
-TERMINAL_HANDLE_STATUSES = frozenset({'succeeded', 'failed', 'cancelled'})
-
-
-class ClusterBackend:
-    """Protocol for submitting, querying, and cancelling external job/resource handles."""
-
-    def submit_handle(self, *, handle_id: str, usage: dict, tags: dict,
-                      goal_id: str, command=None, metadata=None) -> dict:
-        raise NotImplementedError
-
-    def query_handle(self, handle_id: str, tags: dict | None = None) -> dict:
-        raise NotImplementedError
-
-    def cancel_handle(self, handle_id: str, tags: dict | None = None) -> bool:
-        raise NotImplementedError
-
-    def summary(self) -> dict:
-        return {}
-
-
-class FileClusterBackend(ClusterBackend):
-    """Durable JSON-backed external resource/job backend for tests and isolated trials."""
-
-    def __init__(self, path: str | Path, *, clock=time.time):
-        self.path = Path(path)
-        self.clock = clock
-
-    def _load(self) -> dict:
-        if not self.path.exists():
-            return {'handles': {}}
-        try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
-            return data if isinstance(data, dict) and isinstance(data.get('handles'), dict) else {'handles': {}}
-        except (OSError, ValueError):
-            return {'handles': {}}
-
-    def _save(self, data: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        tmp.replace(self.path)
-
-    def submit_handle(self, *, handle_id: str, usage: dict, tags: dict,
-                      goal_id: str, command=None, metadata=None) -> dict:
-        data = self._load()
-        entry = {
-            'handle_id': handle_id,
-            'usage': dict(usage),
-            'tags': dict(tags),
-            'goal_id': goal_id,
-            'status': 'running',
-            'command': command,
-            'metadata': metadata or {},
-            'submitted_at': float(self.clock()),
-            'updated_at': float(self.clock()),
-            'detail': None,
-        }
-        data['handles'][handle_id] = entry
-        self._save(data)
-        return dict(entry)
-
-    def set_status(self, handle_id: str, status: str, detail: str | None = None) -> dict:
-        data = self._load()
-        if handle_id not in data['handles']:
-            raise KeyError(handle_id)
-        data['handles'][handle_id]['status'] = status
-        data['handles'][handle_id]['detail'] = detail
-        data['handles'][handle_id]['updated_at'] = float(self.clock())
-        self._save(data)
-        return dict(data['handles'][handle_id])
-
-    def query_handle(self, handle_id: str, tags: dict | None = None) -> dict:
-        data = self._load()
-        handle = data['handles'].get(handle_id)
-        if handle is None:
-            return {'handle_id': handle_id, 'status': 'unknown', 'detail': 'not_found'}
-        return dict(handle)
-
-    def cancel_handle(self, handle_id: str, tags: dict | None = None) -> bool:
-        data = self._load()
-        handle = data['handles'].get(handle_id)
-        if handle is None:
-            return False
-        if handle['status'] in ACTIVE_HANDLE_STATUSES:
-            handle['status'] = 'cancelled'
-            handle['detail'] = 'cancelled_by_ancor'
-            handle['updated_at'] = float(self.clock())
-            self._save(data)
-            return True
-        return handle['status'] in TERMINAL_HANDLE_STATUSES
-
-    def summary(self) -> dict:
-        data = self._load()
-        active_usage: dict[str, float] = {}
-        active_count = 0
-        for handle in data['handles'].values():
-            if handle.get('status') in ACTIVE_HANDLE_STATUSES:
-                active_count += 1
-                for k, v in (handle.get('usage') or {}).items():
-                    active_usage[k] = active_usage.get(k, 0.0) + float(v)
-        return {
-            'active_handles': active_count,
-            'active_usage': active_usage,
-            'total_handles': len(data['handles']),
-        }
-
 
 class GoalWatcher:
-    """Zero-LLM deterministic watcher for external handles and wall-clock deadlines."""
+    """Zero-LLM deterministic watcher for scheduled wakes, watch paths, and wall-clock deadlines."""
 
-    def __init__(self, goal_store: GoalStore, cluster_backend: ClusterBackend | None = None,
-                 *, clock=time.time):
+    def __init__(self, goal_store: GoalStore, *, clock=time.time):
         self.goal_store = goal_store
-        self.cluster_backend = cluster_backend
         self.clock = clock
 
     def poll(self) -> dict:
@@ -154,39 +45,7 @@ class GoalWatcher:
             gid = goal['goal_id']
             changed = False
             wake_this = False
-            handles = list(goal['external_job_ids'])
             signals = []
-
-            if self.cluster_backend is not None and handles:
-                updated_handles = []
-                for handle in handles:
-                    hid = handle['handle_id']
-                    if handle.get('status', 'running') in ACTIVE_HANDLE_STATUSES:
-                        info = self.cluster_backend.query_handle(hid, handle.get('tags'))
-                        new_status = info.get('status', handle.get('status'))
-                        if new_status in TERMINAL_HANDLE_STATUSES and new_status != handle.get('status'):
-                            changed = True
-                            updated_handle = {
-                                **handle,
-                                'status': new_status,
-                                'detail': info.get('detail'),
-                                'finished_at': now,
-                            }
-                            updated_handles.append(updated_handle)
-                            transition = {
-                                'event': 'handle_transition',
-                                'goal_id': gid,
-                                'handle_id': hid,
-                                'status': new_status,
-                                'detail': info.get('detail'),
-                            }
-                            transitions.append(transition)
-                            signals.append({'kind': 'watcher_event', 'payload': transition, 'at': now})
-                            if goal['status'] != 'paused':
-                                wake_this = True
-                            continue
-                    updated_handles.append(handle)
-                handles = updated_handles
 
             deadline = goal.get('deadline_at')
             if (goal['status'] != 'paused'
@@ -240,11 +99,6 @@ class GoalWatcher:
                         continue
                     if wait_cleared:
                         db.execute('DELETE FROM goal_waits WHERE goal_id=?', (gid,))
-                    patches = {h['handle_id']: h for h in handles
-                               if h.get('status') in TERMINAL_HANDLE_STATUSES}
-                    handles = [patches.get(h['handle_id'], h)
-                               if h.get('status', 'running') in ACTIVE_HANDLE_STATUSES else h
-                               for h in current['external_job_ids']]
                     signals = [*current['pending_signals'], *signals]
                     new_status = current['status']
                     new_wake = current['needs_wake']
@@ -253,10 +107,9 @@ class GoalWatcher:
                         if current['status'] == 'waiting_external':
                             new_status = 'running'
                     db.execute(
-                        'UPDATE active_goals SET external_job_ids=?, pending_signals=?, '
+                        'UPDATE active_goals SET pending_signals=?, '
                         'status=?, needs_wake=?, updated_at=? WHERE goal_id=?',
                         (
-                            json.dumps(handles, ensure_ascii=False),
                             json.dumps(signals, ensure_ascii=False),
                             new_status,
                             int(new_wake),
@@ -276,10 +129,8 @@ class GoalWatcher:
 class GoalReconciler:
     """Crash-safe startup reconciler for active_goals after Gateway/host restart."""
 
-    def __init__(self, goal_store: GoalStore, cluster_backend: ClusterBackend | None = None,
-                 *, clock=time.time, pid_alive=is_pid_alive):
+    def __init__(self, goal_store: GoalStore, *, clock=time.time, pid_alive=is_pid_alive):
         self.goal_store = goal_store
-        self.cluster_backend = cluster_backend
         self.clock = clock
         self.pid_alive = pid_alive
 
@@ -306,34 +157,14 @@ class GoalReconciler:
             if not pid and goal['needs_wake']:
                 continue
 
-            live_handles = []
-            for handle in goal['external_job_ids']:
-                hid = handle['handle_id']
-                if self.cluster_backend is not None:
-                    info = self.cluster_backend.query_handle(hid, handle.get('tags'))
-                    live_handles.append({
-                        'handle_id': hid,
-                        'usage': handle.get('usage', {}),
-                        'tags': handle.get('tags', {}),
-                        'status': info.get('status', handle.get('status')),
-                        'detail': info.get('detail'),
-                    })
-                else:
-                    live_handles.append({
-                        'handle_id': hid,
-                        'usage': handle.get('usage', {}),
-                        'tags': handle.get('tags', {}),
-                        'status': handle.get('status', 'unknown'),
-                    })
-
             recovery_signal = {
                 'kind': 'recovery',
                 'payload': {
                     'reason': 'host_restarted_while_running',
-                    'external_handles': live_handles,
+                    'resource_usage': goal.get('resource_usage') or {},
                     'instruction': (
                         'Host restarted while this goal was running. Inspect workspace and '
-                        'registered external_handles first; strictly do NOT submit duplicate jobs '
+                        'handoff context first; strictly do NOT submit duplicate jobs '
                         'for work already running or completed.'
                     ),
                 },
@@ -403,7 +234,7 @@ def build_goal_prompt(
         'budget': goal['budget'],
         'category': goal.get('category'),
         'model_categories': sorted(model_categories) if model_categories else [],
-        'external_handles': goal['external_job_ids'],
+        'resource_usage': goal.get('resource_usage') or {},
         'signals': signals,
     }
     if goal.get('handoff') is not None:
@@ -416,18 +247,19 @@ def build_goal_prompt(
         packet['rotation_reason'] = rotation_reason
 
     handoff_guidance = (
-        'If handoff or checklist is present (especially after a session rotation), verify workspace state and '
-        'external_handles against handoff first, do NOT repeat listed dead_ends, and continue from next_step. '
-        'Use ancor_goal_handoff(handoff=..., checklist=...) to cleanly rotate into a fresh session when context grows '
-        'or between phases; you may also pass handoff/checklist to ancor_goal_wait. '
+        'If handoff or checklist is present (especially after a session rotation), verify workspace state '
+        'against handoff first, do NOT repeat listed dead_ends, and continue from next_step. '
+        'Use ancor_goal_handoff(handoff=..., checklist=..., usage=...) to cleanly rotate into a fresh session when context grows '
+        'or between phases; you may also pass handoff/checklist/usage to ancor_goal_wait. '
     )
     return (
         'Execute or continue this ANCOR /goal within your authorized scope and budget '
         '(limits, allowed, and natural-language constraints). '
         + handoff_guidance
         + 'Read authoritative requirement text directly with ancor_request_read when needed. '
-        'Use ancor_resource_acquire / ancor_resource_release for tracked resource accounting, '
-        'ancor_goal_wait(wake_after_seconds=..., watch_path=...) to park and resume across long external jobs instead of sleeping in-session, '
+        'Report your current live external resource count snapshot via usage={...} on ancor_goal_wait / ancor_goal_handoff '
+        '(overwrite semantics, e.g. usage={"gpu": 2} while running or usage={} when external work ends). '
+        'Use ancor_goal_wait(wake_after_seconds=..., watch_path=..., usage=...) to park and resume across long external jobs instead of sleeping in-session, '
         'ancor_goal_spawn only when parallel/nested sub-goals are needed, and ancor_goal_report when done/blocked/infeasible.\n'
         + json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
     )

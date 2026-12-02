@@ -12,8 +12,83 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+interface RouteTarget {
+  backend: string;
+  argsText: string;
+}
+
+interface CategoryChain {
+  name: string;
+  targets: RouteTarget[];
+}
+
+const CATEGORY_HINTS: Record<string, string> = {
+  root: 'L0 全局协调（只读）',
+  lead: 'L1 需求负责人（统筹拆解）',
+  judge: '独立验收评审（只读）',
+  research: 'L2 科研与实验',
+  coding: 'L2 代码与脚本开发',
+  oracle: 'L2 重度推理攻关',
+  fast: 'L2 轻量快速任务',
+};
+
+function formatArgs(args: string[] | undefined): string {
+  if (!args?.length) return '';
+  return args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ');
+}
+
+function parseArgs(text: string): string[] {
+  const out: string[] = [];
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1] !== undefined) out.push(m[1].replace(/\\(.)/g, '$1'));
+    else if (m[2] !== undefined) out.push(m[2]);
+    else if (m[3] !== undefined) out.push(m[3]);
+  }
+  return out;
+}
+
+function categoriesToChains(raw: Record<string, any> | undefined): CategoryChain[] {
+  if (!raw || typeof raw !== 'object') return [];
+  return Object.entries(raw).map(([name, cfg]) => {
+    const targets: RouteTarget[] = [
+      { backend: String(cfg?.backend || ''), argsText: formatArgs(cfg?.args) },
+      ...((Array.isArray(cfg?.fallbacks) ? cfg.fallbacks : []).map((fb: any) => ({
+        backend: String(fb?.backend || ''),
+        argsText: formatArgs(fb?.args),
+      })) as RouteTarget[]),
+    ];
+    return { name, targets };
+  });
+}
+
+function chainsToPayload(chains: CategoryChain[]) {
+  const out: Record<
+    string,
+    { backend: string; args: string[]; fallbacks: Array<{ backend: string; args: string[] }> }
+  > = {};
+  for (const chain of chains) {
+    const name = chain.name.trim().toLowerCase();
+    if (!name || chain.targets.length === 0) continue;
+    const [primary, ...rest] = chain.targets;
+    out[name] = {
+      backend: primary.backend,
+      args: parseArgs(primary.argsText),
+      fallbacks: rest.map((t) => ({ backend: t.backend, args: parseArgs(t.argsText) })),
+    };
+  }
+  return out;
+}
+
 export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onToast }: Props) {
   const [sys, setSys] = useState<Record<string, any> | null>(null);
+  const [chains, setChains] = useState<CategoryChain[]>([]);
+  const [savedSnapshot, setSavedSnapshot] = useState<string>('[]');
+  const [savingCats, setSavingCats] = useState(false);
+  const [catError, setCatError] = useState<string | null>(null);
+  const [newCatName, setNewCatName] = useState('');
+
   const [memItems, setMemItems] = useState<Array<Record<string, any>>>([]);
   const selection = useDraft<string | null>('memory-selection', null);
   const selectedPath = selection.value;
@@ -30,7 +105,15 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.systemStatus().then(setSys).catch(() => {});
+    api
+      .systemStatus()
+      .then((res) => {
+        setSys(res);
+        const initial = categoriesToChains(res?.categories);
+        setChains(initial);
+        setSavedSnapshot(JSON.stringify(initial));
+      })
+      .catch(() => {});
     api
       .memoryIndex()
       .then((res) => {
@@ -53,6 +136,82 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
       .catch(() => {});
     return () => { cancelled = true; };
   }, [selectedPath]);
+
+  const availableBackends: string[] = Array.isArray(sys?.backends) && sys.backends.length
+    ? sys.backends
+    : Array.from(new Set(harnesses.map((h) => h.backend))).sort();
+
+  const catsDirty = JSON.stringify(chains) !== savedSnapshot;
+
+  function updateChain(catIdx: number, updater: (chain: CategoryChain) => CategoryChain) {
+    setCatError(null);
+    setChains((prev) => prev.map((c, i) => (i === catIdx ? updater(c) : c)));
+  }
+
+  function moveTarget(catIdx: number, targetIdx: number, delta: -1 | 1) {
+    updateChain(catIdx, (c) => {
+      const nextIdx = targetIdx + delta;
+      if (nextIdx < 0 || nextIdx >= c.targets.length) return c;
+      const copy = [...c.targets];
+      const [item] = copy.splice(targetIdx, 1);
+      copy.splice(nextIdx, 0, item);
+      return { ...c, targets: copy };
+    });
+  }
+
+  function addFallback(catIdx: number) {
+    updateChain(catIdx, (c) => {
+      const used = new Set(c.targets.map((t) => t.backend));
+      const nextBackend = availableBackends.find((b) => !used.has(b)) || availableBackends[0] || 'agy';
+      return { ...c, targets: [...c.targets, { backend: nextBackend, argsText: '' }] };
+    });
+  }
+
+  function removeTarget(catIdx: number, targetIdx: number) {
+    updateChain(catIdx, (c) => {
+      if (c.targets.length <= 1) return c;
+      return { ...c, targets: c.targets.filter((_, i) => i !== targetIdx) };
+    });
+  }
+
+  function addCategory() {
+    const clean = newCatName.trim().toLowerCase();
+    if (!clean) return;
+    if (chains.some((c) => c.name === clean)) {
+      setCatError(`Category "${clean}" 已存在`);
+      return;
+    }
+    setCatError(null);
+    const defaultBe = availableBackends[0] || 'agy';
+    setChains((prev) => [...prev, { name: clean, targets: [{ backend: defaultBe, argsText: '' }] }]);
+    setNewCatName('');
+  }
+
+  function removeCategory(catIdx: number) {
+    setCatError(null);
+    setChains((prev) => prev.filter((_, i) => i !== catIdx));
+  }
+
+  async function saveCategoryRoutes() {
+    setSavingCats(true);
+    setCatError(null);
+    try {
+      const res = await api.updateCategories(chainsToPayload(chains));
+      const updated = categoriesToChains(res.categories);
+      setChains(updated);
+      setSavedSnapshot(JSON.stringify(updated));
+      setSys((prev) => (prev ? { ...prev, categories: res.categories } : prev));
+      onToast(
+        res.persisted
+          ? 'Category 路由已写入 config.yaml，Daemon 将自动热加载生效'
+          : 'Category 路由已在内存中更新（当前未绑定配置文件）'
+      );
+    } catch (err: any) {
+      setCatError(`保存失败：${err?.message || err}`);
+    } finally {
+      setSavingCats(false);
+    }
+  }
 
   async function saveDoc() {
     if (!selectedPath || !loaded) return;
@@ -83,7 +242,7 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
         <div>
           <h1 style={{ fontSize: 20, fontWeight: 700, margin: 0 }}>系统与长期记忆</h1>
           <p style={{ fontSize: 13, color: 'var(--fg-muted)', margin: '4px 0 0' }}>
-            高级模式工程视图 · Daemon 调度状态、本地 Harness 健康度与记忆库
+            高级模式工程视图 · Daemon 调度状态、Category 后端路由与长期记忆库
           </p>
         </div>
 
@@ -102,8 +261,300 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
           </div>
         </div>
 
+        <section className="card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>集群资源占用（按需求）</h3>
+              <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 2 }}>
+                实时汇总当前活跃外部任务的资源占卡情况
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              {Object.entries((sys?.resources?.active_usage || {}) as Record<string, number>)
+                .filter(([, v]) => typeof v === 'number' && v > 0)
+                .map(([k, v]) => {
+                  const limit = sys?.resources?.global_limits?.[k];
+                  const num = Number.isInteger(v) ? String(v) : Number(v.toFixed(2)).toString();
+                  return (
+                    <span key={k} className="badge badge-ai mono" style={{ fontSize: 12 }}>
+                      总计 {k.toUpperCase()} ×{num}{limit ? ` / ${limit}` : ''}
+                    </span>
+                  );
+                })}
+            </div>
+          </div>
+          {!Array.isArray(sys?.resources_by_request) || sys.resources_by_request.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--fg-muted)' }}>当前无需求占用集群资源。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {(() => {
+                const items = sys.resources_by_request as Array<{
+                  request_id: string;
+                  short_id: string;
+                  title: string;
+                  status: string;
+                  usage: Record<string, number>;
+                  goals: Array<{ goal_id: string; usage: Record<string, number> }>;
+                }>;
+                const totalGpu = Number(sys?.resources?.active_usage?.gpu || 0);
+                return items.map((item) => {
+                  const itemGpu = Number(item.usage?.gpu || 0);
+                  const pct = totalGpu > 0 && itemGpu > 0 ? Math.min(100, Math.round((itemGpu / totalGpu) * 100)) : 0;
+                  return (
+                    <div
+                      key={item.request_id}
+                      style={{
+                        borderRadius: 10,
+                        padding: '10px 12px',
+                        background: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{item.short_id}</span>
+                          <span style={{ fontWeight: 600, fontSize: 13 }}>{item.title}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          {Object.entries(item.usage).map(([k, v]) => (
+                            <span
+                              key={k}
+                              className="badge mono"
+                              style={{
+                                fontSize: 11.5,
+                                background: 'var(--ai-soft, rgba(65,194,203,0.16))',
+                                color: 'var(--ai-fg, var(--fg-primary))',
+                                fontWeight: 700,
+                              }}
+                            >
+                              {k.toUpperCase()} ×{Number.isInteger(v) ? v : Number(v.toFixed(2))}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      {pct > 0 && (
+                        <div style={{ height: 5, borderRadius: 99, background: 'var(--border-subtle)', overflow: 'hidden' }}>
+                          <div style={{ width: `${pct}%`, height: '100%', background: 'var(--ai-border, #41C2CB)' }} />
+                        </div>
+                      )}
+                      {item.goals.length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {item.goals.map((g) => (
+                            <span key={g.goal_id} className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
+                              {g.goal_id} ({Object.entries(g.usage).map(([k, v]) => `${k.toUpperCase()}×${Number.isInteger(v) ? v : v}`).join(', ')})
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          )}
+        </section>
+
+        <section className="card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>Category 后端路由与优先级</h3>
+              <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 2 }}>
+                #1 为主后端，其余按顺序作为 Fallback；保存后直接写入 config.yaml，Daemon 自动热加载（无需重启）
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                className="input mono"
+                style={{ width: 130, height: 30, fontSize: 12, padding: '0 8px' }}
+                placeholder="新 category 名"
+                value={newCatName}
+                onChange={(e) => setNewCatName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') addCategory();
+                }}
+              />
+              <button type="button" className="btn btn-sm" onClick={addCategory} disabled={!newCatName.trim()}>
+                + 新增
+              </button>
+              {catsDirty && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={savingCats}
+                  onClick={() => {
+                    setChains(JSON.parse(savedSnapshot));
+                    setCatError(null);
+                  }}
+                >
+                  重置
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-human"
+                disabled={savingCats || !catsDirty}
+                onClick={saveCategoryRoutes}
+              >
+                {savingCats ? '保存中…' : '保存路由'}
+              </button>
+            </div>
+          </div>
+
+          {catError && (
+            <div style={{ fontSize: 12.5, color: 'var(--danger, #e5534b)', padding: '6px 10px', borderRadius: 8, background: 'var(--bg-elevated)' }}>
+              {catError}
+            </div>
+          )}
+
+          {chains.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--fg-muted)' }}>当前未配置任何 category。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {chains.map((chain, catIdx) => (
+                <div
+                  key={chain.name}
+                  style={{
+                    borderRadius: 11,
+                    padding: 12,
+                    background: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className="mono" style={{ fontWeight: 700, fontSize: 13.5 }}>{chain.name}</span>
+                      {CATEGORY_HINTS[chain.name] && (
+                        <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{CATEGORY_HINTS[chain.name]}</span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                        onClick={() => addFallback(catIdx)}
+                      >
+                        + 备选
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        style={{ height: 24, padding: '0 6px', fontSize: 11.5, color: 'var(--fg-muted)' }}
+                        onClick={() => removeCategory(catIdx)}
+                        title="删除此 category"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {chain.targets.map((target, tIdx) => (
+                      <div
+                        key={tIdx}
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '64px 56px 110px 1fr 28px',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        <span
+                          className="badge"
+                          style={{
+                            fontSize: 11,
+                            textAlign: 'center',
+                            background: tIdx === 0 ? 'var(--ai-soft, rgba(65,194,203,0.16))' : undefined,
+                            color: tIdx === 0 ? 'var(--ai-fg, var(--fg-primary))' : 'var(--fg-muted)',
+                            fontWeight: tIdx === 0 ? 700 : 500,
+                          }}
+                        >
+                          {tIdx === 0 ? '#1 主用' : `#${tIdx + 1} 备选`}
+                        </span>
+
+                        <div style={{ display: 'flex', gap: 3 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            style={{ height: 26, width: 26, padding: 0, fontSize: 12 }}
+                            disabled={tIdx === 0}
+                            onClick={() => moveTarget(catIdx, tIdx, -1)}
+                            title="提高优先级"
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            style={{ height: 26, width: 26, padding: 0, fontSize: 12 }}
+                            disabled={tIdx === chain.targets.length - 1}
+                            onClick={() => moveTarget(catIdx, tIdx, 1)}
+                            title="降低优先级"
+                          >
+                            ↓
+                          </button>
+                        </div>
+
+                        <select
+                          className="input mono"
+                          style={{ height: 28, fontSize: 12, padding: '0 6px' }}
+                          value={target.backend}
+                          onChange={(e) =>
+                            updateChain(catIdx, (c) => ({
+                              ...c,
+                              targets: c.targets.map((t, i) => (i === tIdx ? { ...t, backend: e.target.value } : t)),
+                            }))
+                          }
+                        >
+                          {availableBackends.map((be) => (
+                            <option key={be} value={be}>
+                              {be}
+                            </option>
+                          ))}
+                        </select>
+
+                        <input
+                          type="text"
+                          className="input mono"
+                          style={{ height: 28, fontSize: 12, padding: '0 8px', width: '100%' }}
+                          placeholder="CLI 参数，例如 --model gemini-4-neon-medium"
+                          value={target.argsText}
+                          onChange={(e) =>
+                            updateChain(catIdx, (c) => ({
+                              ...c,
+                              targets: c.targets.map((t, i) => (i === tIdx ? { ...t, argsText: e.target.value } : t)),
+                            }))
+                          }
+                        />
+
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ height: 26, width: 26, padding: 0, fontSize: 13, color: 'var(--fg-muted)' }}
+                          disabled={chain.targets.length <= 1}
+                          onClick={() => removeTarget(catIdx, tIdx)}
+                          title="移除此项"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
         <section className="card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>本地 AI Harness 预设</h3>
+          <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>本地 AI Harness 预设（Web 对话入口）</h3>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
             {harnesses.map((h) => (
               <div

@@ -3,34 +3,140 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import tempfile
+from typing import Any
 
 from .base import BackendCapabilities, ChatStreamEvent, ExecutionBackend, LaunchSpec, OutputEvent
+
+_DEFAULT_MCP_TIMEOUT_SECONDS = 180
+_MCP_PASSTHROUGH_ENV_KEYS = ('ANCOR_STORE_PATH', 'ANCOR_CONFIG', 'ANCOR_MEMORY_DIR', 'PYTHONPATH')
+_READONLY_ROLES = frozenset({'root', 'judge', 'interactor'})
 
 
 class AgyBackend(ExecutionBackend):
     """Launches headless Antigravity CLI (``agy -p=... --output-format stream-json``) sessions."""
 
     capabilities = BackendCapabilities(
-        supports_mcp=False,
+        supports_mcp=True,
         supports_resume=True,
         supports_readonly_fence=True,
-        supports_model_telemetry=False,
-        supports_managed_interactor=False,
+        supports_model_telemetry=True,
+        supports_managed_interactor=True,
     )
+
+    @staticmethod
+    def _load_native_ancor_mcp(env: dict[str, str]) -> dict[str, Any] | None:
+        home = Path(env.get('HOME') or Path.home()).expanduser()
+        cfg_path = home / '.gemini' / 'config' / 'mcp_config.json'
+        try:
+            raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        servers = raw.get('mcpServers')
+        if not isinstance(servers, dict):
+            return None
+        entry = servers.get('ancor')
+        return dict(entry) if isinstance(entry, dict) else None
+
+    def _build_mcp_servers(self, spec: LaunchSpec, env: dict[str, str]) -> tuple[str | None, dict[str, Any]]:
+        namespace = 'ancor_managed' if spec.entry_point else 'ancor'
+        timeout_s = int(self.extra.get('mcp_timeout_seconds') or _DEFAULT_MCP_TIMEOUT_SECONDS)
+
+        server_cfg: dict[str, Any] | None = None
+        if spec.mcp_url:
+            server_cfg = {
+                'serverUrl': spec.mcp_url,
+                'timeoutSeconds': timeout_s,
+            }
+        elif spec.mcp_command:
+            mcp_env = {
+                k: v for k, v in spec.env.items()
+                if k in _MCP_PASSTHROUGH_ENV_KEYS and v
+            }
+            server_cfg = {
+                'command': spec.mcp_command[0],
+                'args': list(spec.mcp_command[1:]),
+                'timeoutSeconds': timeout_s,
+            }
+            if mcp_env:
+                server_cfg['env'] = mcp_env
+            if spec.cwd is not None:
+                server_cfg['cwd'] = str(spec.cwd)
+
+        if server_cfg is None:
+            return None, {}
+
+        servers: dict[str, Any] = {namespace: server_cfg}
+        if spec.entry_point:
+            native_ancor = self._load_native_ancor_mcp(env)
+            if native_ancor is not None:
+                native_ancor['disabled'] = True
+                servers['ancor'] = native_ancor
+        return namespace, servers
 
     def build_command(self, spec: LaunchSpec) -> tuple[list[str], dict[str, str], list[Path]]:
         env = self._base_env(spec)
-        cmd: list[str] = [self.command, *self.default_args, '--output-format', 'stream-json']
+        cmd: list[str] = [
+            self.command,
+            *self.default_args,
+            '--output-format',
+            'stream-json',
+            '--disable-slash-commands',
+        ]
+        cleanup: list[Path] = []
+        session_dir: Path | None = None
 
-        if spec.role in ('root', 'judge', 'interactor'):
-            cmd.extend(['--mode', 'plan', '--sandbox'])
+        def _ensure_session_dir() -> Path:
+            nonlocal session_dir
+            if session_dir is None:
+                session_dir = Path(tempfile.mkdtemp(prefix='ancor-agy-'))
+                cleanup.append(session_dir)
+            return session_dir
+
+        mcp_namespace, mcp_servers = self._build_mcp_servers(spec, env)
+        if mcp_servers:
+            overlay_dir = _ensure_session_dir()
+            agents_dir = overlay_dir / '.agents'
+            agents_dir.mkdir(parents=True, exist_ok=True)
+            mcp_path = agents_dir / 'mcp_config.json'
+            mcp_path.write_text(
+                json.dumps({'mcpServers': mcp_servers}, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            cmd.extend(['--add-dir', str(overlay_dir)])
+
+        permissions: dict[str, list[str]] = {}
+        if spec.role in _READONLY_ROLES:
+            cmd.append('--sandbox')
+            permissions['deny'] = ['write_file(*)', 'command(*)']
         else:
-            mode = str(self.extra.get('mode') or 'auto')
-            cmd.extend(['--mode', mode])
+            mode = str(self.extra.get('mode') or '').strip()
+            if mode:
+                cmd.extend(['--mode', mode])
             if self.extra.get('dangerously_skip_permissions'):
                 cmd.append('--dangerously-skip-permissions')
-            for writable_dir in spec.writable_dirs:
-                cmd.extend(['--add-dir', str(writable_dir)])
+            if spec.writable_dirs:
+                cwd_resolved = spec.cwd.resolve() if spec.cwd is not None else None
+                seen_dirs: set[Path] = {cwd_resolved} if cwd_resolved is not None else set()
+                for writable_dir in spec.writable_dirs:
+                    resolved = writable_dir.resolve()
+                    if resolved not in seen_dirs:
+                        seen_dirs.add(resolved)
+                        cmd.extend(['--add-dir', str(writable_dir)])
+
+        if mcp_namespace and spec.mcp_auto_approve:
+            permissions['allow'] = [f'mcp({mcp_namespace}/*)']
+
+        if permissions:
+            settings_dir = _ensure_session_dir()
+            settings_path = settings_dir / 'settings.json'
+            settings_path.write_text(
+                json.dumps({'permissions': permissions}, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            cmd.extend(['--settings', str(settings_path)])
 
         if spec.session_id:
             cmd.extend(['-r', spec.session_id])
@@ -39,11 +145,11 @@ class AgyBackend(ExecutionBackend):
             cmd.extend(spec.extra_args)
 
         prompt = spec.prompt
-        if spec.system_prompt and spec.system_prompt.strip():
+        if not spec.session_id and spec.system_prompt and spec.system_prompt.strip():
             prompt = f'{spec.system_prompt.strip()}\n\n{spec.prompt}'
         cmd.append(f'-p={prompt}')
 
-        return cmd, env, []
+        return cmd, env, cleanup
 
     @staticmethod
     def _parse_json_line(line: str) -> dict | None:
@@ -57,6 +163,8 @@ class AgyBackend(ExecutionBackend):
         return data if isinstance(data, dict) else None
 
     def parse_output_line(self, line: str, *, is_stderr: bool = False) -> OutputEvent | None:
+        if is_stderr:
+            return None
         data = self._parse_json_line(line)
         if data is None:
             return None
@@ -66,6 +174,11 @@ class AgyBackend(ExecutionBackend):
             conv_id = data.get('conversation_id')
             if isinstance(conv_id, str) and conv_id:
                 return OutputEvent(kind='session', session_id=conv_id)
+            init_info = data.get('init')
+            if isinstance(init_info, dict):
+                model = init_info.get('model')
+                if isinstance(model, str) and model.strip():
+                    return OutputEvent(kind='model', model=model.strip(), provider='google')
         elif event == 'result':
             result = data.get('result')
             if isinstance(result, dict) and result.get('status') not in (None, 'SUCCESS'):
@@ -77,16 +190,24 @@ class AgyBackend(ExecutionBackend):
         return None
 
     def parse_chat_event(self, line: str, *, is_stderr: bool = False) -> list[ChatStreamEvent]:
+        if is_stderr:
+            return []
         data = self._parse_json_line(line)
         if data is None:
             return super().parse_chat_event(line, is_stderr=is_stderr)
 
         event = data.get('event')
         if event == 'init':
+            events: list[ChatStreamEvent] = []
             conv_id = data.get('conversation_id')
             if isinstance(conv_id, str) and conv_id:
-                return [ChatStreamEvent(kind='session', session_id=conv_id)]
-            return []
+                events.append(ChatStreamEvent(kind='session', session_id=conv_id))
+            init_info = data.get('init')
+            if isinstance(init_info, dict):
+                model = init_info.get('model')
+                if isinstance(model, str) and model.strip():
+                    events.append(ChatStreamEvent(kind='model', model=model.strip(), provider='google'))
+            return events
 
         if event == 'step_update':
             update = data.get('step_update')
@@ -114,12 +235,19 @@ class AgyBackend(ExecutionBackend):
                         )
                     ]
                 if state == 'DONE':
+                    tool_result = (
+                        tool_info.get('output')
+                        if tool_info.get('output') is not None
+                        else tool_info.get('error')
+                    )
+                    if tool_result is None:
+                        tool_result = tool_info
                     return [
                         ChatStreamEvent(
                             kind='tool_end',
                             tool_name=tool_name,
                             tool_id=tool_id,
-                            tool_result=tool_info,
+                            tool_result=tool_result,
                         )
                     ]
             return []

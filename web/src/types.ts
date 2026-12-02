@@ -77,18 +77,13 @@ export interface GoalItem {
   done_criteria: string;
   category?: string;
   backend?: string;
+  resource_usage?: Record<string, number>;
   observed_models?: Array<{ model?: string; provider?: string }>;
   budget: {
     limits?: Record<string, number>;
     allowed?: Record<string, string[]>;
     constraints?: string[];
   };
-  external_job_ids?: Array<{
-    handle_id?: string;
-    status?: string;
-    usage?: Record<string, number>;
-    detail?: string;
-  }>;
   wait?: {
     wake_at?: number | null;
     watch_path?: string | null;
@@ -161,11 +156,13 @@ export interface RequestSummary {
   open_questions_count: number;
   goals_count: number;
   running_goals_count: number;
+  resource_usage?: Record<string, number>;
   progress_summary: string;
 }
 
 export interface RequestDetailPayload {
   artifacts: ArtifactItem[];
+  resource_usage?: Record<string, number>;
   request: {
     id: string;
     title: string;

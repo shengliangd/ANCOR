@@ -34,7 +34,7 @@ def _blocked(store, request_id, blockers):
 def advance_request(store, goal_store: GoalStore, request_id: str, *,
                     pause_mode: str = 'drain',
                     process_killer=default_process_killer,
-                    job_canceller=None, execution_pending=None):
+                    execution_pending=None):
     """Cascade lifecycle down the request's L1 goal subtrees, then commit request status."""
     request = store.get_request(request_id)
     target = request.get('target_status')
@@ -47,7 +47,7 @@ def advance_request(store, goal_store: GoalStore, request_id: str, *,
     def settle():
         ids = [g['goal_id'] for g in goal_store.list_goals(request_id=request_id, include_terminal=True)]
         result = goal_store.settle_stops(goal_ids=ids, process_killer=process_killer,
-                                        job_canceller=job_canceller, execution_pending=execution_pending)
+                                        execution_pending=execution_pending)
         if not result['stop_confirmed']:
             return _blocked(store, request_id, [{'goal_id': gid, 'reason': 'execution_stop_unconfirmed'}
                                                for gid in result['pending_stops']])

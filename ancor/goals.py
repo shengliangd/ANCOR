@@ -4,7 +4,7 @@ The alignment layer (requests, point_versions, changes, grants, questions) stays
 authoritative and untouched. This module owns the thin deterministic execution
 substrate:
   - active_goals topology, generic 3-layer budgets (limits / allowed / constraints),
-    sessions, PIDs and external job/resource handles
+    sessions, PIDs and stateless self-reported resource usage gauges
   - monotonic capability & resource attenuation on spawn (open-ended key-based
     checks + inherited natural-language constraints)
   - deterministic tree-cascading pause(drain|preempt), resume and stop/cancel
@@ -26,16 +26,10 @@ ACTIVE_GOAL_STATUSES = frozenset({'running', 'waiting_external', 'paused'})
 TERMINAL_GOAL_STATUSES = frozenset({'completed', 'blocked', 'infeasible', 'cancelled'})
 ALL_GOAL_STATUSES = ACTIVE_GOAL_STATUSES | TERMINAL_GOAL_STATUSES
 NON_TERMINAL_BUDGET_STATUSES = frozenset({'running', 'waiting_external', 'paused'})
-ACTIVE_HANDLE_STATUSES = frozenset({'pending', 'running', 'queued', 'active'})
-ACTIVE_JOB_STATUSES = ACTIVE_HANDLE_STATUSES
 
 
 class AttenuationError(ValueError):
     """Raised when a child /goal violates monotonic capability or resource attenuation."""
-
-
-class QuotaExceededError(RuntimeError):
-    """Raised when resource acquisition exceeds a goal or ancestor limit/allowlist."""
 
 
 def init_goal_tables(db) -> None:
@@ -43,7 +37,7 @@ def init_goal_tables(db) -> None:
     from .schema import require_columns
     require_columns(db, 'active_goals', (
         'backend', 'backend_args', 'handoff_json', 'checklist_json',
-        'session_compactions', 'handoff_requested',
+        'session_compactions', 'handoff_requested', 'resource_usage',
     ))
     db.executescript('''
         CREATE TABLE IF NOT EXISTS goal_runtime_settings (
@@ -85,7 +79,6 @@ def init_goal_tables(db) -> None:
             budget TEXT NOT NULL,
             session_id TEXT NOT NULL,
             pid INTEGER,
-            external_job_ids TEXT NOT NULL DEFAULT '[]',
             status TEXT NOT NULL,
             paused_by_ancestor TEXT,
             needs_wake INTEGER NOT NULL DEFAULT 1,
@@ -101,7 +94,8 @@ def init_goal_tables(db) -> None:
             handoff_json TEXT,
             checklist_json TEXT NOT NULL DEFAULT '[]',
             session_compactions INTEGER NOT NULL DEFAULT 0,
-            handoff_requested INTEGER NOT NULL DEFAULT 0
+            handoff_requested INTEGER NOT NULL DEFAULT 0,
+            resource_usage TEXT NOT NULL DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS active_goals_parent ON active_goals(parent_goal_id);
         CREATE INDEX IF NOT EXISTS active_goals_request ON active_goals(request_id, status);
@@ -600,11 +594,27 @@ def _decode_shift(row) -> dict:
     return item
 
 
+def _validate_usage_map(usage: dict | None) -> dict[str, float]:
+    if usage is None:
+        return {}
+    if not isinstance(usage, dict):
+        raise ValueError('usage must be a mapping of resource key -> non-negative number')
+    out: dict[str, float] = {}
+    for k, v in usage.items():
+        key = _nonempty_str(k, 'usage key')
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise ValueError(f'usage[{key!r}] must be a non-negative finite number')
+        val = float(v)
+        if val > 0:
+            out[key] = val
+    return out
+
+
 def _decode_goal(row) -> dict:
     item = dict(row)
     item['scope'] = json.loads(item['scope'])
     item['budget'] = json.loads(item['budget'])
-    item['external_job_ids'] = json.loads(item['external_job_ids'])
+    item['resource_usage'] = json.loads(item.get('resource_usage') or '{}')
     item['pending_signals'] = json.loads(item['pending_signals'])
     item['result'] = json.loads(item['result_json']) if item.get('result_json') else None
     item['needs_wake'] = bool(item['needs_wake'])
@@ -803,15 +813,15 @@ class GoalStore:
             db.execute(
                 'INSERT INTO active_goals('
                 'goal_id, parent_goal_id, request_id, generation, objective, done_criteria, '
-                'scope, budget, session_id, pid, external_job_ids, status, paused_by_ancestor, '
+                'scope, budget, session_id, pid, status, paused_by_ancestor, '
                 'needs_wake, pending_signals, result_json, created_at, updated_at, deadline_at, category) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 1, ?, NULL, ?, ?, ?, ?)',
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 1, ?, NULL, ?, ?, ?, ?)',
                 (
                     parsed['goal_id'], parent_id, request_id, generation,
                     parsed['objective'], parsed['done_criteria'],
                     json.dumps(parsed['scope'], ensure_ascii=False),
                     json.dumps(parsed['budget'], ensure_ascii=False),
-                    sid, '[]', 'running', '[]', now, now, deadline, parsed['category'],
+                    sid, 'running', '[]', now, now, deadline, parsed['category'],
                 ))
             if parent_id == 'root' and req.get('observed_generation', 0) < generation:
                 db.execute('UPDATE requests SET observed_generation=? WHERE id=?',
@@ -918,10 +928,11 @@ class GoalStore:
     def wait_goal(self, goal_id: str, *, wake_after_seconds: float | None = None,
                   wake_at: float | None = None, watch_path: str | None = None,
                   reason: str = '', handoff: dict | None = None,
-                  checklist: list[dict] | None = None) -> dict:
+                  checklist: list[dict] | None = None,
+                  usage: dict | None = None) -> dict:
         """Park a running goal in waiting_external until wake_at or watch_path exists (zero LLM cost).
 
-        Optionally updates the shift handoff ledger and structured checklist atomically in the same transaction.
+        Optionally updates the shift handoff ledger, structured checklist, and current resource usage gauge.
         """
         now = float(self.clock())
         target_wake = None
@@ -940,6 +951,7 @@ class GoalStore:
             raise ValueError('wait_goal requires wake_after_seconds, wake_at, or watch_path')
         clean_reason = str(reason or '').strip()
         validated_checklist = validate_checklist(checklist) if checklist is not None else None
+        validated_usage = _validate_usage_map(usage) if usage is not None else None
         with self.store._transaction() as db:
             goal = self._get(db, goal_id)
             if goal['status'] not in {'running', 'waiting_external'}:
@@ -964,15 +976,20 @@ class GoalStore:
             if validated_checklist is not None:
                 set_clauses.append('checklist_json=?')
                 params.append(json.dumps(validated_checklist, ensure_ascii=False))
+            if validated_usage is not None:
+                set_clauses.append('resource_usage=?')
+                params.append(json.dumps(validated_usage, ensure_ascii=False))
             params.append(goal_id)
             db.execute(f"UPDATE active_goals SET {', '.join(set_clauses)} WHERE goal_id=?", params)
             db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+            effective_usage = validated_usage if validated_usage is not None else goal['resource_usage']
             return {
                 'goal_id': goal_id,
                 'status': 'waiting_external',
                 'wake_at': target_wake,
                 'watch_path': clean_path,
                 'reason': clean_reason,
+                'resource_usage': effective_usage,
                 **({'handoff': validated_handoff} if validated_handoff is not None else {}),
                 **({'checklist': validated_checklist} if validated_checklist is not None else {}),
                 'hint': (
@@ -987,6 +1004,7 @@ class GoalStore:
         *,
         handoff: dict,
         checklist: list[dict] | None = None,
+        usage: dict | None = None,
         max_shifts_per_goal: int = 20,
     ) -> dict:
         """Persist shift handoff, discard current session_id, and schedule a fresh shift.
@@ -996,6 +1014,7 @@ class GoalStore:
         """
         now = float(self.clock())
         validated_checklist = validate_checklist(checklist) if checklist is not None else None
+        validated_usage = _validate_usage_map(usage) if usage is not None else None
         with self.store._transaction() as db:
             goal = self._get(db, goal_id)
             if goal['status'] != 'running':
@@ -1007,6 +1026,7 @@ class GoalStore:
             ).fetchone()[0])
             validated_handoff = validate_handoff(handoff, now=now, shift_seq=shift_seq)
             effective_checklist = validated_checklist if validated_checklist is not None else goal['checklist']
+            effective_usage = validated_usage if validated_usage is not None else goal['resource_usage']
 
             # Anti-loop check 1: max shifts reached
             if shift_seq >= max_shifts_per_goal:
@@ -1069,12 +1089,13 @@ class GoalStore:
                 return {**self._report_result_db(db, goal, result, now), 'blocked_by_guard': 'stagnant_handoff_loop'}
 
             db.execute(
-                "UPDATE active_goals SET handoff_json=?, checklist_json=?, session_id='', "
+                "UPDATE active_goals SET handoff_json=?, checklist_json=?, resource_usage=?, session_id='', "
                 'session_compactions=0, handoff_requested=1, needs_wake=1, updated_at=? '
                 'WHERE goal_id=?',
                 (
                     json.dumps(validated_handoff, ensure_ascii=False),
                     json.dumps(effective_checklist, ensure_ascii=False),
+                    json.dumps(effective_usage, ensure_ascii=False),
                     now,
                     goal_id,
                 ),
@@ -1086,6 +1107,7 @@ class GoalStore:
                 'status': 'running',
                 'needs_wake': True,
                 'session_discarded': True,
+                'resource_usage': effective_usage,
                 'handoff': validated_handoff,
                 'checklist': effective_checklist,
                 'hint': (
@@ -1225,7 +1247,7 @@ class GoalStore:
             if self.global_limits:
                 for key, limit_val in normalized.get('limits', {}).items():
                     if key in self.global_limits and float(limit_val) > float(self.global_limits[key]):
-                        raise QuotaExceededError(
+                        raise AttenuationError(
                             f"budget limit {key}={limit_val} exceeds global limit {self.global_limits[key]}")
             db.execute(
                 'UPDATE active_goals SET budget=?, updated_at=? WHERE goal_id=?',
@@ -1276,7 +1298,7 @@ class GoalStore:
                          observed_models=goal.get('observed_models') or [])
         db.execute('DELETE FROM goal_waits WHERE goal_id=?', (goal_id,))
         db.execute(
-            'UPDATE active_goals SET status=?, paused_by_ancestor=NULL, '
+            "UPDATE active_goals SET status=?, paused_by_ancestor=NULL, resource_usage='{}', "
             'needs_wake=0, result_json=?, updated_at=? WHERE goal_id=?',
             (validated['status'], json.dumps(validated, ensure_ascii=False), now, goal_id))
         parent_id = goal['parent_goal_id']
@@ -1394,12 +1416,9 @@ class GoalStore:
                     continue
                 if nid != goal_id and node['paused_by_ancestor'] != goal_id:
                     continue
-                has_active = any(
-                    h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-                    for h in node['external_job_ids']
-                )
+                has_wait = bool(db.execute('SELECT 1 FROM goal_waits WHERE goal_id=?', (nid,)).fetchone())
                 has_signals = bool(node['pending_signals'])
-                if has_active and not has_signals:
+                if (has_wait or node['resource_usage']) and not has_signals:
                     new_status, needs_wake = 'waiting_external', 0
                 else:
                     new_status, needs_wake = 'running', 1
@@ -1411,7 +1430,7 @@ class GoalStore:
         return {'goal_id': goal_id, 'resumed_goals': resumed_ids}
 
     def stop_goal(self, goal_id: str, *, reason: str = 'stopped', caller_goal_id: str = 'root') -> dict:
-        """Fence the subtree immediately; retain execution handles until confirmed stopped."""
+        """Fence the subtree immediately and clear reported resource gauges on cancelled goals."""
         now = float(self.clock())
         cancelled_ids = []
         with self.store._transaction() as db:
@@ -1419,9 +1438,7 @@ class GoalStore:
             nodes = [self._get(db, goal_id), *self._descendants(db, goal_id)]
             for node in nodes:
                 nid = node['goal_id']
-                if (node['status'] in TERMINAL_GOAL_STATUSES and node['status'] != 'blocked'
-                        and not node.get('pid') and not any(h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-                                                           for h in node['external_job_ids'])):
+                if node['status'] in TERMINAL_GOAL_STATUSES and node['status'] != 'blocked' and not node.get('pid'):
                     continue
                 db.execute('INSERT OR REPLACE INTO goal_stop_intents(goal_id, mode) VALUES (?, ?)', (nid, 'preempt'))
                 db.execute('DELETE FROM goal_waits WHERE goal_id=?', (nid,))
@@ -1430,7 +1447,7 @@ class GoalStore:
                 cancel_result = {'goal_id': nid, 'request_generation': node['generation'],
                     'status': 'cancelled', 'summary': reason, 'artifacts': [], 'metrics': {}, 'open_issues': []}
                 db.execute("UPDATE active_goals SET status='cancelled', paused_by_ancestor=NULL, "
-                           'needs_wake=0, result_json=?, updated_at=? WHERE goal_id=?',
+                           "resource_usage='{}', needs_wake=0, result_json=?, updated_at=? WHERE goal_id=?",
                            (json.dumps(cancel_result, ensure_ascii=False), now, nid))
                 cancelled_ids.append(nid)
         status = self.execution_stop_status(goal_id)
@@ -1444,12 +1461,12 @@ class GoalStore:
                 'SELECT goal_id FROM goal_stop_intents ORDER BY goal_id') if row['goal_id'] in ids]
         return {'stop_confirmed': not pending, 'pending_stops': pending}
 
-    def settle_stops(self, *, goal_ids=None, process_killer=default_process_killer, job_canceller=None,
+    def settle_stops(self, *, goal_ids=None, process_killer=default_process_killer,
                      session_stopper=None, execution_pending=None):
-        """Daemon-only: retry persisted stop intents; failed confirmations never erase handles."""
+        """Daemon-only: retry persisted stop intents until local processes/sessions are stopped."""
         with self.store._transaction() as db:
             intents = [dict(r) for r in db.execute('SELECT * FROM goal_stop_intents')]
-        killed, cancelled, pending = [], [], []
+        killed, pending = [], []
         for intent in intents:
             gid = intent['goal_id']
             if goal_ids is not None and gid not in goal_ids:
@@ -1465,8 +1482,6 @@ class GoalStore:
                     with self.store._transaction() as db:
                         db.execute('UPDATE active_goals SET pid=NULL WHERE goal_id=? AND pid=?', (gid, pid))
                     killed.append(pid)
-            # CLI sessions have no independent Gateway admission queue. A stopped
-            # process is sufficient unless a backend supplies stronger confirmation.
             sid = node.get('session_id')
             session_confirmed = True
             if sid and session_stopper is not None:
@@ -1474,28 +1489,10 @@ class GoalStore:
                     session_confirmed = bool(session_stopper(sid))
                 except Exception:
                     session_confirmed = False
-            if intent['mode'] == 'preempt':
-                for handle in node['external_job_ids']:
-                    if handle.get('status', 'running') not in ACTIVE_HANDLE_STATUSES:
-                        continue
-                    try:
-                        stopped = bool(job_canceller and job_canceller(handle))
-                    except Exception:
-                        stopped = False
-                    if stopped:
-                        with self.store._transaction() as db:
-                            current = self._get(db, gid)
-                            handles = [({**h, 'status': 'cancelled', 'cancelled_at': float(self.clock())}
-                                        if h['handle_id'] == handle['handle_id'] else h)
-                                       for h in current['external_job_ids']]
-                            db.execute('UPDATE active_goals SET external_job_ids=? WHERE goal_id=?',
-                                       (json.dumps(handles, ensure_ascii=False), gid))
-                        cancelled.append(handle['handle_id'])
             with self.store._transaction() as db:
                 current = self._get(db, gid)
                 live = (bool(execution_pending and execution_pending(gid))
-                        or not session_confirmed or current.get('pid') or (intent['mode'] == 'preempt' and any(
-                    h.get('status', 'running') in ACTIVE_HANDLE_STATUSES for h in current['external_job_ids'])))
+                        or not session_confirmed or current.get('pid'))
                 if live:
                     pending.append(gid)
                 else:
@@ -1507,139 +1504,38 @@ class GoalStore:
                         'goal_id': gid, 'request_id': current['request_id'],
                         'mode': intent['mode'], 'status': current['status'], 'stop_confirmed': True,
                     })
-        return {'killed_pids': killed, 'cancelled_jobs': cancelled, 'pending_stops': pending,
-                'stop_confirmed': not pending}
+        return {'killed_pids': killed, 'pending_stops': pending, 'stop_confirmed': not pending}
+
+    def set_resource_usage(self, goal_id: str, usage: dict[str, float | int] | None) -> dict:
+        """Overwrite the stateless self-reported resource usage gauge for an active goal."""
+        validated = _validate_usage_map(usage)
+        now = float(self.clock())
+        with self.store._transaction() as db:
+            goal = self._get(db, goal_id)
+            if goal['status'] in TERMINAL_GOAL_STATUSES:
+                raise RuntimeError(f"goal {goal_id} is terminal ({goal['status']}); cannot report usage")
+            db.execute(
+                'UPDATE active_goals SET resource_usage=?, updated_at=? WHERE goal_id=?',
+                (json.dumps(validated, ensure_ascii=False), now, goal_id),
+            )
+            return {'goal_id': goal_id, 'resource_usage': validated}
 
     def _subtree_active_usage_db(self, db, goal_id: str) -> dict[str, float]:
         nodes = [self._get(db, goal_id), *self._descendants(db, goal_id)]
         totals: dict[str, float] = {}
         for node in nodes:
-            for handle in node['external_job_ids']:
-                if handle.get('status', 'running') in ACTIVE_HANDLE_STATUSES:
-                    for key, amt in (handle.get('usage') or {}).items():
-                        totals[key] = totals.get(key, 0.0) + float(amt)
+            if node['status'] not in ACTIVE_GOAL_STATUSES:
+                continue
+            for key, amt in (node.get('resource_usage') or {}).items():
+                val = float(amt)
+                if val > 0:
+                    totals[key] = totals.get(key, 0.0) + val
         return totals
-
-    def release_resource_usage(self, goal_id: str, *, handle_id: str | None = None,
-                               status: str = 'released', detail: str | None = None) -> dict:
-        """Release one or all active external resource handles owned by a goal."""
-        if status not in {'released', 'succeeded', 'failed', 'cancelled'}:
-            raise ValueError(f'invalid release status {status!r}')
-        now = float(self.clock())
-        released: list[str] = []
-        with self.store._transaction() as db:
-            goal = self._get(db, goal_id)
-            updated = []
-            for h in goal['external_job_ids']:
-                is_active = h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-                matches = handle_id is None or h.get('handle_id') == handle_id
-                if is_active and matches:
-                    released.append(h['handle_id'])
-                    updated.append({
-                        **h,
-                        'status': status,
-                        'detail': detail if detail is not None else h.get('detail'),
-                        'finished_at': now,
-                    })
-                else:
-                    updated.append(h)
-            if handle_id is not None and not released:
-                found = any(h.get('handle_id') == handle_id for h in goal['external_job_ids'])
-                if not found:
-                    raise KeyError(f'unknown handle_id {handle_id!r} on goal {goal_id}')
-            db.execute(
-                'UPDATE active_goals SET external_job_ids=?, updated_at=? WHERE goal_id=?',
-                (json.dumps(updated, ensure_ascii=False), now, goal_id))
-            return {'goal_id': goal_id, 'released': released, 'status': status}
 
     def subtree_active_usage(self, goal_id: str) -> dict[str, float]:
         """Compute active resource usage map across goal_id and its entire subtree."""
         with self.store._transaction() as db:
             return self._subtree_active_usage_db(db, goal_id)
-
-    def register_resource_usage(self, goal_id: str, *, handle_id: str,
-                                usage: dict[str, float | int] | None = None,
-                                tags: dict[str, str] | None = None,
-                                metadata: dict | None = None) -> dict:
-        """Atomically enforce generic limits/allowed along the ancestor chain and register handle."""
-        handle_id = _nonempty_str(handle_id, 'handle_id')
-        usage = dict(usage or {})
-        tags = dict(tags or {})
-        for k, v in usage.items():
-            _nonempty_str(k, 'usage key')
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
-                raise ValueError(f'usage[{k!r}] must be a non-negative number')
-        for k, v in tags.items():
-            _nonempty_str(k, 'tags key')
-            _nonempty_str(v, f'tags[{k!r}]')
-
-        now = float(self.clock())
-        with self.store._transaction() as db:
-            goal = self._get(db, goal_id)
-            if goal['status'] != 'running':
-                raise QuotaExceededError(
-                    f"goal {goal_id} is {goal['status']}; resource acquisition rejected")
-
-            # Check actual reservations atomically as well as L1 allocations:
-            # completed goals can still own live external resource handles.
-            global_usage = {}
-            for row in db.execute('SELECT external_job_ids FROM active_goals'):
-                for handle in json.loads(row['external_job_ids']):
-                    if handle.get('status', 'running') in ACTIVE_HANDLE_STATUSES:
-                        for key, amount in (handle.get('usage') or {}).items():
-                            global_usage[key] = global_usage.get(key, 0) + amount
-            global_limits = self._global_limits_db(db)
-            for key, amount in usage.items():
-                cap = global_limits.get(key)
-                if cap is not None and global_usage.get(key, 0) + amount > cap + 1e-9:
-                    raise QuotaExceededError(f'global resource limit exceeded for {key!r}: limit={cap:g}')
-
-            chain = [goal, *self._ancestors(db, goal_id)]
-            for node in chain:
-                if db.execute('SELECT 1 FROM goal_stop_intents WHERE goal_id=?', (node['goal_id'],)).fetchone():
-                    raise QuotaExceededError('execution stop is unconfirmed; acquisition rejected')
-                if node['status'] in {'paused', 'cancelled'}:
-                    raise QuotaExceededError(
-                        f"ancestor goal {node['goal_id']} is {node['status']}; acquisition rejected")
-                allowed = node['budget'].get('allowed') or {}
-                for tag_key, tag_val in tags.items():
-                    if tag_key in allowed:
-                        if _is_path_key(tag_key):
-                            if not _path_within(tag_val, allowed[tag_key]):
-                                raise QuotaExceededError(
-                                    f"tag {tag_key}={tag_val!r} outside allowed paths on {node['goal_id']}")
-                        elif tag_val not in allowed[tag_key]:
-                            raise QuotaExceededError(
-                                f"tag {tag_key}={tag_val!r} not in allowed {allowed[tag_key]} on {node['goal_id']}")
-
-                limits = node['budget'].get('limits') or {}
-                subtree_usage = self._subtree_active_usage_db(db, node['goal_id'])
-                for res_key, req_amt in usage.items():
-                    if res_key in limits:
-                        cap = float(limits[res_key])
-                        current = float(subtree_usage.get(res_key, 0.0))
-                        if current + float(req_amt) > cap + 1e-9:
-                            raise QuotaExceededError(
-                                f"resource limit exceeded for {res_key!r} on {node['goal_id']}: "
-                                f"active={current:g} + requested={req_amt:g} > limit={cap:g}")
-
-            handles = list(goal['external_job_ids'])
-            if any(h['handle_id'] == handle_id for h in handles):
-                raise ValueError(f'handle_id {handle_id!r} already registered on goal {goal_id}')
-            entry = {
-                'handle_id': handle_id,
-                'job_id': handle_id,
-                'usage': usage,
-                'tags': tags,
-                'status': 'running',
-                'submitted_at': now,
-                **({'metadata': metadata} if metadata else {}),
-            }
-            handles.append(entry)
-            db.execute(
-                'UPDATE active_goals SET external_job_ids=?, updated_at=? WHERE goal_id=?',
-                (json.dumps(handles, ensure_ascii=False), now, goal_id))
-            return entry
 
     def mark_waiting_external(self, goal_id: str) -> dict:
         now = float(self.clock())
@@ -1703,16 +1599,9 @@ class GoalStore:
         with self.store._transaction() as db:
             goal = self._get(db, goal_id)
             sid = session_id or goal['session_id']
-            has_active = any(
-                h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-                for h in goal['external_job_ids']
-            )
-            new_status = goal['status']
-            if goal['status'] == 'running' and has_active and not goal['pending_signals']:
-                new_status = 'waiting_external'
             db.execute(
-                'UPDATE active_goals SET pid=NULL, session_id=?, status=?, updated_at=? WHERE goal_id=?',
-                (sid, new_status, now, goal_id))
+                'UPDATE active_goals SET pid=NULL, session_id=?, updated_at=? WHERE goal_id=?',
+                (sid, now, goal_id))
             return self._get(db, goal_id)
 
     def finish_run(self, goal_id: str, signals: list[dict], *, error: str | None = None,
@@ -1734,13 +1623,6 @@ class GoalStore:
                 db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
                 return self._get(db, goal_id)
             pending = goal['pending_signals']
-            has_active = any(h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-                             for h in goal['external_job_ids'])
-            if error is None and has_active and not pending and not interrupted:
-                db.execute("UPDATE active_goals SET status='waiting_external', needs_wake=0 WHERE goal_id=?",
-                           (goal_id,))
-                db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
-                return self._get(db, goal_id)
             restored = [*signals, *pending]
             reason = error or ('host interrupted execution' if interrupted else
                                'process exited without a result or active external work')
@@ -1783,20 +1665,21 @@ class GoalStore:
             return [_decode_goal(r) for r in rows]
 
     def total_active_usage(self) -> dict:
-        """Global active resource utilization view for Root Agent."""
+        """Global active resource utilization view summed across non-terminal goals."""
         totals: dict[str, float] = {}
         by_goal: dict[str, dict[str, float]] = {}
         with self.store._readonly() as db:
             rows = db.execute('SELECT * FROM active_goals').fetchall()
             for row in rows:
                 goal = _decode_goal(row)
+                if goal['status'] not in ACTIVE_GOAL_STATUSES:
+                    continue
                 g_usage: dict[str, float] = {}
-                for handle in goal['external_job_ids']:
-                    if handle.get('status', 'running') in ACTIVE_HANDLE_STATUSES:
-                        for key, amt in (handle.get('usage') or {}).items():
-                            val = float(amt)
-                            totals[key] = totals.get(key, 0.0) + val
-                            g_usage[key] = g_usage.get(key, 0.0) + val
+                for key, amt in (goal.get('resource_usage') or {}).items():
+                    val = float(amt)
+                    if val > 0:
+                        totals[key] = totals.get(key, 0.0) + val
+                        g_usage[key] = g_usage.get(key, 0.0) + val
                 if g_usage:
                     by_goal[goal['goal_id']] = g_usage
         return {

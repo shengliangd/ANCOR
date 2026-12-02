@@ -17,7 +17,7 @@ from typing import Any
 
 from .config import AncorConfig, load_config
 from .core_api import AncorCore
-from .goals import AttenuationError, QuotaExceededError
+from .goals import AttenuationError
 from .tool_surface import build_surface
 
 log = logging.getLogger(__name__)
@@ -226,22 +226,6 @@ def build_role_tools(
             return core.note_delete(rid, args['note_id'], expected_revision=args['expected_revision'], actor='root')
         raise ValueError(f'unknown note action {action!r}')
 
-    def _resource_release(args):
-        if role == 'root':
-            gid = args.get('goal_id')
-            if not gid:
-                raise ValueError('goal_id is required when releasing resources as root')
-        else:
-            gid = caller_id
-            if args.get('goal_id') and args['goal_id'] != gid:
-                raise PermissionError(f"goal {gid} cannot release resources owned by {args['goal_id']}")
-        return core.resource_release(
-            gid,
-            handle_id=args.get('handle_id'),
-            status=args.get('status', 'released'),
-            detail=args.get('detail'),
-        )
-
     def _signal(args):
         proposal = core.store.propose_signal(args['text'], 'entry:' + entry_name)
         path = '/review/signals/' + proposal['id']
@@ -298,24 +282,17 @@ def build_role_tools(
             reason=args.get('reason', ''),
             handoff=args.get('handoff'),
             checklist=args.get('checklist'),
+            usage=args.get('usage'),
         ),
         'goal_handoff': lambda args: core.goal_handoff(
             caller_id,
             handoff=args['handoff'],
             checklist=args.get('checklist'),
+            usage=args.get('usage'),
         ),
         'goal_update_budget': lambda args: core.goal_update_budget(
             args['goal_id'], args['budget'], reason=args.get('reason'), caller_goal_id=caller_id),
         'goal_report': lambda args: core.goal_report(caller_id, args),
-        'resource_acquire': lambda args: core.resource_acquire(
-            caller_id,
-            usage=args.get('usage'),
-            tags=args.get('tags'),
-            handle_id=args.get('handle_id'),
-            command=args.get('command'),
-            metadata=args.get('metadata'),
-        ),
-        'resource_release': _resource_release,
         'cluster_status': lambda _args: core.cluster_status(),
         'delivery_submit': lambda args: core.delivery_submit(
             args['request_id'],
@@ -378,14 +355,16 @@ def build_role_tools(
     if role in {'root', 'goal'}:
         definitions['ancor_memory_write'] = (
             'Atomically create or update an agent-writable ANCOR memory file under environment/, playbooks/, or episodes/. '
-            'Pass expected_hash when updating an existing file to prevent concurrent write clobbering.',
+            'Keep summary concise (single line, <= 120 chars). Pass expected_hash when updating an existing file, and '
+            'supersedes=[...] to soft-archive obsolete or merged documents in the same atomic step.',
             {
                 'path': {'type': 'string', 'minLength': 1},
                 'content': {'type': 'string', 'minLength': 1},
                 'expected_hash': {'type': 'string'},
                 'scope': {'type': 'string'},
-                'summary': {'type': 'string'},
+                'summary': {'type': 'string', 'maxLength': 120},
                 'verified_at': {'type': 'string'},
+                'supersedes': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}},
             },
             ['path', 'content'],
         )
@@ -397,6 +376,24 @@ def build_role_tools(
             scope=args.get('scope'),
             summary=args.get('summary'),
             verified_at=args.get('verified_at'),
+            supersedes=args.get('supersedes'),
+        )
+
+        definitions['ancor_memory_archive'] = (
+            'Soft-archive obsolete or superseded agent-owned memory documents into archive/ so they leave INDEX.md '
+            'without losing historical data. Human-owned files and principles.md cannot be archived.',
+            {
+                'paths': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}, 'minItems': 1},
+                'reason': {'type': 'string'},
+                'superseded_by': {'type': 'string'},
+            },
+            ['paths'],
+        )
+        handlers['memory_archive'] = lambda args: core.memory_archive(
+            args['paths'],
+            role=role,
+            reason=args.get('reason'),
+            superseded_by=args.get('superseded_by'),
         )
 
     return definitions, handlers
@@ -437,9 +434,8 @@ def execute_role_tool(
     try:
         result = handler(args)
         return json.dumps(result, ensure_ascii=False)
-    except (AttenuationError, QuotaExceededError) as exc:
-        code = 'attenuation_violation' if isinstance(exc, AttenuationError) else 'quota_exceeded'
-        return json.dumps({'error': str(exc), 'code': code, 'tool': name}, ensure_ascii=False)
+    except AttenuationError as exc:
+        return json.dumps({'error': str(exc), 'code': 'attenuation_violation', 'tool': name}, ensure_ascii=False)
     except Exception as exc:
         log.exception('ANCOR MCP tool %s failed', name)
         code = (

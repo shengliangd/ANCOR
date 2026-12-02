@@ -44,7 +44,8 @@ def load_snapshot(store_path: str | Path, *, request_id: str | None = None) -> d
             for r in conn.execute(sql, (request_id,) if request_id else ()):
                 g = dict(r)
                 g.setdefault('observed_models', '[]')
-                for col in ('scope', 'budget', 'external_job_ids', 'pending_signals', 'observed_models'):
+                g.setdefault('resource_usage', '{}')
+                for col in ('scope', 'budget', 'resource_usage', 'pending_signals', 'observed_models'):
                     g[col] = json.loads(g[col]) if isinstance(g.get(col), str) else (g.get(col) or {})
                 g['result'] = json.loads(g['result_json']) if g.get('result_json') else None
                 g.pop('result_json', None)
@@ -585,11 +586,9 @@ details.fold[open] summary { margin-bottom: 8px; }
     return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
   function activeGpu(goal) {
-    let sum = 0;
-    for (const h of goal.external_job_ids || []) {
-      if (ACTIVE_HANDLE.has(h.status || 'running') && h.usage && h.usage.gpu) sum += Number(h.usage.gpu);
-    }
-    return sum;
+    if (!goal || (goal.status !== 'running' && goal.status !== 'waiting_external' && goal.status !== 'paused')) return 0;
+    const u = goal.resource_usage || {};
+    return u.gpu ? Number(u.gpu) : 0;
   }
 
   // Top stats
@@ -889,7 +888,7 @@ details.fold[open] summary { margin-bottom: 8px; }
     const limits = budget.limits || {};
     const allowed = budget.allowed || {};
     const constraints = budget.constraints || [];
-    const handles = g.external_job_ids || [];
+    const usageEntries = Object.entries(g.resource_usage || {}).filter(([, v]) => Number(v) > 0);
     const children = childrenByParent.get(`${req.id}::${g.goal_id}`) || [];
     const res = g.result;
 
@@ -910,16 +909,9 @@ details.fold[open] summary { margin-bottom: 8px; }
       ${(res.metrics && Object.keys(res.metrics).length) ? `<div style="margin-top:10px"><div class="kv-k">Metrics</div><div class="chips" style="margin-top:4px">${Object.entries(res.metrics).map(([k,v]) => `<span class="chip info">${esc(k)}: ${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</span>`).join('')}</div></div>` : ''}
     </div>` : '';
 
-    const handlesHtml = handles.length ? `<div class="card">
-      <div class="card-title">External Handles (${handles.length})</div>
-      <table class="tbl"><thead><tr><th>Handle ID</th><th>Status</th><th>Usage</th><th>Detail</th></tr></thead><tbody>
-      ${handles.map(h => `<tr>
-        <td class="mono">${esc(h.handle_id || h.job_id || '?')}</td>
-        <td><span class="mini-tag ${ACTIVE_HANDLE.has(h.status || 'running') ? 'warn' : ''}">${esc(h.status || 'running')}</span></td>
-        <td class="mono">${esc(JSON.stringify(h.usage || {}))}</td>
-        <td class="mono">${esc(String(h.detail || '—').slice(0, 140))}</td>
-      </tr>`).join('')}
-      </tbody></table>
+    const handlesHtml = usageEntries.length ? `<div class="card">
+      <div class="card-title">Resource Usage</div>
+      <div class="chips">${usageEntries.map(([k, v]) => `<span class="chip info">${esc(k)}: ${esc(v)}</span>`).join('')}</div>
     </div>` : '';
 
     const childrenHtml = children.length ? `<div class="card">

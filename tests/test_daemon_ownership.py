@@ -60,23 +60,16 @@ def test_real_process_survives_api_pause_until_daemon_scan(tmp_path):
         process.wait()
 
 
-def test_failed_external_cancellation_retains_handle_and_request_target(tmp_path):
-    from ancor.watcher import FileClusterBackend
+def test_request_cancel_clears_reported_usage_and_converges_on_daemon_scan(tmp_path):
     core, rid, gid = setup_work(tmp_path)
-    cluster = FileClusterBackend(core.config.cluster_state_path)
-    cluster.submit_handle(handle_id='job', usage={}, tags={}, goal_id=gid)
-    core.goal_store.register_resource_usage(gid, handle_id='job')
+    core.goal_wait(gid, wake_after_seconds=300, reason='external job', usage={'gpu': 2})
+    assert core.cluster_status()['active_usage'] == {'gpu': 2.0}
     commit(core, rid, [{'op': 'cancel', 'reason': 'Cancel job'}])
     assert core.request_advance(rid)['outcome'] == 'queued'
-    assert cluster.query_handle('job')['status'] == 'running'
-    failed = AncorDaemon(core.config)
-    failed.cluster.cancel_handle = lambda *args: False
-    failed.scan()
-    assert core.store.get_request(rid)['target_status'] == 'cancelled'
-    assert core.goal_store.get_goal(gid)['external_job_ids'][0]['status'] == 'running'
     AncorDaemon(core.config).scan()
-    assert cluster.query_handle('job')['status'] == 'cancelled'
+    assert core.store.get_request(rid)['status'] == 'cancelled'
     assert core.store.get_request(rid)['target_status'] is None
+    assert core.cluster_status()['active_usage'] == {}
 
 
 def test_daemon_automatically_converges_confirmed_request_controls(tmp_path):

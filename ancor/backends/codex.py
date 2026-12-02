@@ -186,15 +186,36 @@ class CodexBackend(ExecutionBackend):
                 'exec', 'resume',
                 '--json',
                 '--skip-git-repo-check',
+            ]
+            if spec.role in {'root', 'judge', 'interactor'}:
+                cmd.extend(['-c', 'sandbox_mode="read-only"'])
+            elif self.extra.get('sandbox'):
+                cmd.extend(['-c', f'sandbox_mode={_toml_str(str(self.extra["sandbox"]))}'])
+            elif self.extra.get('bypass_sandbox', False):
+                cmd.append('--dangerously-bypass-approvals-and-sandbox')
+            else:
+                cmd.extend(['-c', 'sandbox_mode="workspace-write"'])
+
+            if spec.role not in {'root', 'judge', 'interactor'} and spec.writable_dirs:
+                cwd_resolved = spec.cwd.resolve() if spec.cwd is not None else None
+                seen_dirs: set[Path] = {cwd_resolved} if cwd_resolved is not None else set()
+                extra_roots: list[str] = []
+                for extra_dir in spec.writable_dirs:
+                    resolved = extra_dir.resolve()
+                    if resolved not in seen_dirs:
+                        seen_dirs.add(resolved)
+                        extra_roots.append(str(extra_dir))
+                if extra_roots:
+                    cmd.extend(['-c', f'sandbox_workspace_write.writable_roots={_toml_str_list(extra_roots)}'])
+
+            cmd.extend([
                 *instructions_args,
                 *mcp_args,
                 *self.default_args,
                 *spec.extra_args,
-            ]
-            if spec.role == 'goal' and '--dangerously-bypass-approvals-and-sandbox' not in cmd:
-                if self.extra.get('bypass_sandbox', False):
-                    cmd.append('--dangerously-bypass-approvals-and-sandbox')
-            cmd.extend([spec.session_id, prompt])
+                spec.session_id,
+                prompt,
+            ])
             return cmd, env, []
 
         cmd = [

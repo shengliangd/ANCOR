@@ -23,11 +23,12 @@ Reads are always safe. Every formal mutation is proposal-only: it writes a froze
 
 ## Proposal protocol
 
-1. Propose the change (for example `ancor core request create --json ...`). The result contains `confirmation.reference` and `confirmation.path`. It does not contain the proposal body.
-2. Open `confirmation.path` with your harness's file viewer / show / read tool. If that path is outside the files your harness can display, pass `--proposal-dir <workspace-readable-dir>` when proposing, or regenerate the same proposal with `ancor core --proposal-dir <dir> change file <reference>`. Do not paste the body into chat yourself, and do not paraphrase it as the authoritative proposal.
-3. Ask the user to confirm that exact `confirmation.reference`.
-4. After the user confirms, commit only the frozen proposal with `ancor core change commit <reference>`. The commit command accepts no title, fields, operations, or other proposal content.
-5. If the user wants changes, propose again and show the new file/`confirmation.reference`; the old reference does not authorize new content.
+1. When clarifying ambiguous intent, presenting choices, or requesting confirmation of a frozen proposal, prefer the current harness's native interactive questioning / choice UI when available rather than listing numbered options in plain chat text; fall back to concise chat text otherwise.
+2. Propose the change (for example `ancor core request create --json ...`). The result contains `confirmation.reference`, `confirmation.summary`, `confirmation.path`, `confirmation.file_url`, and optionally `confirmation.web_url`. It does not contain the proposal body.
+3. Show the user `confirmation.summary` together with a clickable link to `confirmation.path` (and `confirmation.web_url` when present). If the default path is outside what the current harness can open, pass `--proposal-dir <readable-dir>` when proposing, or regenerate the same proposal with `ancor core --proposal-dir <dir> change file <reference>`. Do not read the proposal file back into chat, do not paste the body into chat, and do not paraphrase it as the authoritative proposal.
+4. Ask the user to confirm that exact `confirmation.reference` (preferring the harness's native choice UI when available, e.g. confirm `<reference>` / request changes / cancel).
+5. After the user confirms, commit only the frozen proposal with `ancor core change commit <reference>`. The commit command accepts no title, fields, operations, or other proposal content.
+6. If the user wants changes, propose again and show the new link and `confirmation.reference`; the old reference does not authorize new content.
 
 Do not use `question answer` or `notification respond` as agent mutation paths; propose the `reply` / `resolve_question` change instead so the confirmed content is frozen.
 

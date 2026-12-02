@@ -117,7 +117,6 @@ class WebConfig:
 class AncorConfig:
     config_path: Path | None
     store_path: Path
-    cluster_state_path: Path
     poll_interval: float = 15.0
     event_batch_size: int = 12
     max_judge_rejects: int = 3
@@ -385,6 +384,52 @@ def save_web_active_preset(config_path: Path, preset_id: str) -> None:
     tmp.replace(config_path)
 
 
+def save_categories(
+    config_path: Path,
+    raw_categories: dict[str, Any],
+    backends: dict[str, BackendConfig],
+) -> dict[str, CategoryConfig]:
+    """Validate and persist ``categories`` atomically into ANCOR config.yaml."""
+    parsed = _parse_categories(raw_categories, backends)
+    serialized: dict[str, Any] = {}
+    for name, cat in parsed.items():
+        entry: dict[str, Any] = {
+            'backend': cat.backend,
+            'args': list(cat.args),
+        }
+        if cat.fallbacks:
+            entry['fallbacks'] = [
+                {'backend': fb.backend, 'args': list(fb.args)}
+                for fb in cat.fallbacks
+            ]
+        serialized[name] = entry
+
+    raw_text = config_path.read_text(encoding='utf-8') if config_path.exists() else ''
+    try:
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]
+        from io import StringIO
+        y = YAML()
+        y.preserve_quotes = True
+        data = y.load(raw_text) if raw_text.strip() else {}
+        if data is None:
+            data = {}
+        data['categories'] = serialized
+        buf = StringIO()
+        y.dump(data, buf)
+        rendered = buf.getvalue()
+    except Exception:
+        import yaml
+        data = _load_yaml(raw_text) if raw_text.strip() else {}
+        data['categories'] = serialized
+        rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_suffix(config_path.suffix + '.tmp')
+    tmp.write_text(rendered, encoding='utf-8')
+    tmp.replace(config_path)
+    return parsed
+
+
 def load_config(path: str | Path | None = None, *, store_path_override: str | Path | None = None) -> AncorConfig:
     resolved = resolve_config_path(path)
     raw: dict[str, Any] = {}
@@ -402,12 +447,6 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
         or str(DEFAULT_STORE_PATH)
     )
     store_path = Path(str(raw_store)).expanduser().resolve()
-
-    raw_cluster = os.environ.get('ANCOR_CLUSTER_STATE_PATH') or raw.get('cluster_state_path')
-    cluster_path = (
-        Path(str(raw_cluster)).expanduser().resolve()
-        if raw_cluster else (store_path.parent / 'cluster.json')
-    )
 
     backends = _parse_backends(raw.get('backends'))
     categories = _parse_categories(raw.get('categories'), backends)
@@ -427,7 +466,9 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
     if not isinstance(global_limits, dict):
         raise ValueError('global_limits must be a mapping')
 
-    raw_memory_dir = os.environ.get('ANCOR_MEMORY_DIR') or raw.get('memory_dir')
+    raw_memory_dir = os.environ.get('ANCOR_MEMORY_DIR') or (
+        raw.get('memory_dir') if (path is not None or store_path_override is None) else None
+    )
     memory_dir = Path(str(raw_memory_dir)).expanduser().resolve() if raw_memory_dir else None
     memory_stale_days = max(1, int(raw.get('memory_stale_days', 30)))
     max_compactions_per_session = max(1, int(raw.get('max_compactions_per_session', 2)))
@@ -436,7 +477,6 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
     return AncorConfig(
         config_path=resolved,
         store_path=store_path,
-        cluster_state_path=cluster_path,
         poll_interval=poll_interval,
         event_batch_size=event_batch_size,
         max_judge_rejects=max_judge_rejects,

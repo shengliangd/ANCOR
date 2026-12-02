@@ -14,12 +14,11 @@ from typing import Any
 
 from .atomic_tools import question_ref
 from .config import AncorConfig, load_config
-from .goals import ACTIVE_GOAL_STATUSES, ACTIVE_HANDLE_STATUSES, GoalStore
+from .goals import ACTIVE_GOAL_STATUSES, GoalStore
 from .judge import JudgeGate
 from .memory import MemoryStore
 from .notification import COMPLETION_MAX_CHARS, NotificationOutbox
-from .proposals import write_proposal_file
-from .quota_guard import QuotaGuard
+from .proposals import build_proposal_summary, write_proposal_file
 from .store import Store
 from .views import (
     TRANSITION_LIMIT,
@@ -45,7 +44,6 @@ from .views import (
     transition_summary,
 )
 from .visualizer import render_html, render_text_tree
-from .watcher import ClusterBackend, FileClusterBackend
 
 
 class _ConfigCategoryAdapter:
@@ -80,15 +78,12 @@ class AncorCore:
         config: AncorConfig | None = None,
         *,
         store: Store | None = None,
-        cluster_backend: ClusterBackend | None = None,
         category_router: Any = None,
         clock=time.time,
     ):
         self.config = config or load_config()
         self.clock = clock
         self.store = store or Store(self.config.store_path)
-        self.cluster_backend = cluster_backend or FileClusterBackend(
-            self.config.cluster_state_path, clock=clock)
         self.category_router = (
             category_router if category_router is not None
             else (_ConfigCategoryAdapter(self.config) if self.config.categories else None)
@@ -170,10 +165,7 @@ class AncorCore:
         return {
             'requests': collection([request_ref(r, exact_via=True) for r in open_requests]),
             'active_goals': collection([goal_summary(g) for g in active_goals]),
-            'resources': {
-                **self.goal_store.total_active_usage(),
-                'backend': self.cluster_backend.summary(),
-            },
+            'resources': self.goal_store.total_active_usage(),
             'awaiting_acceptance': collection(reviews),
             'pending_coordination': collection(pending_coordination),
             'counts': {
@@ -270,15 +262,6 @@ class AncorCore:
     @staticmethod
     def _compact_active_goal(goal: dict) -> dict:
         obj_preview, obj_truncated = preview(goal.get('objective') or '', 240)
-        handles = [
-            {
-                'handle_id': h.get('handle_id'),
-                'status': h.get('status', 'running'),
-                **({'usage': h['usage']} if h.get('usage') else {}),
-            }
-            for h in (goal.get('external_job_ids') or [])
-            if h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-        ]
         item: dict[str, Any] = {
             'goal_id': goal['goal_id'],
             'parent_goal_id': goal['parent_goal_id'],
@@ -287,7 +270,7 @@ class AncorCore:
             'paused_by_ancestor': goal.get('paused_by_ancestor'),
             'objective_preview': obj_preview,
             'budget_limits': (goal.get('budget') or {}).get('limits') or {},
-            'active_handles': handles,
+            'resource_usage': goal.get('resource_usage') or {},
             'needs_wake': goal.get('needs_wake'),
             'pid': goal.get('pid'),
             'updated_at': goal.get('updated_at'),
@@ -487,6 +470,13 @@ class AncorCore:
                 pass
         return ''
 
+    def _proposal_web_url(self, change: dict) -> str | None:
+        base = (self.config.web.public_url or '').strip().rstrip('/')
+        if not base:
+            return None
+        req_id = str(change.get('request_id') or '').strip()
+        return f'{base}/?request={req_id}' if req_id else base
+
     def _with_confirmation(
         self,
         change: dict,
@@ -500,9 +490,18 @@ class AncorCore:
             raise ValueError('change has no frozen confirmation presentation')
         if write:
             confirmation = write_proposal_file(
-                change, presentation, out_dir=out_dir, title=title)
+                change,
+                presentation,
+                out_dir=out_dir,
+                title=title,
+                web_url=self._proposal_web_url(change),
+            )
         else:
-            confirmation = {'reference': change['id'][:12], 'title': title}
+            confirmation = {
+                'reference': change['id'][:12],
+                'title': title,
+                'summary': build_proposal_summary(change, title=title),
+            }
         return {**change, 'confirmation': confirmation}
 
     def proposal_view(self, change: dict) -> dict:
@@ -537,7 +536,12 @@ class AncorCore:
         if presentation is None:
             raise ValueError('change has no frozen confirmation presentation')
         return write_proposal_file(
-            change, presentation, out_dir=out_dir, title=self._change_title(change))
+            change,
+            presentation,
+            out_dir=out_dir,
+            title=self._change_title(change),
+            web_url=self._proposal_web_url(change),
+        )
 
     def change_commit(
         self,
@@ -948,6 +952,7 @@ class AncorCore:
         reason: str = '',
         handoff: dict | None = None,
         checklist: list[dict] | None = None,
+        usage: dict | None = None,
     ) -> dict:
         return self.goal_store.wait_goal(
             goal_id,
@@ -957,6 +962,7 @@ class AncorCore:
             reason=reason,
             handoff=handoff,
             checklist=checklist,
+            usage=usage,
         )
 
     def goal_handoff(
@@ -965,11 +971,13 @@ class AncorCore:
         *,
         handoff: dict,
         checklist: list[dict] | None = None,
+        usage: dict | None = None,
     ) -> dict:
         return self.goal_store.handoff_goal(
             goal_id,
             handoff=handoff,
             checklist=checklist,
+            usage=usage,
             max_shifts_per_goal=self.config.max_shifts_per_goal,
         )
 
@@ -1002,50 +1010,8 @@ class AncorCore:
                 }
             raise
 
-    def resource_acquire(
-        self,
-        goal_id: str,
-        *,
-        usage: dict | None = None,
-        tags: dict | None = None,
-        handle_id: str | None = None,
-        command: str | None = None,
-        metadata: dict | None = None,
-    ) -> dict:
-        guard = QuotaGuard(self.goal_store, self.cluster_backend)
-        return guard.acquire(
-            usage=usage,
-            tags=tags,
-            handle_id=handle_id,
-            command=command,
-            goal_id=goal_id,
-            metadata=metadata,
-        )
-
-    def resource_release(
-        self,
-        goal_id: str,
-        *,
-        handle_id: str | None = None,
-        status: str = 'released',
-        detail: str | None = None,
-    ) -> dict:
-        res = self.goal_store.release_resource_usage(
-            goal_id, handle_id=handle_id, status=status, detail=detail)
-        if hasattr(self.cluster_backend, 'set_status'):
-            backend_status = 'cancelled' if status == 'released' else status
-            for hid in res.get('released', []):
-                try:
-                    self.cluster_backend.set_status(hid, backend_status, detail=detail)
-                except KeyError:
-                    pass
-        return res
-
     def cluster_status(self) -> dict:
-        return {
-            **self.goal_store.total_active_usage(),
-            'backend': self.cluster_backend.summary(),
-        }
+        return self.goal_store.total_active_usage()
 
     # --- Delivery & Judge ---
 
@@ -1273,6 +1239,7 @@ class AncorCore:
         summary: str | None = None,
         verified_at: str | None = None,
         owner: str | None = None,
+        supersedes: list[str] | None = None,
     ) -> dict:
         return self.memory.write(
             path,
@@ -1283,6 +1250,22 @@ class AncorCore:
             summary=summary,
             verified_at=verified_at,
             owner=owner,
+            supersedes=supersedes,
+        )
+
+    def memory_archive(
+        self,
+        paths: str | list[str],
+        *,
+        role: str = 'human',
+        reason: str | None = None,
+        superseded_by: str | None = None,
+    ) -> dict:
+        return self.memory.archive(
+            paths,
+            role=role,
+            reason=reason,
+            superseded_by=superseded_by,
         )
 
     def memory_prompt_context(self, *, role: str = 'goal', hostname: str | None = None) -> str:

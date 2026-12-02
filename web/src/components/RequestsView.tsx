@@ -16,6 +16,18 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { Artifacts } from './Artifacts';
 import { useDraft, useDraftField } from '../useDraft';
 import { DraftStatus } from './DraftStatus';
+import {
+  createGroup,
+  deleteGroup,
+  loadRequestOrganization,
+  moveRequest,
+  organizeRequests,
+  renameGroup,
+  reorderGroups,
+  saveRequestOrganization,
+  toggleGroupCollapsed,
+  type RequestOrganizationState,
+} from './requestOrganization';
 
 const FIELD_ORDER: Array<{ key: FieldKey; label: string }> = [
   { key: 'outcome', label: '目标' },
@@ -335,6 +347,17 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function formatResourceBadges(usage?: Record<string, number>): Array<{ key: string; label: string }> {
+  if (!usage) return [];
+  return Object.entries(usage)
+    .filter(([, v]) => typeof v === 'number' && v > 0)
+    .sort(([a], [b]) => (a === 'gpu' ? -1 : b === 'gpu' ? 1 : a.localeCompare(b)))
+    .map(([k, v]) => {
+      const num = Number.isInteger(v) ? String(v) : Number(v.toFixed(2)).toString();
+      return { key: k, label: `${k.toUpperCase()} ×${num}` };
+    });
+}
+
 export function RequestsView({
   uiMode,
   isMobile,
@@ -358,7 +381,7 @@ export function RequestsView({
   onToast,
 }: Props) {
   const isAdv = uiMode === 'advanced';
-  const [filter, setFilter] = useState<'open' | 'attention' | 'all'>(() =>
+  const [filter, setFilter] = useState<'open' | 'attention' | 'paused' | 'all'>(() =>
     requests.some(
       (r) => !['accepted', 'cancelled', 'invalidated', 'paused'].includes(r.status)
     )
@@ -366,6 +389,17 @@ export function RequestsView({
       : 'all'
   );
   const [query, setQuery] = useState('');
+  const [orgState, setOrgState] = useState<RequestOrganizationState>(() => loadRequestOrganization());
+  const [addingGroup, setAddingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [renameGroupName, setRenameGroupName] = useState('');
+  const [dragItem, setDragItem] = useState<{ type: 'request' | 'group'; id: string } | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    type: 'request' | 'group' | 'ungrouped';
+    id: string | null;
+    pos?: 'before' | 'after';
+  } | null>(null);
   const [subTab, setSubTab] = useState<'spec' | 'artifacts' | 'progress' | 'goals' | 'judge' | 'audit'>('spec');
   const [viewingGen, setViewingGen] = useState<number | null>(null);
   const [viewingDeliveryId, setViewingDeliveryId] = useState<string | null>(null);
@@ -436,19 +470,72 @@ export function RequestsView({
     return specVersions.find((v) => v.generation === viewingGen) || null;
   }, [req, viewingGen, specVersions]);
 
+  const pausedCount = useMemo(() => requests.filter((r) => r.status === 'paused').length, [requests]);
+
+  const totalResourceSummary = useMemo(() => {
+    const totals: Record<string, number> = {};
+    let reqCount = 0;
+    for (const r of requests) {
+      const entries = Object.entries(r.resource_usage || {}).filter(([, v]) => typeof v === 'number' && v > 0);
+      if (entries.length) {
+        reqCount += 1;
+        for (const [k, v] of entries) {
+          totals[k] = (totals[k] || 0) + v;
+        }
+      }
+    }
+    return { badges: formatResourceBadges(totals), reqCount };
+  }, [requests]);
+
   const filteredRequests = useMemo(() => {
     const q = query.trim().toLowerCase();
     return requests.filter((r) => {
       const isTerm = r.status === 'accepted' || r.status === 'cancelled' || r.status === 'invalidated';
       const isPaused = r.status === 'paused';
       const needsAttn = !isTerm && !isPaused && (r.open_questions_count > 0 || r.status === 'awaiting_acceptance');
-      // Paused requests only appear under "全部"; "进行中/待处理" show live work.
       if (filter === 'open' && (isTerm || isPaused)) return false;
       if (filter === 'attention' && !needsAttn) return false;
+      if (filter === 'paused' && !isPaused) return false;
       if (q && !`${r.title} ${isAdv ? r.id : ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
   }, [requests, filter, query, isAdv]);
+
+  const organized = useMemo(() => organizeRequests(filteredRequests, orgState), [filteredRequests, orgState]);
+  const orgHydratedRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getRequestOrganization()
+      .then((remote) => {
+        if (cancelled) return;
+        orgHydratedRef.current = true;
+        const hasRemote =
+          remote.groups.length > 0 || remote.ungroupedOrder.length > 0 || remote.ungroupedCollapsed;
+        if (hasRemote) {
+          setOrgState(remote);
+          saveRequestOrganization(remote);
+        } else {
+          const local = loadRequestOrganization();
+          if (local.groups.length > 0 || local.ungroupedOrder.length > 0 || local.ungroupedCollapsed) {
+            api.saveRequestOrganization(local).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {
+        orgHydratedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    saveRequestOrganization(orgState);
+    if (!orgHydratedRef.current) return;
+    api.saveRequestOrganization(orgState).catch(() => {});
+  }, [orgState]);
 
   // Clear selection when filter/search hides the currently selected request
   const prevFilterRef = useRef({ filter, query });
@@ -644,12 +731,56 @@ export function RequestsView({
       {showRoster && (
         <aside className="roster-col">
           <div style={{ padding: 14, borderBottom: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
               <span style={{ fontWeight: 700, fontSize: 15 }}>需求</span>
-              <button type="button" className="btn btn-sm btn-human" onClick={onNewRequest}>
-                {Icons.plus} 新建
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="新建自定义分组"
+                  onClick={() => {
+                    setAddingGroup((v) => !v);
+                    setNewGroupName('');
+                  }}
+                >
+                  + 分组
+                </button>
+                <button type="button" className="btn btn-sm btn-human" onClick={onNewRequest}>
+                  {Icons.plus} 新建
+                </button>
+              </div>
             </div>
+            {addingGroup && (
+              <form
+                style={{ display: 'flex', gap: 6 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (newGroupName.trim()) {
+                    setOrgState((prev) => createGroup(prev, newGroupName));
+                  }
+                  setAddingGroup(false);
+                  setNewGroupName('');
+                }}
+              >
+                <input
+                  className="input"
+                  style={{ flex: 1, padding: '5px 8px', fontSize: 12.5 }}
+                  placeholder="输入分组名称…"
+                  autoFocus
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setAddingGroup(false);
+                      setNewGroupName('');
+                    }
+                  }}
+                />
+                <button type="submit" className="btn btn-sm btn-human">
+                  确定
+                </button>
+              </form>
+            )}
             <input
               className="input"
               style={{ padding: '7px 10px', fontSize: 12.5 }}
@@ -661,6 +792,7 @@ export function RequestsView({
               {([
                 ['open', '进行中'],
                 ['attention', '待处理'],
+                ['paused', pausedCount > 0 ? `已暂停 (${pausedCount})` : '已暂停'],
                 ['all', '全部'],
               ] as const).map(([k, lbl]) => (
                 <button key={k} type="button" className={filter === k ? 'active' : ''} onClick={() => setFilter(k)}>
@@ -668,6 +800,33 @@ export function RequestsView({
                 </button>
               ))}
             </div>
+            {totalResourceSummary.badges.length > 0 && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  padding: '6px 9px',
+                  borderRadius: 9,
+                  background: 'var(--bg-elevated)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: 11.5,
+                }}
+              >
+                <span style={{ color: 'var(--fg-muted)', fontWeight: 600 }}>
+                  集群占用（{totalResourceSummary.reqCount} 个需求）
+                </span>
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {totalResourceSummary.badges.map((b) => (
+                    <span key={b.key} className="badge badge-ai mono" style={{ fontSize: 11, padding: '1px 6px' }}>
+                      {b.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div
@@ -679,47 +838,279 @@ export function RequestsView({
               }
             }}
           >
-            {filteredRequests.map((item) => {
-              const badge = resolveRequestBadge(item.status, item.open_questions_count, item.running_goals_count);
-              const ist = badge.primary;
-              const active = item.id === selectedReqId && (!isMobile || mobileDetailOpen);
-              return (
-                <div
-                  key={item.id}
-                  onClick={() => handleSelect(item.id)}
-                  style={{
-                    borderRadius: 11,
-                    padding: 12,
-                    cursor: 'pointer',
-                    background: active ? 'var(--bg-selected)' : 'transparent',
-                    border: `1px solid ${active ? 'var(--ai-border)' : 'transparent'}`,
-                    transition: 'all 140ms ease',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4, flexWrap: 'wrap' }}>
-                    <span className={`badge ${ist.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
-                      {ist.label}
-                    </span>
-                    {badge.showPendingTag && (
-                      <span className="badge badge-warn" style={{ fontSize: 11, padding: '1px 7px' }}>
-                        待确认
+            {(() => {
+              const visibleUngroupedIds = organized.ungrouped.map((r) => r.id);
+              const renderRequestCard = (item: RequestSummary, groupId: string | null) => {
+                const badge = resolveRequestBadge(item.status, item.open_questions_count, item.running_goals_count);
+                const ist = badge.primary;
+                const active = item.id === selectedReqId && (!isMobile || mobileDetailOpen);
+                const isDragging = dragItem?.type === 'request' && dragItem.id === item.id;
+                const isDropBefore = dropTarget?.type === 'request' && dropTarget.id === item.id && dropTarget.pos === 'before';
+                const isDropAfter = dropTarget?.type === 'request' && dropTarget.id === item.id && dropTarget.pos === 'after';
+
+                return (
+                  <div
+                    key={item.id}
+                    draggable
+                    onDragStart={(e) => {
+                      e.stopPropagation();
+                      setDragItem({ type: 'request', id: item.id });
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', item.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!dragItem || dragItem.type !== 'request' || dragItem.id === item.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos = e.clientY - rect.top > rect.height / 2 ? 'after' : 'before';
+                      setDropTarget({ type: 'request', id: item.id, pos });
+                    }}
+                    onDrop={(e) => {
+                      if (!dragItem || dragItem.type !== 'request' || dragItem.id === item.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const placeAfter = dropTarget?.type === 'request' && dropTarget.id === item.id && dropTarget.pos === 'after';
+                      setOrgState((prev) =>
+                        moveRequest(prev, dragItem.id, groupId, item.id, placeAfter, visibleUngroupedIds),
+                      );
+                      setDragItem(null);
+                      setDropTarget(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragItem(null);
+                      setDropTarget(null);
+                    }}
+                    onClick={() => handleSelect(item.id)}
+                    style={{
+                      borderRadius: 11,
+                      padding: 12,
+                      cursor: 'grab',
+                      opacity: isDragging ? 0.45 : 1,
+                      background: active ? 'var(--bg-selected)' : 'transparent',
+                      border: `1px solid ${active ? 'var(--ai-border)' : 'transparent'}`,
+                      borderTop: isDropBefore ? '2px solid var(--ai-border)' : undefined,
+                      borderBottom: isDropAfter ? '2px solid var(--ai-border)' : undefined,
+                      transition: 'background 140ms ease, opacity 140ms ease',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4, flexWrap: 'wrap' }}>
+                      <span className={`badge ${ist.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
+                        {ist.label}
                       </span>
-                    )}
-                    {activeChatContext?.requestId === item.id && (
-                      <span className="badge badge-ai" style={{ fontSize: 10.5, padding: '1px 6px' }}>
-                        对话中
-                      </span>
-                    )}
-                    {isAdv && (
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
-                        {item.id.slice(0, 8)} · g{item.generation}
-                      </span>
-                    )}
+                      {badge.showPendingTag && (
+                        <span className="badge badge-warn" style={{ fontSize: 11, padding: '1px 7px' }}>
+                          待确认
+                        </span>
+                      )}
+                      {activeChatContext?.requestId === item.id && (
+                        <span className="badge badge-ai" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                          对话中
+                        </span>
+                      )}
+                      {formatResourceBadges(item.resource_usage).map((rb) => (
+                        <span
+                          key={rb.key}
+                          className="badge mono"
+                          style={{
+                            fontSize: 10.5,
+                            padding: '1px 6px',
+                            background: 'var(--ai-soft, rgba(65,194,203,0.16))',
+                            color: 'var(--ai-fg, var(--fg-primary))',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {rb.label}
+                        </span>
+                      ))}
+                      {isAdv && (
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
+                          {item.id.slice(0, 8)} · g{item.generation}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.4, overflowWrap: 'anywhere' }}>{item.title}</div>
                   </div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.4, overflowWrap: 'anywhere' }}>{item.title}</div>
-                </div>
+                );
+              };
+
+              return (
+                <>
+                  {organized.grouped.map(({ group, items }) => {
+                    const isGroupDrop = dropTarget?.type === 'group' && dropTarget.id === group.id;
+                    return (
+                      <div key={group.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div
+                          draggable
+                          onDragStart={(e) => {
+                            e.stopPropagation();
+                            setDragItem({ type: 'group', id: group.id });
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', group.id);
+                          }}
+                          onDragOver={(e) => {
+                            if (!dragItem) return;
+                            if (dragItem.type === 'group' && dragItem.id === group.id) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDropTarget({ type: 'group', id: group.id });
+                          }}
+                          onDrop={(e) => {
+                            if (!dragItem) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (dragItem.type === 'request') {
+                              setOrgState((prev) => moveRequest(prev, dragItem.id, group.id, undefined, false, visibleUngroupedIds));
+                            } else if (dragItem.type === 'group' && dragItem.id !== group.id) {
+                              setOrgState((prev) => reorderGroups(prev, dragItem.id, group.id));
+                            }
+                            setDragItem(null);
+                            setDropTarget(null);
+                          }}
+                          onDragEnd={() => {
+                            setDragItem(null);
+                            setDropTarget(null);
+                          }}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                            padding: '5px 8px',
+                            borderRadius: 8,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: 'var(--fg-secondary)',
+                            background: isGroupDrop ? 'var(--bg-selected)' : 'var(--bg-subtle, rgba(128,128,128,0.06))',
+                            border: `1px solid ${isGroupDrop ? 'var(--ai-border)' : 'transparent'}`,
+                            cursor: 'pointer',
+                            userSelect: 'none',
+                          }}
+                          onClick={() => setOrgState((prev) => toggleGroupCollapsed(prev, group.id))}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                            <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>{group.collapsed ? '▸' : '▾'}</span>
+                            {renamingGroupId === group.id ? (
+                              <input
+                                className="input"
+                                style={{ padding: '1px 6px', fontSize: 12, flex: 1 }}
+                                autoFocus
+                                value={renameGroupName}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameGroupName(e.target.value)}
+                                onBlur={() => {
+                                  if (renameGroupName.trim()) {
+                                    setOrgState((prev) => renameGroup(prev, group.id, renameGroupName));
+                                  }
+                                  setRenamingGroupId(null);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    if (renameGroupName.trim()) {
+                                      setOrgState((prev) => renameGroup(prev, group.id, renameGroupName));
+                                    }
+                                    setRenamingGroupId(null);
+                                  } else if (e.key === 'Escape') {
+                                    setRenamingGroupId(null);
+                                  }
+                                }}
+                              />
+                            ) : (
+                              <span
+                                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenamingGroupId(group.id);
+                                  setRenameGroupName(group.name);
+                                }}
+                                title="双击重命名分组"
+                              >
+                                {group.name}
+                              </span>
+                            )}
+                            <span style={{ fontSize: 11, color: 'var(--fg-muted)', fontWeight: 400 }}>({items.length})</span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              title="重命名分组"
+                              style={{ background: 'none', border: 'none', color: 'var(--fg-muted)', cursor: 'pointer', padding: '0 3px', fontSize: 11 }}
+                              onClick={() => {
+                                setRenamingGroupId(group.id);
+                                setRenameGroupName(group.name);
+                              }}
+                            >
+                              ✎
+                            </button>
+                            <button
+                              type="button"
+                              title="删除分组（需求将移回未分组）"
+                              style={{ background: 'none', border: 'none', color: 'var(--fg-muted)', cursor: 'pointer', padding: '0 3px', fontSize: 13, lineHeight: 1 }}
+                              onClick={() => setOrgState((prev) => deleteGroup(prev, group.id))}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                        {!group.collapsed && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingLeft: 4 }}>
+                            {items.map((item) => renderRequestCard(item, group.id))}
+                            {items.length === 0 && (
+                              <div style={{ fontSize: 11.5, color: 'var(--fg-muted)', padding: '6px 10px' }}>
+                                拖拽需求到此处
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {organized.grouped.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div
+                        onDragOver={(e) => {
+                          if (!dragItem || dragItem.type !== 'request') return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDropTarget({ type: 'ungrouped', id: null });
+                        }}
+                        onDrop={(e) => {
+                          if (!dragItem || dragItem.type !== 'request') return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setOrgState((prev) => moveRequest(prev, dragItem.id, null, undefined, false, visibleUngroupedIds));
+                          setDragItem(null);
+                          setDropTarget(null);
+                        }}
+                        onClick={() => setOrgState((prev) => toggleGroupCollapsed(prev, null))}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '5px 8px',
+                          borderRadius: 8,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: 'var(--fg-muted)',
+                          background: dropTarget?.type === 'ungrouped' ? 'var(--bg-selected)' : 'transparent',
+                          border: `1px solid ${dropTarget?.type === 'ungrouped' ? 'var(--ai-border)' : 'transparent'}`,
+                          cursor: 'pointer',
+                          userSelect: 'none',
+                        }}
+                      >
+                        <span style={{ fontSize: 10 }}>{orgState.ungroupedCollapsed ? '▸' : '▾'}</span>
+                        <span>未分组</span>
+                        <span style={{ fontSize: 11, fontWeight: 400 }}>({organized.ungrouped.length})</span>
+                      </div>
+                      {!orgState.ungroupedCollapsed && organized.ungrouped.map((item) => renderRequestCard(item, null))}
+                    </div>
+                  ) : (
+                    organized.ungrouped.map((item) => renderRequestCard(item, null))
+                  )}
+                </>
               );
-            })}
+            })()}
             {filteredRequests.length === 0 && (
               <div style={{ textAlign: 'center', padding: '32px 12px', color: 'var(--fg-muted)', fontSize: 13 }}>
                 {filter === 'open' && requests.some((r) => r.status === 'paused')
@@ -764,6 +1155,19 @@ export function RequestsView({
                       {req.target_status && (
                         <span className="badge badge-warn">切换中 → {STATUS_META[req.target_status]?.label || req.target_status}</span>
                       )}
+                      {formatResourceBadges(detail.resource_usage).map((rb) => (
+                        <span
+                          key={rb.key}
+                          className="badge mono"
+                          style={{
+                            background: 'var(--ai-soft, rgba(65,194,203,0.16))',
+                            color: 'var(--ai-fg, var(--fg-primary))',
+                            fontWeight: 700,
+                          }}
+                        >
+                          占用 {rb.label}
+                        </span>
+                      ))}
                       {isAdv && (
                         <span className="chip mono" style={{ fontSize: 11.5 }}>
                           {req.id.slice(0, 8)} · gen {req.generation}

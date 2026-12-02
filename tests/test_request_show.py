@@ -13,7 +13,6 @@ def _make_core(tmp_path) -> AncorCore:
     cfg = AncorConfig(
         config_path=None,
         store_path=tmp_path / 'requests.db',
-        cluster_state_path=tmp_path / 'cluster.json',
         memory_dir=tmp_path / 'memory',
     )
     return AncorCore(cfg)

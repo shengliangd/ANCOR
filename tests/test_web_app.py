@@ -558,3 +558,27 @@ def test_inbox_hides_questions_and_notifications_from_paused_requests(tmp_path):
     assert [q['id'] for q in after['questions']] == ['q-active']
     assert [n['id'] for n in after['notifications']] == ['n-active']
     assert after['total'] == 2
+
+
+def test_request_organization_persists_server_side(tmp_path):
+    cfg = load_config(_write_test_config(tmp_path))
+    client = TestClient(create_serve_app(cfg))
+
+    initial = client.get('/api/web/requests/organization')
+    assert initial.status_code == 200
+    assert initial.json() == {'groups': [], 'ungroupedOrder': [], 'ungroupedCollapsed': False}
+
+    payload = {
+        'groups': [{'id': 'grp-1', 'name': '高优先级', 'collapsed': False, 'requestIds': ['req-1', 'req-2']}],
+        'ungroupedOrder': ['req-3'],
+        'ungroupedCollapsed': True,
+    }
+    saved = client.put('/api/web/requests/organization', json=payload)
+    assert saved.status_code == 200
+    assert saved.json() == payload
+
+    # A fresh TestClient (simulating another device/session) reads the same state
+    client2 = TestClient(create_serve_app(cfg))
+    loaded = client2.get('/api/web/requests/organization')
+    assert loaded.status_code == 200
+    assert loaded.json() == payload

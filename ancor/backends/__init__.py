@@ -8,11 +8,13 @@ from .base import (
     ensure_readonly_workspace,
     resolve_goal_workspace,
 )
+from .agy import AgyBackend
 from .codex import CodexBackend
 from .dsh import DshBackend
 from .registry import BackendRegistry, BackendRouter, ResolvedRoute
 
 __all__ = [
+    'AgyBackend',
     'BackendCapabilities',
     'ChatStreamEvent',
     'BackendRegistry',

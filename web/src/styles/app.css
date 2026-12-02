@@ -205,7 +205,7 @@
 }
 .ai-drawer {
   width: 420px;
-  max-width: 78vw;
+  max-width: 90vw;
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
   display: flex;
@@ -997,19 +997,31 @@
   flex: 1;
   padding: 16px;
   background: var(--bg-canvas);
+  min-width: 0;
+  overflow-x: hidden;
 }
 .chat-timeline-inner {
   margin: 0 auto;
+  width: 100%;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+}
+.chat-timeline .ant-bubble,
+.chat-timeline .ant-bubble-body,
+.chat-timeline .ant-bubble-content-wrapper,
+.chat-timeline .ant-bubble-content {
+  min-width: 0;
+  max-width: 100%;
 }
 .chat-assistant-group {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 .chat-proposals-stack {
   display: flex;
@@ -1028,6 +1040,8 @@
   color: var(--fg-primary) !important;
   max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
 }
 .chat-bubble-footer {
   display: flex;
@@ -1086,6 +1100,8 @@
   color: var(--fg-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 .md-body > *:first-child { margin-top: 0; }
 .md-body > *:last-child { margin-bottom: 0; }
@@ -1135,6 +1151,7 @@
 .md-body table {
   border-collapse: collapse;
   width: 100%;
+  max-width: 100%;
   margin: 0.65em 0;
   font-size: 13px;
   display: block;

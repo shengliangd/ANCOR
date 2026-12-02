@@ -46,7 +46,7 @@ from .views import (
     notification_summary,
     request_ref,
 )
-from .watcher import FileClusterBackend, GoalReconciler, GoalRunner, GoalWatcher, SessionRotationPolicy
+from .watcher import GoalReconciler, GoalRunner, GoalWatcher, SessionRotationPolicy
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +71,6 @@ class AncorDaemon:
         config: AncorConfig | None = None,
         *,
         store: Store | None = None,
-        cluster_backend=None,
         registry: BackendRegistry | None = None,
         clock=time.time,
         process_killer=default_process_killer,
@@ -80,7 +79,6 @@ class AncorDaemon:
         self.clock = clock
         self.process_killer = process_killer
         self.store = store or Store(self.config.store_path)
-        self.cluster = cluster_backend or FileClusterBackend(self.config.cluster_state_path, clock=clock)
         self.registry = registry or BackendRegistry.from_config(self.config)
         self.router = BackendRouter(self.config, self.registry)
         self.goals = GoalStore(
@@ -89,8 +87,8 @@ class AncorDaemon:
             global_limits=self.config.global_limits or None,
             category_router=self.router,
         )
-        self.watcher = GoalWatcher(self.goals, self.cluster, clock=clock)
-        self.reconciler = GoalReconciler(self.goals, self.cluster, clock=clock)
+        self.watcher = GoalWatcher(self.goals, clock=clock)
+        self.reconciler = GoalReconciler(self.goals, clock=clock)
         self.memory = MemoryStore(
             self.config.effective_memory_dir(),
             stale_days=self.config.memory_stale_days,
@@ -292,10 +290,10 @@ class AncorDaemon:
             if request.get('target_status'):
                 self.last_transitions.append(advance_request(
                     self.store, self.goals, request['id'], process_killer=self.process_killer,
-                    job_canceller=self._cancel_job, execution_pending=self._execution_pending,
+                    execution_pending=self._execution_pending,
                 ))
         self.goals.settle_stops(process_killer=self.process_killer,
-                                job_canceller=self._cancel_job, execution_pending=self._execution_pending)
+                                execution_pending=self._execution_pending)
         self.last_watch = self.watcher.poll()
         snapshot = self.store.snapshot()
         self.close_stale_notifications(snapshot)
@@ -305,9 +303,6 @@ class AncorDaemon:
         self.last_stalled = self._reconcile_stalled_requests(snapshot)
         self.last_scan_at = float(self.clock())
         self._write_status()
-
-    def _cancel_job(self, handle):
-        return self.cluster.cancel_handle(handle['handle_id'], handle.get('tags'))
 
     def _execution_pending(self, goal_id: str) -> bool:
         task = self.runner.tasks.get(goal_id)
@@ -479,10 +474,7 @@ class AncorDaemon:
         return {
             'requests': collection([request_ref(r) for r in requests]),
             'active_goals': collection([goal_summary(g) for g in active_goals]),
-            'resources': {
-                **self.goals.total_active_usage(),
-                'backend': self.cluster.summary(),
-            },
+            'resources': self.goals.total_active_usage(),
             'pending_coordination': collection(self.store.pending_coordination()),
             'model_categories': sorted(self.router.alias_names()),
             'questions': collection([

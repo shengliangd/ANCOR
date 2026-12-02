@@ -70,7 +70,7 @@ def list_harnesses(
     ok, detail = default_be.check_managed_available()
     options.append(HarnessOption(
         id='config-default',
-        label=f'{default_backend_name}（配置默认）',
+        label=default_backend_name,
         backend=default_backend_name,
         adapter=config.backends[default_backend_name].adapter,
         args=default_args,

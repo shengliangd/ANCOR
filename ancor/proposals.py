@@ -1,8 +1,9 @@
 """Materialize frozen change proposals as read-only confirmation files.
 
-The database change row is authoritative.  A proposal file is only a stable,
-human-readable rendering of the frozen confirmation text so an agent can show
-it through its own file viewer instead of repeating the content in chat.
+The database change row is authoritative.  A proposal file is a stable,
+human-readable Markdown rendering of the frozen confirmation text so an agent
+can hand the user a clickable link and one-line summary instead of repeating
+the proposal body in chat.
 """
 from __future__ import annotations
 
@@ -16,6 +17,24 @@ from typing import Any
 PROPOSAL_DIR_ENV = 'ANCOR_PROPOSAL_DIR'
 DEFAULT_PROPOSAL_DIR = Path('.ancor') / 'proposals'
 
+_OP_LABELS: dict[str, str] = {
+    'create': '新建需求',
+    'add': '新增条目',
+    'replace': '修改条目',
+    'delete': '删除条目',
+    'retitle': '修改标题',
+    'reply': '回复问题',
+    'resolve_question': '关闭问题',
+    'pause': '暂停需求',
+    'resume': '恢复需求',
+    'cancel': '取消需求',
+    'accept': '验收通过',
+    'request_changes': '退回修改',
+    'grant': '授予权限',
+    'revoke': '撤销权限',
+    'signal': '发送信号',
+}
+
 
 def proposal_dir(out_dir: str | Path | None = None) -> Path:
     if out_dir is not None:
@@ -23,7 +42,7 @@ def proposal_dir(out_dir: str | Path | None = None) -> Path:
     configured = os.environ.get(PROPOSAL_DIR_ENV)
     if configured:
         return Path(configured).expanduser().resolve()
-    return (Path.cwd() / DEFAULT_PROPOSAL_DIR).resolve()
+    return (Path.home() / DEFAULT_PROPOSAL_DIR).resolve()
 
 
 def presentation_text(presentation: dict[str, Any] | None) -> str:
@@ -48,6 +67,27 @@ def _clean_title(line: str) -> str:
     return line.strip().strip('*#').strip()
 
 
+def _md_cell(value: str) -> str:
+    return value.replace('|', '\\|').replace('\n', ' ').strip()
+
+
+def build_proposal_summary(
+    change: dict[str, Any],
+    *,
+    title: str | None = None,
+) -> str:
+    """Build a concise one-line summary for chat display without exposing the full body."""
+    operations = [op for op in (change.get('operations') or []) if isinstance(op, dict)]
+    kinds = sorted({str(op.get('op')) for op in operations if op.get('op')})
+    labels = [_OP_LABELS.get(k, k) for k in kinds]
+    action = ' / '.join(labels) if labels else '提案变更'
+    req_id = str(change.get('request_id') or '').strip()
+    short_req = f' #{req_id[:8]}' if req_id and 'create' not in kinds else ''
+    shown_title = (title or '').strip()
+    title_part = f'「{shown_title}」' if shown_title else ''
+    return f'{action}{short_req}{title_part}（{len(operations)} 项操作）'
+
+
 def render_proposal_file(
     change: dict[str, Any],
     presentation: dict[str, Any] | None,
@@ -61,32 +101,38 @@ def render_proposal_file(
         raise ValueError('change has no frozen confirmation presentation')
     digest = 'sha256:' + hashlib.sha256(text.encode('utf-8')).hexdigest()
     shown_title = (title or '').strip() or _clean_title(text.splitlines()[0])
-    operations = change.get('operations') or []
-    kinds = sorted({str(op.get('op')) for op in operations if isinstance(op, dict)})
+    operations = [op for op in (change.get('operations') or []) if isinstance(op, dict)]
+    kinds = sorted({str(op.get('op')) for op in operations if op.get('op')})
+    status = '已提交' if change.get('committed_at') else '待确认'
+    req_id = str(change.get('request_id') or '').strip()
+    req_cell = f'`{req_id[:8]}` (`{req_id}`)' if req_id else '—'
+    ops_text = f'{", ".join(kinds) if kinds else "unknown"}（{len(operations)} 项）'
+
     lines = [
         '# ANCOR 提案确认单',
         '',
-        f'- 确认单: `{reference}`',
-        f'- change: `{change.get("id", "")}`',
-        f'- request: `{change.get("request_id", "")}`',
+        '| 字段 | 内容 |',
+        '| --- | --- |',
+        f'| 确认单 | `{reference}` |',
+        f'| 状态 | {status} |',
+        f'| 需求 | {req_cell} |',
     ]
     if shown_title:
-        lines.append(f'- 标题: {shown_title}')
-    status = '已提交' if change.get('committed_at') else '待确认'
+        lines.append(f'| 标题 | {_md_cell(shown_title)} |')
     lines.extend([
-        f'- 提案人: {change.get("actor", "")}',
-        f'- 创建时间: {_iso(change.get("created_at"))}',
-        f'- 操作: {", ".join(kinds) if kinds else "unknown"}（{len(operations)} 项）',
-        f'- 状态: {status}',
+        f'| 操作 | {_md_cell(ops_text)} |',
+        f'| 提案人 | {_md_cell(str(change.get("actor", "")))} |',
+        f'| 创建时间 | {_iso(change.get("created_at"))} |',
+        f'| Change ID | `{change.get("id", "")}` |',
         '',
-        '---',
+        '## 提案内容',
         '',
         text,
         '',
         '---',
         '',
-        f'内容哈希: `{digest}`',
-        f'确认方式: 回复「确认 {reference}」；入口执行 `ancor core change commit {reference}`。',
+        f'- 内容哈希：`{digest}`',
+        f'- 确认方式：确认 `{reference}` 后由入口执行 `ancor core change commit {reference}`。',
         '',
     ])
     return '\n'.join(lines), digest
@@ -98,10 +144,12 @@ def write_proposal_file(
     *,
     out_dir: str | Path | None = None,
     title: str | None = None,
+    web_url: str | None = None,
 ) -> dict[str, Any]:
     """Write one proposal file and return its display metadata."""
     body, digest = render_proposal_file(change, presentation, title=title)
     reference = str(change.get('id', ''))[:12]
+    summary = build_proposal_summary(change, title=title)
     directory = proposal_dir(out_dir)
     created = not directory.exists()
     directory.mkdir(parents=True, exist_ok=True)
@@ -130,15 +178,20 @@ def write_proposal_file(
         relative = str(path.relative_to(Path.cwd().resolve()))
     except ValueError:
         relative = None
-    return {
+    result: dict[str, Any] = {
         'reference': reference,
         'path': str(path),
+        'file_url': path.as_uri(),
         'relative_path': relative,
         'hash': digest,
         'title': title or '',
-        'display': '用当前 harness 的文件查看/预览接口打开这个路径；不要粘贴正文。',
+        'summary': summary,
+        'display': '向用户展示 summary 与 path 的可点击链接，并请求确认 reference；不要读回、粘贴或转述正文。',
         'fallback': f'cat {path}',
     }
+    if web_url:
+        result['web_url'] = web_url
+    return result
 
 
 def clean_proposal_files(

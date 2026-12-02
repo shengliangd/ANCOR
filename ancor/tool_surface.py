@@ -164,7 +164,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         )
         add(
             'ancor_goal_self',
-            'Inspect your own active /goal contract, generic budget, children, and active resource handles.',
+            'Inspect your own active /goal contract, generic budget, children, and current resource_usage.',
             {}, [],
             methods['goal_self'],
         )
@@ -197,7 +197,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         )
         add(
             'ancor_goal_stop',
-            'Record a cancellation intent and fence a descendant subtree. The daemon terminates local processes and external handles asynchronously.',
+            'Record a cancellation intent and fence a descendant subtree. The daemon terminates local processes asynchronously.',
             {'goal_id': TEXT, 'reason': OPTIONAL_TEXT}, ['goal_id'],
             methods['goal_stop'],
         )
@@ -218,21 +218,27 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         add(
             'ancor_goal_wait',
             'Park this running /goal in waiting_external until wake_after_seconds, wake_at, or watch_path exists (zero LLM cost). '
-            'Use this instead of sleeping inside a session for long-running external jobs.',
+            'Optionally pass usage={...} to overwrite your current external resource count snapshot (e.g. {"gpu": 2} or {}).',
             {
                 'wake_after_seconds': {'type': 'number', 'exclusiveMinimum': 0},
                 'wake_at': {'type': 'number', 'exclusiveMinimum': 0},
                 'watch_path': OPTIONAL_TEXT,
                 'reason': OPTIONAL_TEXT,
                 'handoff': HANDOFF_SCHEMA, 'checklist': CHECKLIST_SCHEMA,
+                'usage': {'type': 'object', 'additionalProperties': {'type': 'number', 'minimum': 0}},
             },
             [],
             methods['goal_wait'],
         )
         add(
             'ancor_goal_handoff',
-            'Persist continuation context and schedule a fresh session. End this turn after calling.',
-            {'handoff': HANDOFF_SCHEMA, 'checklist': CHECKLIST_SCHEMA}, ['handoff'],
+            'Persist continuation context (and optional current resource usage snapshot) and schedule a fresh session. End this turn after calling.',
+            {
+                'handoff': HANDOFF_SCHEMA,
+                'checklist': CHECKLIST_SCHEMA,
+                'usage': {'type': 'object', 'additionalProperties': {'type': 'number', 'minimum': 0}},
+            },
+            ['handoff'],
             methods['goal_handoff'],
         )
         add(
@@ -245,31 +251,6 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
             },
             ['goal_id', 'budget'],
             methods['goal_update_budget'],
-        )
-        add(
-            'ancor_resource_acquire',
-            'Acquire tracked external resources/jobs through the generic GOAL_ID QuotaGuard (checks limits & allowed).',
-            {
-                'usage': {'type': 'object', 'additionalProperties': {'type': 'number', 'minimum': 0}},
-                'tags': {'type': 'object', 'additionalProperties': TEXT},
-                'handle_id': OPTIONAL_TEXT,
-                'command': OPTIONAL_TEXT,
-                'metadata': {'type': 'object'},
-            },
-            [],
-            methods['resource_acquire'],
-        )
-        add(
-            'ancor_resource_release',
-            'Release one (or all, when handle_id is omitted) tracked external resource handles owned by this /goal (goal_id optional for goal role, required for root).',
-            {
-                'goal_id': OPTIONAL_TEXT,
-                'handle_id': OPTIONAL_TEXT,
-                'status': {'type': 'string', 'enum': ['released', 'succeeded', 'failed', 'cancelled']},
-                'detail': OPTIONAL_TEXT,
-            },
-            [],
-            methods['resource_release'],
         )
         return definitions, handlers
 
@@ -341,7 +322,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         methods['goal_list'],
     )
     add(
-        'ancor_goal_get', 'Read one /goal node, its subtree, active handles, handoff, and latest GoalResult (read-only).',
+        'ancor_goal_get', 'Read one /goal node, its subtree, resource_usage, handoff, and latest GoalResult (read-only).',
         {'goal_id': TEXT}, ['goal_id'],
         methods['goal_get'],
     )
@@ -522,7 +503,7 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
     )
     add(
         'ancor_goal_stop',
-        'Persist a cancellation intent and fence the goal subtree; the daemon terminates local PIDs and cancels external handles. Check stop_confirmed for completion.',
+        'Persist a cancellation intent and fence the goal subtree; the daemon terminates local PIDs. Check stop_confirmed for completion.',
         {'goal_id': TEXT, 'reason': OPTIONAL_TEXT}, ['goal_id'],
         methods['goal_stop'],
     )
@@ -532,18 +513,6 @@ def build_surface(*, role: str, methods: dict, change_properties: dict):
         {'goal_id': TEXT, 'budget': GENERIC_BUDGET_SCHEMA, 'reason': OPTIONAL_TEXT},
         ['goal_id', 'budget'],
         methods['goal_update_budget'],
-    )
-    add(
-        'ancor_resource_release',
-        'Release one (or all, when handle_id is omitted) tracked external resource handles on a goal (goal_id required for root, optional for goal role).',
-        {
-            'goal_id': OPTIONAL_TEXT,
-            'handle_id': OPTIONAL_TEXT,
-            'status': {'type': 'string', 'enum': ['released', 'succeeded', 'failed', 'cancelled']},
-            'detail': OPTIONAL_TEXT,
-        },
-        [],
-        methods['resource_release'],
     )
     add(
         'ancor_delivery_submit',

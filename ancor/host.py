@@ -1,5 +1,4 @@
 """Backend-independent scheduling queries shared by the daemon and API."""
-from .goals import ACTIVE_HANDLE_STATUSES
 
 STALLED_COOLDOWN_SECONDS = 900
 
@@ -75,10 +74,7 @@ def goal_summary(goal: dict) -> dict:
         'budget': goal['budget'],
         'category': goal.get('category'),
         'observed_models': goal.get('observed_models') or [],
-        'active_handles': sum(
-            1 for h in goal['external_job_ids']
-            if h.get('status', 'running') in ACTIVE_HANDLE_STATUSES
-        ),
+        'resource_usage': goal.get('resource_usage') or {},
         'needs_wake': goal['needs_wake'],
         'pid': goal['pid'],
     }

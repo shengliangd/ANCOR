@@ -172,15 +172,19 @@ def test_codex_backend_command_mcp_injection_and_readonly_fence():
     assert any(arg.startswith('mcp_servers.ancor.args=') for arg in cmd)
     assert env['ANCOR_ROLE'] == 'judge'
 
-    # Resume mode uses `codex exec resume ... <session_id> <prompt>`
+    # Resume mode uses `codex exec resume ... <session_id> <prompt>` and preserves workspace-write + writable_roots
     rcmd, _, _ = be.build_command(LaunchSpec(
         role='goal',
         goal_id='g1',
         session_id='thread-abc',
         prompt='continue work',
+        cwd=Path('/tmp/cwd'),
+        writable_dirs=[Path('/tmp/cwd'), Path('/tmp/extra')],
         mcp_command=mcp_cmd,
     ))
     assert rcmd[:3] == ['codex', 'exec', 'resume']
+    assert 'sandbox_mode="workspace-write"' in rcmd
+    assert 'sandbox_workspace_write.writable_roots=["/tmp/extra"]' in rcmd
     assert '--dangerously-bypass-approvals-and-sandbox' not in rcmd
     assert '--approve-for-me' not in rcmd
     assert rcmd[-2:] == ['thread-abc', 'continue work']

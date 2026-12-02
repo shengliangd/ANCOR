@@ -165,3 +165,81 @@ def test_memory_mcp_and_cli_integration(tmp_path, capsys):
         'path': 'playbooks/eval.md',
     }))
     assert 'Always verify outputs' in read_res['body']
+
+
+def test_memory_layer1_summary_cap_index_budget_supersedes_and_git(tmp_path, capsys):
+    import subprocess
+    from ancor.memory import MAX_SUMMARY_CHARS
+
+    mem_root = tmp_path / 'memory'
+    mem = MemoryStore(mem_root)
+
+    # 1. Summary length cap & newline normalization
+    long_summary = 'A' * 200 + '\nsecond line'
+    old_rec = mem.write(
+        'episodes/old-limit.md',
+        'Old limit was 10.7K tokens.',
+        role='goal',
+        summary=long_summary,
+    )
+    assert len(old_rec['summary']) <= MAX_SUMMARY_CHARS
+    assert '\n' not in old_rec['summary']
+    assert old_rec['summary'].endswith('…')
+
+    # 2. Large environment file must not starve INDEX.md in build_prompt_context
+    mem.write(
+        'environment/huge-env.md',
+        'ENV_FACT ' * 1200,  # ~10,800 chars > MAX_PINNED_ENV_CHARS
+        role='human',
+        owner='human',
+        scope='global',
+        summary='Large environment inventory',
+    )
+    mem.write(
+        'playbooks/zeta-last.md',
+        'Playbook body.',
+        role='goal',
+        summary='Zeta playbook at bottom of index',
+    )
+    ctx = mem.build_prompt_context(role='goal', max_chars=8000)
+    assert 'playbooks/zeta-last.md' in ctx
+    assert 'episodes/old-limit.md' in ctx
+
+    # 3. Supersedes atomically archives old episode and removes it from INDEX & search
+    merged = mem.write(
+        'episodes/new-limit.md',
+        'Measured step-function ceiling is 32,768 tokens.',
+        role='goal',
+        summary='True ceiling is 32,768 tokens',
+        supersedes=['episodes/old-limit.md'],
+    )
+    assert merged['superseded'] == [{
+        'path': 'episodes/old-limit.md',
+        'archived_to': 'archive/episodes/old-limit.md',
+    }]
+    assert (mem_root / 'archive' / 'episodes' / 'old-limit.md').is_file()
+    assert not (mem_root / 'episodes' / 'old-limit.md').exists()
+    active_paths = {it['path'] for it in mem.list_index(role='goal')}
+    assert 'episodes/old-limit.md' not in active_paths
+    assert 'episodes/new-limit.md' in active_paths
+    assert mem.search('10.7K', role='goal') == []
+
+    # 4. Human-owned files and principles.md cannot be archived by agents
+    with pytest.raises(PermissionError, match='owner=human'):
+        mem.archive('environment/huge-env.md', role='root')
+    mem.write('principles.md', 'Do not fake metrics.', role='human')
+    with pytest.raises(PermissionError):
+        mem.archive('principles.md', role='human')
+
+    # 5. CLI & MCP archive + git commit trail
+    db = str(tmp_path / 'requests.db')
+    rc = cli_main(['--db', db, 'core', 'memory', 'write', 'episodes/temp.md', '--content', 'temp note', '--role', 'goal'])
+    assert rc == 0
+    capsys.readouterr()
+    rc = cli_main(['--db', db, 'core', 'memory', 'archive', 'episodes/temp.md', '--role', 'root', '--reason', 'obsolete'])
+    assert rc == 0
+    arch_out = json.loads(capsys.readouterr().out)
+    assert arch_out['count'] == 1
+
+    log_res = subprocess.run(['git', 'log', '--oneline'], cwd=str(mem_root), capture_output=True, text=True, check=True)
+    assert 'supersedes episodes/old-limit.md' in log_res.stdout

@@ -46,9 +46,14 @@ def test_request_create_is_proposal_only_and_commits_the_frozen_proposal(tmp_pat
     path = Path(confirmation['path'])
     assert path.is_file()
     assert path.stat().st_mode & 0o777 == 0o444
+    assert confirmation['file_url'] == path.as_uri()
+    assert 'Frozen proposal' in confirmation['summary']
+    assert 'web_url' in confirmation
     text = path.read_text(encoding='utf-8')
     assert confirmation['reference'] in text
     assert '确认单' in text
+    assert '| 字段 | 内容 |' in text
+    assert '## 提案内容' in text
     assert 'One frozen outcome' in text
 
     rc, committed = _run_cli(db, proposals, capsys, 'change', 'commit', confirmation['reference'])
@@ -180,3 +185,14 @@ def test_old_proposal_files_can_be_cleaned(tmp_path):
     assert result['removed'] == 1
     assert not old.exists()
     assert new.exists()
+
+
+def test_default_proposal_dir_uses_home_not_cwd(tmp_path, monkeypatch):
+    from ancor.proposals import proposal_dir
+
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+    monkeypatch.setenv('HOME', str(fake_home))
+    monkeypatch.delenv('ANCOR_PROPOSAL_DIR', raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert proposal_dir() == (fake_home / '.ancor' / 'proposals').resolve()

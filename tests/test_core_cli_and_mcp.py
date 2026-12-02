@@ -124,15 +124,27 @@ def test_mcp_server_role_isolation_and_execution(tmp_path):
     spawned = json.loads(spawn_raw)
     gid = spawned['goal_id']
 
-    # Goal role sees only goal tools, cannot call root-only tools
+    # Goal role sees only goal tools, cannot call root-only tools; legacy handle tools are gone
     goal_defs, goal_handlers = build_role_tools(core, role='goal', goal_id=gid)
     assert 'ancor_goal_self' in goal_defs
     assert 'ancor_event_ack' not in goal_defs
+    assert 'ancor_resource_acquire' not in goal_defs
+    assert 'ancor_resource_release' not in goal_defs
+    assert 'ancor_resource_release' not in root_defs
     forbidden = json.loads(execute_role_tool(goal_defs, goal_handlers, 'ancor_event_ack', {'event_ids': [1]}))
     assert forbidden['code'] == 'forbidden'
 
+    wait_info = json.loads(execute_role_tool(goal_defs, goal_handlers, 'ancor_goal_wait', {
+        'wake_after_seconds': 120,
+        'reason': 'external job',
+        'usage': {'gpu': 2},
+    }))
+    assert wait_info['resource_usage'] == {'gpu': 2.0}
+    assert core.cluster_status()['active_usage'] == {'gpu': 2.0}
+
     self_info = json.loads(execute_role_tool(goal_defs, goal_handlers, 'ancor_goal_self', {}))
     assert self_info['goal']['goal_id'] == gid
+    assert self_info['goal']['resource_usage'] == {'gpu': 2.0}
 
     # Judge role sees only judge tools + read-only memory tools (no memory_write)
     judge_defs, _ = build_role_tools(core, role='judge')
@@ -238,7 +250,7 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     assert chk['installed'] is True and chk['up_to_date'] is True
 
     listing = list_targets(home=fake_home)
-    assert {item['target'] for item in listing} == {'codex', 'hermes'}
+    assert {item['target'] for item in listing} == {'agy', 'codex', 'hermes'}
 
     un = uninstall_target('codex', home=fake_home)
     assert un['removed'] is True
@@ -250,4 +262,4 @@ def test_serve_app_and_installer_and_doctor(tmp_path, capsys):
     rc, doc = _run_cli(['--config', str(config), '--db', str(db), 'doctor'], capsys)
     assert rc == 0
     assert doc['store_exists'] is True
-    assert set(doc['backends']) == {'codex', 'dsh'}
+    assert set(doc['backends']) == {'agy', 'codex', 'dsh'}

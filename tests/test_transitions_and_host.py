@@ -8,7 +8,6 @@ from ancor.host import STALLED_COOLDOWN_SECONDS
 from ancor.store import Store
 from ancor.transitions import advance_request
 from ancor.visualizer import render_html, render_text_tree
-from ancor.watcher import FileClusterBackend
 
 
 def daemon_for(store, *, clock=None):
@@ -37,7 +36,6 @@ def test_request_transitions_cascade_down_goal_tree(tmp_path):
     store = Store(tmp_path / 'requests.db')
     req = _create_req(store)
     goals = GoalStore(store)
-    backend = FileClusterBackend(tmp_path / 'cluster.json')
 
     goals.spawn_goal({
         'goal_id': 'l1', 'request_ref': {'id': req['id'], 'generation': 1},
@@ -45,30 +43,26 @@ def test_request_transitions_cascade_down_goal_tree(tmp_path):
         'scope': {'readable_requests': [req['id']], 'can_ask_human': False},
         'budget': {'limits': {'gpu.alaya': 2, 'wall_hours': 4}, 'allowed': {'clusters': ['alaya']}},
     })
-    goals.register_resource_usage('l1', handle_id='job_x', usage={'gpu.alaya': 1}, tags={'clusters': 'alaya'})
-    backend.submit_handle(handle_id='job_x', usage={'gpu.alaya': 1}, tags={'clusters': 'alaya'}, goal_id='l1')
+    goals.wait_goal('l1', wake_after_seconds=600, reason='running external job', usage={'gpu.alaya': 1})
+    assert goals.total_active_usage()['active_usage'] == {'gpu.alaya': 1.0}
 
     r = store.get_request(req['id'])
     p = store.propose_change(req['id'], [{'op': 'pause', 'reason': 'hold'}],
                              actor='default', source={'kind': 'interactor_proposal', 'input': 'pause'},
                              base={'generation': r['generation'], 'control_version': r['control_version']})
     store.commit_change(p['id'], 'c-pause')
-    adv = advance_request(store, goals, req['id'],
-                          process_killer=lambda _: True,
-                          job_canceller=lambda h: backend.cancel_handle(h['handle_id'], h.get('tags')))
+    adv = advance_request(store, goals, req['id'], process_killer=lambda _: True)
     assert adv['status'] == 'paused'
-    assert backend.query_handle('job_x')['status'] == 'running'
+    assert goals.total_active_usage()['active_usage'] == {'gpu.alaya': 1.0}
 
     r = store.get_request(req['id'])
     p = store.propose_change(req['id'], [{'op': 'cancel', 'reason': 'abort'}],
                              actor='default', source={'kind': 'interactor_proposal', 'input': 'cancel'},
                              base={'generation': r['generation'], 'control_version': r['control_version']})
     store.commit_change(p['id'], 'c-cancel')
-    adv = advance_request(store, goals, req['id'],
-                          process_killer=lambda _: True,
-                          job_canceller=lambda h: backend.cancel_handle(h['handle_id'], h.get('tags')))
+    adv = advance_request(store, goals, req['id'], process_killer=lambda _: True)
     assert adv['status'] == 'cancelled'
-    assert backend.query_handle('job_x')['status'] == 'cancelled'
+    assert goals.total_active_usage()['active_usage'] == {}
 
 
 def test_daemon_scan_and_visualizer(tmp_path):

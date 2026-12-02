@@ -201,7 +201,7 @@ export function ChatSurface({
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('ancor.drawerWidth'));
-      return Number.isFinite(saved) && saved >= 320 && saved <= 900 ? saved : 420;
+      return Number.isFinite(saved) && saved >= 320 && saved <= 2000 ? saved : 420;
     } catch {
       return 420;
     }
@@ -532,7 +532,7 @@ export function ChatSurface({
     document.body.style.userSelect = 'none';
 
     const onMove = (ev: PointerEvent) => {
-      const maxW = Math.min(860, Math.floor(window.innerWidth * 0.78));
+      const maxW = Math.max(420, Math.min(window.innerWidth - 100, Math.floor(window.innerWidth * 0.9)));
       const next = Math.max(320, Math.min(maxW, Math.round(startWidth + (startX - ev.clientX))));
       setDrawerWidth(next);
     };
@@ -566,7 +566,7 @@ export function ChatSurface({
           isDrawer
             ? isMobile
               ? undefined
-              : { width: drawerWidth, maxWidth: '78vw' }
+              : { width: drawerWidth, maxWidth: '90vw' }
             : { background: 'var(--bg-canvas)' }
         }
       >

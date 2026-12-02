@@ -198,16 +198,13 @@ def test_deterministic_tree_cascade_pause_resume_stop(tmp_path):
 
     goals.set_process('l1', 1001)
     goals.set_process('l2_active', 1002)
-    goals.set_process('l3_under_active', 1003)
-    goals.register_resource_usage('l3_under_active', handle_id='job_a',
-                                  usage={'gpu.alaya': 1}, tags={'clusters': 'alaya'})
+    goals.wait_goal('l3_under_active', wake_after_seconds=600, reason='running job_a', usage={'gpu.alaya': 1})
 
     goals.report_result('l2_done', {
         'request_generation': 1, 'status': 'completed',
         'summary': 'finished early', 'artifacts': [], 'metrics': {}, 'open_issues': [],
     })
     killed = []
-    cancelled_jobs = []
     goals.pause_goal('l2_self_paused', mode='drain', caller_goal_id='l1')
     goals.settle_stops(process_killer=lambda p: killed.append(p) or True)
 
@@ -215,11 +212,9 @@ def test_deterministic_tree_cascade_pause_resume_stop(tmp_path):
         'l1', mode='drain', caller_goal_id='root',
     )
     assert res_drain['outcome'] == 'queued'
-    settled = goals.settle_stops(process_killer=lambda p: killed.append(p) or True,
-                                  job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True)
+    settled = goals.settle_stops(process_killer=lambda p: killed.append(p) or True)
     assert set(res_drain['paused_goals']) == {'l1', 'l2_active', 'l3_under_active'}
-    assert set(settled['killed_pids']) == {1001, 1002, 1003}
-    assert settled['cancelled_jobs'] == []
+    assert set(settled['killed_pids']) == {1001, 1002}
     assert goals.get_goal('l2_active')['paused_by_ancestor'] == 'l1'
     assert goals.get_goal('l2_self_paused')['paused_by_ancestor'] is None
     assert goals.get_goal('l2_done')['status'] == 'completed'
@@ -231,20 +226,14 @@ def test_deterministic_tree_cascade_pause_resume_stop(tmp_path):
     assert set(res_resume['resumed_goals']) == {'l1', 'l2_active', 'l3_under_active'}
     assert goals.get_goal('l2_self_paused')['status'] == 'paused'
     assert goals.get_goal('l3_under_active')['status'] == 'waiting_external'
-
-    res_preempt = goals.pause_goal(
-        'l1', mode='preempt', caller_goal_id='root',
-    )
-    assert not res_preempt['stop_confirmed']
-    settled = goals.settle_stops(process_killer=lambda p: True,
-                                  job_canceller=lambda j: cancelled_jobs.append(j['handle_id']) or True)
-    assert settled['cancelled_jobs'] == ['job_a']
+    assert goals.subtree_active_usage('l1') == {'gpu.alaya': 1.0}
 
     res_stop = goals.stop_goal(
         'l1', reason='cancelled by user', caller_goal_id='root',
     )
     assert set(res_stop['cancelled_goals']) == {'l1', 'l2_active', 'l2_self_paused', 'l3_under_active'}
     assert goals.get_goal('l2_done')['status'] == 'completed'
+    assert goals.subtree_active_usage('l1') == {}
 
 
 def _repair_spec(req, goal_id, limits=None):
@@ -258,30 +247,34 @@ def _repair_spec(req, goal_id, limits=None):
 
 
 def test_global_limits_survive_unconfigured_worker_and_omitted_allocation(tmp_path):
-    from ancor.goals import QuotaExceededError
     store = Store(tmp_path / 'requests.db')
     req = _make_request(store)
     host = GoalStore(store, global_limits={'gpu': 1})
     goal = host.spawn_goal(_repair_spec(req, 'no_allocation'))
     assert goal['budget']['limits']['gpu'] == 0
     worker = GoalStore(Store(store.path))
-    with pytest.raises(QuotaExceededError):
-        worker.register_resource_usage('no_allocation', handle_id='h', usage={'gpu': 1})
     with pytest.raises(AttenuationError):
         worker.spawn_goal(_repair_spec(req, 'too_large', {'gpu': 2}))
 
 
-def test_global_usage_counts_live_handles_on_completed_goals(tmp_path):
-    from ancor.goals import QuotaExceededError
+def test_stateless_usage_gauge_overwrites_and_clears_on_terminal(tmp_path):
     store = Store(tmp_path / 'requests.db')
     req = _make_request(store)
-    goals = GoalStore(store, global_limits={'gpu': 1})
-    goals.spawn_goal(_repair_spec(req, 'old', {'gpu': 1}))
-    goals.register_resource_usage('old', handle_id='still_running', usage={'gpu': 1})
-    goals.report_result('old', {'request_generation': 1, 'status': 'completed', 'summary': 'done'})
-    goals.spawn_goal(_repair_spec(req, 'new', {'gpu': 1}))
-    with pytest.raises(QuotaExceededError, match='global'):
-        GoalStore(store).register_resource_usage('new', handle_id='new_job', usage={'gpu': 1})
+    goals = GoalStore(store)
+    goals.spawn_goal(_repair_spec(req, 'g1', {'gpu': 4}))
+    goals.wait_goal('g1', wake_after_seconds=60, reason='2-gpu train', usage={'gpu': 2})
+    assert goals.total_active_usage()['active_usage'] == {'gpu': 2.0}
+    # Overwrite semantics (gauge, not delta accumulation)
+    goals.wait_goal('g1', wake_after_seconds=60, reason='scaled to 4-gpu', usage={'gpu': 4})
+    assert goals.total_active_usage()['active_usage'] == {'gpu': 4.0}
+    # Zero clears entry
+    goals.wait_goal('g1', wake_after_seconds=60, reason='cpu render phase', usage={'gpu': 0})
+    assert goals.total_active_usage()['active_usage'] == {}
+    # Terminal report auto-clears any remaining gauge
+    goals.set_resource_usage('g1', {'gpu': 2})
+    assert goals.total_active_usage()['active_usage'] == {'gpu': 2.0}
+    goals.report_result('g1', {'request_generation': 1, 'status': 'completed', 'summary': 'done'})
+    assert goals.total_active_usage()['active_usage'] == {}
 
 
 def test_stale_receipt_preserves_updated_goal_and_wakeup(tmp_path):
@@ -308,7 +301,7 @@ def test_nonfinite_global_limits_and_usage_rejected(tmp_path, value):
     goals = GoalStore(store)
     goals.spawn_goal(_repair_spec(req, 'finite'))
     with pytest.raises(ValueError):
-        goals.register_resource_usage('finite', handle_id='invalid', usage={'gpu': value})
+        goals.set_resource_usage('finite', {'gpu': value})
 
 
 def test_pause_confirms_sigterm_ignoring_process_exit(tmp_path):
@@ -338,25 +331,23 @@ def test_pause_confirms_sigterm_ignoring_process_exit(tmp_path):
         proc.stdout.close()
 
 
-def test_failed_stop_retains_handles_and_retries_after_restart(tmp_path):
+def test_failed_stop_retries_after_restart(tmp_path):
     store = Store(tmp_path / 'requests.db')
     req = _make_request(store)
     goals = GoalStore(store)
     goals.spawn_goal(_repair_spec(req, 'pending_stop'))
     goals.set_process('pending_stop', 12345)
-    goals.register_resource_usage('pending_stop', handle_id='external', usage={'gpu': 1})
     queued = goals.pause_goal('pending_stop', mode='preempt')
     assert queued['outcome'] == 'queued'
-    result = goals.settle_stops(process_killer=lambda _: False, job_canceller=lambda _: False)
+    result = goals.settle_stops(process_killer=lambda _: False)
     assert not result['stop_confirmed']
     current = goals.get_goal('pending_stop')
     assert current['status'] == 'paused' and current['pid'] == 12345
-    assert current['external_job_ids'][0]['status'] == 'running'
     with pytest.raises(RuntimeError, match='unconfirmed'):
         goals.resume_goal('pending_stop')
     reopened = GoalStore(Store(store.path))
-    result = reopened.settle_stops(process_killer=lambda _: True, job_canceller=lambda _: True)
-    assert result['stop_confirmed'] and result['cancelled_jobs'] == ['external']
+    result = reopened.settle_stops(process_killer=lambda _: True)
+    assert result['stop_confirmed']
     assert reopened.get_goal('pending_stop')['pid'] is None
     reopened.resume_goal('pending_stop')
     assert reopened.get_goal('pending_stop')['needs_wake']
@@ -377,24 +368,6 @@ def test_native_stop_failure_remains_pending_after_cli_exit(tmp_path):
     reopened = GoalStore(Store(store.path))
     assert reopened.settle_stops(session_stopper=lambda _: True)['stop_confirmed']
     reopened.resume_goal('native')
-
-
-def test_concurrent_resource_reservations_are_atomic(tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    from ancor.goals import QuotaExceededError
-    store = Store(tmp_path / 'requests.db')
-    req = _make_request(store)
-    goals = GoalStore(store, global_limits={'gpu': 1})
-    goals.spawn_goal(_repair_spec(req, 'limited', {'gpu': 1}))
-    def acquire(index):
-        try:
-            GoalStore(Store(store.path)).register_resource_usage('limited', handle_id=str(index), usage={'gpu': 1})
-            return True
-        except QuotaExceededError:
-            return False
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(acquire, (1, 2))) == [False, True]
-    assert goals.subtree_active_usage('limited') == {'gpu': 1}
 
 
 def test_wait_goal_idempotent_while_waiting_and_signal_root_guidance(tmp_path):

@@ -76,6 +76,10 @@ class Store(Changes):
                 CREATE TABLE IF NOT EXISTS inbox_dimmed (
                     item_key TEXT PRIMARY KEY,
                     dimmed_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS ui_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL);
             ''')
             self._init_changes(db)
             from .goals import init_goal_tables
@@ -543,6 +547,28 @@ class Store(Changes):
                 'SELECT item_key, dimmed_at FROM inbox_dimmed ORDER BY dimmed_at').fetchall()
         return {row['item_key']: row['dimmed_at'] for row in rows}
 
+    def get_ui_state(self, key: str):
+        """Return parsed JSON value for a UI state key, or None if not set."""
+        with self._readonly() as db:
+            row = db.execute('SELECT value FROM ui_state WHERE key=?', (key,)).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row['value'])
+        except Exception:
+            return None
+
+    def set_ui_state(self, key: str, value, *, now=None):
+        """Persist a JSON-serializable UI state value and return it."""
+        stamp = float(time.time() if now is None else now)
+        encoded = json.dumps(value, ensure_ascii=False)
+        with self._transaction() as db:
+            db.execute(
+                'INSERT INTO ui_state(key, value, updated_at) VALUES(?, ?, ?) '
+                'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+                (key, encoded, stamp))
+        return value
+
     def set_inbox_dimmed(self, item_key, dimmed, *, now=None):
         """Persist or clear one inbox row's pulled-gray state; return the full map."""
         key = self._inbox_dim_key(item_key)
@@ -560,6 +586,28 @@ class Store(Changes):
             rows = db.execute(
                 'SELECT item_key, dimmed_at FROM inbox_dimmed ORDER BY dimmed_at').fetchall()
         return {row['item_key']: row['dimmed_at'] for row in rows}
+
+    def get_ui_state(self, key: str):
+        """Return parsed JSON value for a UI state key, or None if not set."""
+        with self._readonly() as db:
+            row = db.execute('SELECT value FROM ui_state WHERE key=?', (key,)).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row['value'])
+        except Exception:
+            return None
+
+    def set_ui_state(self, key: str, value, *, now=None):
+        """Persist a JSON-serializable UI state value and return it."""
+        stamp = float(time.time() if now is None else now)
+        encoded = json.dumps(value, ensure_ascii=False)
+        with self._transaction() as db:
+            db.execute(
+                'INSERT INTO ui_state(key, value, updated_at) VALUES(?, ?, ?) '
+                'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+                (key, encoded, stamp))
+        return value
 
     def confirm(self, draft_id, confirmation_reference):
         """Stage a confirmed draft and any replaced requests for transition."""
