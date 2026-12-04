@@ -114,8 +114,8 @@ def test_offline_send_and_delayed_ack_preserve_newer_input(workbench):
     navigate(page, '对话')
     composer(page).fill('断线也不要丢失')
     context.set_offline(True)
-    page.get_by_role('button', name='发送', exact=True).click()
-    expect(page.get_by_role('button', name='发送', exact=True)).to_be_visible()
+    page.locator('.ant-sender').get_by_role('button', name='arrow-up', exact=True).click()
+    expect(page.locator('.ant-sender').get_by_role('button', name='arrow-up', exact=True)).to_be_visible()
     expect(composer(page)).to_have_value('断线也不要丢失')
     expect(page.get_by_text('连接中断，草稿已保存在本机', exact=True)).to_be_visible()
     key = f"ancor.draft.v1:chat:{thread['id']}"
@@ -132,13 +132,13 @@ def test_offline_send_and_delayed_ack_preserve_newer_input(workbench):
         else:
             route.continue_()
     page.route('**/chat/threads/*/messages', intercept)
-    page.get_by_role('button', name='发送', exact=True).click()
-    expect(page.get_by_role('button', name='停止生成', exact=True)).to_be_visible()
+    page.locator('.ant-sender').get_by_role('button', name='arrow-up', exact=True).click()
+    expect(page.locator('.ant-sender').get_by_role('button', name='Stop loading', exact=True)).to_be_visible()
     composer(page).fill('等待回执期间新输入的内容')
     assert held[0].request.post_data_json['client_message_id'] == pending_id
     message = {'id': 9001, 'role': 'user', 'thread_id': thread['id'], 'content': '断线也不要丢失', 'client_message_id': pending_id}
     held[0].fulfill(content_type='text/event-stream', body='data: ' + json.dumps({'type': 'user_message', 'message': message}) + '\n\ndata: {"type":"done"}\n\n')
-    expect(page.get_by_role('button', name='发送', exact=True)).to_be_visible()
+    expect(page.locator('.ant-sender').get_by_role('button', name='arrow-up', exact=True)).to_be_visible()
     expect(composer(page)).to_have_value('等待回执期间新输入的内容')
     page.reload()
     navigate(page, '对话')
@@ -152,8 +152,8 @@ def test_lost_receipt_is_reconciled_with_persisted_message(workbench):
     navigate(page, '对话')
     composer(page).fill('服务端收到但回执丢失')
     context.set_offline(True)
-    page.get_by_role('button', name='发送', exact=True).click()
-    expect(page.get_by_role('button', name='发送', exact=True)).to_be_visible()
+    page.locator('.ant-sender').get_by_role('button', name='arrow-up', exact=True).click()
+    expect(page.locator('.ant-sender').get_by_role('button', name='arrow-up', exact=True)).to_be_visible()
     key = f"ancor.draft.v1:chat:{thread['id']}"
     client_id = page.evaluate('(key) => JSON.parse(localStorage.getItem(key)).value.clientMessageId', key)
     chats.add_message(thread['id'], role='user', content='服务端收到但回执丢失', client_message_id=client_id)
@@ -201,6 +201,7 @@ def test_quick_reply_and_memory_drafts_are_local(workbench):
     core.memory_write('environment/draft-test.md', 'Original memory')
     original_memory = core.memory_read('environment/draft-test.md')['content']
     page.goto(url)
+    page.locator('.disclosure-row').filter(has_text='Needs answer').click()
     page.get_by_role('button', name='直接简短回复', exact=True).click()
     page.get_by_placeholder('输入简短答复…').fill('尚未提交的回复')
     page.reload()
