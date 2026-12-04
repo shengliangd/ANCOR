@@ -330,3 +330,85 @@ def test_blocked_goal_can_be_unblocked_in_place_by_parent(tmp_path):
     assert goals.get_goal('g_watch')['status'] == 'cancelled'
     with pytest.raises(RuntimeError):
         goals.signal_goal('g_watch', 'steer', {'message': 'too late'})
+
+
+def test_watcher_recovers_orphan_waiting_external_without_goal_waits(tmp_path):
+    now = [4000.0]
+    _store, goals, _g = _create_goal(tmp_path, now)
+    rid = goals.get_goal('g_watch')['request_id']
+
+    # Parent waiting_external with an active child must NOT be treated as an orphan.
+    goals.spawn_goal({
+        'goal_id': 'g_child',
+        'request_ref': {'id': rid, 'generation': 1},
+        'objective': 'Child work',
+        'done_criteria': 'Child done',
+        'scope': {'readable_requests': [rid], 'can_ask_human': False},
+        'budget': {'limits': {'gpu.alaya': 1, 'wall_hours': 1}, 'allowed': {'clusters': ['alaya']}},
+    }, caller_goal_id='g_watch')
+    goals.wait_goal('g_child', wake_after_seconds=600, reason='child waiting')
+    goals.mark_waiting_external('g_watch')
+
+    watcher = GoalWatcher(goals, clock=lambda: now[0])
+    poll1 = watcher.poll()
+    assert poll1['woken_goals'] == []
+    assert goals.get_goal('g_watch')['status'] == 'waiting_external'
+
+    # An orphan waiting_external goal (no goal_waits, no active child) is recovered automatically.
+    goals.spawn_goal({
+        'goal_id': 'g_orphan',
+        'request_ref': {'id': rid, 'generation': 1},
+        'objective': 'Orphan work',
+        'done_criteria': 'Done',
+        'scope': {'readable_requests': [rid], 'can_ask_human': False},
+        'budget': {'limits': {'gpu.alaya': 1, 'wall_hours': 2}, 'allowed': {'clusters': ['alaya']}},
+    })
+    goals.mark_waiting_external('g_orphan')
+    poll2 = watcher.poll()
+    assert poll2['woken_goals'] == ['g_orphan']
+    assert any(t['event'] == 'orphan_wait_recovered' and t['goal_id'] == 'g_orphan' for t in poll2['transitions'])
+    recovered = goals.get_goal('g_orphan')
+    assert recovered['status'] == 'running'
+    assert recovered['needs_wake'] is True
+
+
+def test_orphan_recovery_rechecks_new_wait_before_waking(tmp_path, monkeypatch):
+    now = [4000.0]
+    _store, goals, _g = _create_goal(tmp_path, now)
+    goals.mark_waiting_external('g_watch')
+    stale = goals.list_goals(include_terminal=False)
+    original_transaction = goals.store._transaction
+    calls = [0]
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def interleaved_transaction():
+        calls[0] += 1
+        if calls[0] == 2:
+            # Another API registers a durable wait after the initial orphan read.
+            with original_transaction() as db:
+                db.execute('INSERT INTO goal_waits(goal_id, wake_at, reason, created_at) VALUES(?,?,?,?)',
+                           ('g_watch', 5000.0, 'new external job', now[0]))
+        with original_transaction() as db:
+            yield db
+
+    monkeypatch.setattr(goals, 'list_goals', lambda **kwargs: stale)
+    monkeypatch.setattr(goals.store, '_transaction', interleaved_transaction)
+    result = GoalWatcher(goals, clock=lambda: now[0]).poll()
+    assert result['woken_goals'] == []
+    assert result['transitions'] == []
+    assert goals.get_goal('g_watch')['status'] == 'waiting_external'
+
+
+def test_resume_goal_with_usage_but_no_wait_wakes_running(tmp_path):
+    now = [5000.0]
+    _store, goals, _g = _create_goal(tmp_path, now)
+    goals.set_resource_usage('g_watch', {'gpu.alaya': 2})
+    goals.pause_goal('g_watch', mode='drain')
+    goals.settle_stops(process_killer=lambda _: True)
+
+    goals.resume_goal('g_watch')
+    resumed = goals.get_goal('g_watch')
+    assert resumed['status'] == 'running'
+    assert resumed['needs_wake'] is True

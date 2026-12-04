@@ -1418,7 +1418,7 @@ class GoalStore:
                     continue
                 has_wait = bool(db.execute('SELECT 1 FROM goal_waits WHERE goal_id=?', (nid,)).fetchone())
                 has_signals = bool(node['pending_signals'])
-                if (has_wait or node['resource_usage']) and not has_signals:
+                if has_wait and not has_signals:
                     new_status, needs_wake = 'waiting_external', 0
                 else:
                     new_status, needs_wake = 'running', 1

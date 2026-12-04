@@ -67,11 +67,18 @@ class GoalWatcher:
                 signals.append({'kind': 'watcher_event', 'payload': timeout_payload, 'at': now})
 
             wait_cleared = False
+            orphan_recovery = False
             if goal['status'] != 'paused':
                 with self.goal_store.store._transaction() as db:
                     wait_row = db.execute(
                         'SELECT wake_at, watch_path, reason FROM goal_waits WHERE goal_id=?',
                         (gid,)).fetchone()
+                    has_active_child = False
+                    if wait_row is None and goal['status'] == 'waiting_external':
+                        has_active_child = bool(db.execute(
+                            "SELECT 1 FROM active_goals WHERE parent_goal_id=? "
+                            "AND status IN ('running', 'waiting_external', 'paused') LIMIT 1",
+                            (gid,)).fetchone())
                 if wait_row is not None:
                     w_at = wait_row['wake_at']
                     w_path = wait_row['watch_path']
@@ -91,10 +98,38 @@ class GoalWatcher:
                         }
                         transitions.append(wake_payload)
                         signals.append({'kind': 'watcher_event', 'payload': wake_payload, 'at': now})
+                elif (goal['status'] == 'waiting_external'
+                      and not wake_this
+                      and not has_active_child
+                      and not goal.get('pid')
+                      and not goal.get('needs_wake')):
+                    changed = True
+                    wake_this = True
+                    orphan_recovery = True
+                    wake_payload = {
+                        'event': 'orphan_wait_recovered',
+                        'goal_id': gid,
+                        'reason': 'waiting_external goal had no goal_waits entry or active child goals',
+                    }
+                    transitions.append(wake_payload)
+                    signals.append({'kind': 'watcher_event', 'payload': wake_payload, 'at': now})
 
             if changed:
                 with self.goal_store.store._transaction() as db:
                     current = self.goal_store._get(db, gid)
+                    if orphan_recovery and (
+                        current['status'] != 'waiting_external'
+                        or current.get('pid') or current.get('needs_wake')
+                        or db.execute('SELECT 1 FROM goal_waits WHERE goal_id=?', (gid,)).fetchone()
+                        or db.execute(
+                            "SELECT 1 FROM active_goals WHERE parent_goal_id=? "
+                            "AND status IN ('running', 'waiting_external', 'paused') LIMIT 1",
+                            (gid,),
+                        ).fetchone()
+                    ):
+                        # Revalidate the orphan observation under the write lock.
+                        transitions.pop()
+                        continue
                     if current['status'] not in {'running', 'waiting_external', 'paused'}:
                         continue
                     if wait_cleared:
