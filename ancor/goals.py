@@ -983,6 +983,12 @@ class GoalStore:
             params.append(goal_id)
             db.execute(f"UPDATE active_goals SET {', '.join(set_clauses)} WHERE goal_id=?", params)
             db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+            # Keep the park receipt on this shift: a wake may set the goal back
+            # to running before its current process has exited.
+            db.execute(
+                "UPDATE goal_shifts SET outcome='waiting_external' "
+                'WHERE id=(SELECT MAX(id) FROM goal_shifts WHERE goal_id=?) '
+                'AND finished_at IS NULL', (goal_id,))
             effective_usage = validated_usage if validated_usage is not None else goal['resource_usage']
             return {
                 'goal_id': goal_id,
@@ -1218,6 +1224,10 @@ class GoalStore:
         now = float(self.clock())
         with self.store._transaction() as db:
             goal = self._get(db, goal_id)
+            if outcome == 'running' and exit_code == 0:
+                shift = db.execute('SELECT outcome FROM goal_shifts WHERE id=?', (shift_id,)).fetchone()
+                if shift is not None and shift['outcome'] == 'waiting_external':
+                    outcome = 'waiting_external'
             db.execute(
                 'UPDATE goal_shifts SET finished_at=?, exit_code=?, outcome=?, session_id=?, '
                 'handoff_snapshot=?, observed_models=? WHERE id=?',
@@ -1621,6 +1631,16 @@ class GoalStore:
                 return self._get(db, goal_id)
             if goal.get('handoff_requested') and error is None and not interrupted:
                 db.execute("UPDATE active_goals SET session_id='' WHERE goal_id=?", (goal_id,))
+                db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+                return self._get(db, goal_id)
+            parked_shift = db.execute(
+                'SELECT outcome, finished_at FROM goal_shifts WHERE goal_id=? '
+                'ORDER BY id DESC LIMIT 1', (goal_id,)).fetchone()
+            if (error is None and not interrupted and parked_shift is not None
+                    and parked_shift['finished_at'] is None
+                    and parked_shift['outcome'] == 'waiting_external'):
+                # The previous turn parked successfully; preserve the next
+                # turn's wake/signals instead of charging it a failed attempt.
                 db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
                 return self._get(db, goal_id)
             pending = goal['pending_signals']
