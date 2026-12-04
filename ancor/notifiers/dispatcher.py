@@ -233,6 +233,7 @@ class MultiNotificationDispatcher:
                 error=str(exc), next_attempt_at=retry_at)
         except (SinkError, asyncio.TimeoutError, Exception) as exc:
             log.warning('ANCOR notifier %s failed for %s: %s', sink_name, notif['id'], exc)
+            # Delivery may already have succeeded; only SinkUnavailable is safe to retry.
             await asyncio.to_thread(
                 self._update_delivery, notif['id'], sink_name, state='uncertain', error=str(exc))
         else:
