@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import XMarkdown from '@ant-design/x-markdown';
 import { api } from '../api/client';
-import type {
-  ChangeRecord,
-  FieldKey,
-  GoalItem,
-  RequestDetailPayload,
-  RequestSummary,
-  StagingOp,
-  UiMode,
+import {
+  normalizePriority,
+  PRIORITY_META,
+  PRIORITY_ORDER,
+  type ChangeRecord,
+  type FieldKey,
+  type GoalItem,
+  type PriorityLevel,
+  type RequestDetailPayload,
+  type RequestSummary,
+  type StagingOp,
+  type UiMode,
 } from '../types';
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
@@ -99,17 +104,25 @@ function summarizeChange(ops: Array<Record<string, any>>): string {
   if (first === 'request_changes') return '退回修改';
   if (first === 'reply' || first === 'resolve_question') return '回复待确认问题';
   if (first === 'title') return '修改需求标题';
+  if (first === 'priority') return '调整需求优先级';
   return `修订了 ${ops.length} 项需求内容`;
 }
 
 function describeOp(op: Record<string, any>): { tag: string; cls: string; text: string } {
   const kind = op.op;
   const fieldLbl = op.field ? FIELD_LABEL[op.field] || op.field : '';
-  if (kind === 'create') return { tag: '创建', cls: 'badge-ok', text: op.title || '初始化需求内容' };
+  if (kind === 'create') {
+    const pm = PRIORITY_META[normalizePriority(op.priority)];
+    return { tag: '创建', cls: 'badge-ok', text: `${op.title || '初始化需求内容'}（${pm.label}）` };
+  }
   if (kind === 'append') return { tag: `新增${fieldLbl ? `·${fieldLbl}` : ''}`, cls: 'badge-ok', text: op.body || '' };
   if (kind === 'replace') return { tag: `修改${fieldLbl ? `·${fieldLbl}` : ''}`, cls: 'badge-warn', text: op.body || '' };
   if (kind === 'invalidate') return { tag: '移除条目', cls: 'badge-err', text: op.old_body || `版本 ${(op.version_id || '').slice(0, 8)}` };
   if (kind === 'title') return { tag: '标题', cls: 'badge-ai', text: op.title || '' };
+  if (kind === 'priority') {
+    const pm = PRIORITY_META[normalizePriority(op.priority)];
+    return { tag: '优先级', cls: pm.cls, text: `调整为${pm.label}` };
+  }
   if (kind === 'request_changes') return { tag: '退回修改', cls: 'badge-warn', text: op.feedback || '' };
   if (kind === 'accept') return { tag: '验收', cls: 'badge-ok', text: '验收通过并结项' };
   if (kind === 'pause') return { tag: '暂停', cls: 'badge-warn', text: op.reason || '暂停推进' };
@@ -420,6 +433,9 @@ export function RequestsView({
   const [showPauseConfirm, setShowPauseConfirm] = useState(false);
   const [pauseReason, setPauseReason] = useState('');
   const [pauseError, setPauseError] = useState<string | null>(null);
+  const [showPriorityConfirm, setShowPriorityConfirm] = useState(false);
+  const [targetPriority, setTargetPriority] = useState<PriorityLevel>('medium');
+  const [priorityError, setPriorityError] = useState<string | null>(null);
   const [expandedQuestionId, setExpandedQuestionId] = useState<string | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -672,6 +688,45 @@ export function RequestsView({
     }
   }
 
+  function openPriorityModal() {
+    if (!detail) return;
+    setTargetPriority(normalizePriority(detail.request.priority));
+    setPriorityError(null);
+    setShowPriorityConfirm(true);
+  }
+
+  async function confirmPriorityChange() {
+    if (!detail) return;
+    const currentPrio = normalizePriority(detail.request.priority);
+    if (targetPriority === currentPrio) {
+      setShowPriorityConfirm(false);
+      return;
+    }
+    setBusy(true);
+    setPriorityError(null);
+    try {
+      const label = PRIORITY_META[targetPriority].label;
+      const prop = await api.proposeChange({
+        request_id: detail.request.id,
+        operations: [{ op: 'priority', priority: targetPriority }],
+        input: `用户在网页端调整需求优先级为${label}`,
+        base: {
+          generation: detail.request.generation,
+          title_version: detail.request.title_version,
+          control_version: detail.request.control_version,
+        },
+      });
+      await api.commitChange(prop.id);
+      setShowPriorityConfirm(false);
+      onToast(`已调整优先级为${label}`);
+      onRefresh();
+    } catch (err: any) {
+      setPriorityError(`操作失败：${err?.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const showRoster = !isMobile || !mobileDetailOpen;
   const showDetail = !isMobile || mobileDetailOpen;
 
@@ -843,6 +898,7 @@ export function RequestsView({
               const renderRequestCard = (item: RequestSummary, groupId: string | null) => {
                 const badge = resolveRequestBadge(item.status, item.open_questions_count, item.running_goals_count);
                 const ist = badge.primary;
+                const prioMeta = PRIORITY_META[normalizePriority(item.priority)];
                 const active = item.id === selectedReqId && (!isMobile || mobileDetailOpen);
                 const isDragging = dragItem?.type === 'request' && dragItem.id === item.id;
                 const isDropBefore = dropTarget?.type === 'request' && dropTarget.id === item.id && dropTarget.pos === 'before';
@@ -895,34 +951,39 @@ export function RequestsView({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4, flexWrap: 'wrap' }}>
-                      <span className={`badge ${ist.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
-                        {ist.label}
-                      </span>
-                      {badge.showPendingTag && (
-                        <span className="badge badge-warn" style={{ fontSize: 11, padding: '1px 7px' }}>
-                          待确认
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                        <span className={`badge ${ist.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
+                          {ist.label}
                         </span>
-                      )}
-                      {activeChatContext?.requestId === item.id && (
-                        <span className="badge badge-ai" style={{ fontSize: 10.5, padding: '1px 6px' }}>
-                          对话中
+                        <span className={`badge ${prioMeta.cls}`} style={{ fontSize: 11, padding: '1px 7px' }}>
+                          {prioMeta.label}
                         </span>
-                      )}
-                      {formatResourceBadges(item.resource_usage).map((rb) => (
-                        <span
-                          key={rb.key}
-                          className="badge mono"
-                          style={{
-                            fontSize: 10.5,
-                            padding: '1px 6px',
-                            background: 'var(--ai-soft, rgba(65,194,203,0.16))',
-                            color: 'var(--ai-fg, var(--fg-primary))',
-                            fontWeight: 700,
-                          }}
-                        >
-                          {rb.label}
-                        </span>
-                      ))}
+                        {badge.showPendingTag && (
+                          <span className="badge badge-warn" style={{ fontSize: 11, padding: '1px 7px' }}>
+                            待确认
+                          </span>
+                        )}
+                        {activeChatContext?.requestId === item.id && (
+                          <span className="badge badge-ai" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                            对话中
+                          </span>
+                        )}
+                        {formatResourceBadges(item.resource_usage).map((rb) => (
+                          <span
+                            key={rb.key}
+                            className="badge mono"
+                            style={{
+                              fontSize: 10.5,
+                              padding: '1px 6px',
+                              background: 'var(--ai-soft, rgba(65,194,203,0.16))',
+                              color: 'var(--ai-fg, var(--fg-primary))',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {rb.label}
+                          </span>
+                        ))}
+                      </div>
                       {isAdv && (
                         <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
                           {item.id.slice(0, 8)} · g{item.generation}
@@ -1149,6 +1210,28 @@ export function RequestsView({
                         </button>
                       )}
                       <span className={`badge ${st.cls}`}>{st.label}</span>
+                      {(() => {
+                        const pm = PRIORITY_META[normalizePriority(req.priority)];
+                        const canEditPrio =
+                          !req.target_status &&
+                          req.status !== 'accepted' &&
+                          req.status !== 'cancelled' &&
+                          req.status !== 'invalidated';
+                        return canEditPrio ? (
+                          <button
+                            type="button"
+                            className={`badge ${pm.cls}`}
+                            style={{ cursor: 'pointer' }}
+                            title="点击调整需求优先级"
+                            disabled={busy}
+                            onClick={openPriorityModal}
+                          >
+                            {pm.label} ▾
+                          </button>
+                        ) : (
+                          <span className={`badge ${pm.cls}`}>{pm.label}</span>
+                        );
+                      })()}
                       {headerBadge.showPendingTag && (
                         <span className="badge badge-warn">待确认</span>
                       )}
@@ -1269,9 +1352,9 @@ export function RequestsView({
                             </div>
                             {isOpen && (
                               <div className="disclosure-body">
-                                <p className="progress-text" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65 }}>
-                                  {q.body}
-                                </p>
+                                <div className="md-body" style={{ fontSize: 13.5 }}>
+                                  <XMarkdown content={q.body} />
+                                </div>
                               </div>
                             )}
                           </div>
@@ -1323,9 +1406,9 @@ export function RequestsView({
                         </div>
                         {accOpen && latestVerdict?.summary && (
                           <div className="disclosure-body">
-                            <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)', lineHeight: 1.65 }}>
-                              {latestVerdict.summary}
-                            </p>
+                            <div className="md-body" style={{ fontSize: 13.5, color: 'var(--fg-secondary)' }}>
+                              <XMarkdown content={latestVerdict.summary} />
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1789,7 +1872,9 @@ export function RequestsView({
                                     </div>
                                     {isOpen && (
                                       <div className="disclosure-body">
-                                        <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)' }}>{q.body}</p>
+                                        <div className="md-body" style={{ fontSize: 13.5, color: 'var(--fg-secondary)' }}>
+                                          <XMarkdown content={q.body} />
+                                        </div>
                                         {(q.replies || []).map((rep) => (
                                           <div key={rep.id} style={{ borderRadius: 9, padding: '8px 12px', background: 'var(--bg-surface)', fontSize: 13 }}>
                                             <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--ok)', marginRight: 8 }}>你的回复</span>
@@ -1999,7 +2084,9 @@ export function RequestsView({
                                 <span className="badge badge-warn">同模型提醒：{(v.shared_models || []).join(', ')}</span>
                               )}
                             </div>
-                            <p className="progress-text" style={{ margin: 0, fontSize: 14 }}>{v.summary}</p>
+                            <div className="md-body">
+                              <XMarkdown content={v.summary} />
+                            </div>
                             {v.evidence?.coverage && v.evidence.coverage.length > 0 && (
                               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                                 {v.evidence.coverage.map((c, idx) => (
@@ -2204,6 +2291,40 @@ export function RequestsView({
               disabled={busy}
               onChange={(e) => setPauseReason(e.target.value)}
             />
+          </div>
+        </ConfirmDialog>
+      )}
+
+      {req && (
+        <ConfirmDialog
+          open={showPriorityConfirm}
+          title="调整需求优先级"
+          description="确认后将锚定新的需求优先级并唤醒协调者感知，不会重置当前内容版本（generation）或已验证的交付成果。"
+          confirmLabel="确认调整优先级"
+          confirmClassName="btn-human"
+          busy={busy}
+          error={priorityError}
+          onConfirm={confirmPriorityChange}
+          onClose={() => setShowPriorityConfirm(false)}
+        >
+          <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <strong style={{ display: 'block' }}>{req.title}</strong>
+            <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+              当前优先级：{PRIORITY_META[normalizePriority(req.priority)].label}
+            </div>
+            <div className="seg">
+              {PRIORITY_ORDER.map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  disabled={busy}
+                  className={targetPriority === lvl ? 'active' : ''}
+                  onClick={() => setTargetPriority(lvl)}
+                >
+                  {PRIORITY_META[lvl].label}
+                </button>
+              ))}
+            </div>
           </div>
         </ConfirmDialog>
       )}

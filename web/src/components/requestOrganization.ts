@@ -1,4 +1,4 @@
-import type { RequestSummary } from '../types';
+import { normalizePriority, PRIORITY_META, type RequestSummary } from '../types';
 
 export interface RequestGroup {
   id: string;
@@ -88,11 +88,15 @@ export function organizeRequests(
       assigned.add(id);
     }
   }
-  for (const req of requests) {
-    if (!assigned.has(req.id)) {
-      ungrouped.push(req);
-      assigned.add(req.id);
-    }
+  const untracked = requests.filter((req) => !assigned.has(req.id));
+  untracked.sort(
+    (a, b) =>
+      PRIORITY_META[normalizePriority(a.priority)].rank -
+      PRIORITY_META[normalizePriority(b.priority)].rank,
+  );
+  for (const req of untracked) {
+    ungrouped.push(req);
+    assigned.add(req.id);
   }
 
   return { grouped, ungrouped };

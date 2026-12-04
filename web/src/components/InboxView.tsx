@@ -1,6 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import XMarkdown from '@ant-design/x-markdown';
 import { api } from '../api/client';
-import type { HandledInboxItem, InboxPayload, QuestionItem, RequestSummary } from '../types';
+import {
+  normalizePriority,
+  PRIORITY_META,
+  type HandledInboxItem,
+  type InboxPayload,
+  type QuestionItem,
+  type RequestSummary,
+} from '../types';
 import { formatAbsolute, formatRelative, toMillis } from '../time';
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
@@ -486,6 +494,14 @@ export function InboxView({
                   >
                     <div className="disclosure-summary">
                       <span className="badge badge-human">{p.kind === 'create' ? '新建提案' : '修订提案'}</span>
+                      {(() => {
+                        const pm = PRIORITY_META[normalizePriority(p.request_priority)];
+                        return (
+                          <span className={`badge ${pm.cls}`} style={{ fontSize: 11, padding: '1px 7px', flexShrink: 0 }}>
+                            {pm.label}
+                          </span>
+                        );
+                      })()}
                       <span className="disclosure-title">{p.request_title || '未命名需求'}</span>
                     </div>
                     <span className={`disclosure-chevron ${open ? 'open' : ''}`} aria-hidden="true">▾</span>
@@ -547,6 +563,14 @@ export function InboxView({
                     >
                       <div className="disclosure-summary">
                         <span className="badge badge-warn">待处理</span>
+                        {(() => {
+                          const pm = PRIORITY_META[normalizePriority(q.request_priority)];
+                          return (
+                            <span className={`badge ${pm.cls}`} style={{ fontSize: 11, padding: '1px 7px', flexShrink: 0 }}>
+                              {pm.label}
+                            </span>
+                          );
+                        })()}
                         {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px' }}>对话中</span>}
                         <span className="disclosure-title">{q.request_title || '需求澄清'}</span>
                       </div>
@@ -559,9 +583,9 @@ export function InboxView({
 
                     {open && (
                       <div className="disclosure-body">
-                        <p className="progress-text" style={{ margin: 0, fontSize: 14, lineHeight: 1.65, color: 'var(--fg-primary)' }}>
-                          {q.body}
-                        </p>
+                        <div className="md-body">
+                          <XMarkdown content={q.body} />
+                        </div>
                         {quickReplyId === q.id ? (
                           <div style={{ background: 'var(--bg-elevated)', borderRadius: 11, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
                             <input
@@ -650,6 +674,14 @@ export function InboxView({
                     >
                       <div className="disclosure-summary">
                         <span className="badge badge-review" style={{ flexShrink: 0 }}>待验收</span>
+                        {(() => {
+                          const pm = PRIORITY_META[normalizePriority(request.priority)];
+                          return (
+                            <span className={`badge ${pm.cls}`} style={{ fontSize: 11, padding: '1px 7px', flexShrink: 0 }}>
+                              {pm.label}
+                            </span>
+                          );
+                        })()}
                         {isChatting && <span className="badge badge-ai" style={{ fontSize: 11, padding: '1px 6px', flexShrink: 0 }}>对话中</span>}
                         <span className="disclosure-title">{request.title}</span>
                       </div>
@@ -666,9 +698,9 @@ export function InboxView({
                     {open && (
                       <div className="disclosure-body">
                         {latest_verdict?.summary && (
-                          <p className="progress-text" style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)', lineHeight: 1.65 }}>
-                            {latest_verdict.summary}
-                          </p>
+                          <div className="md-body" style={{ fontSize: 13.5, color: 'var(--fg-secondary)' }}>
+                            <XMarkdown content={latest_verdict.summary} />
+                          </div>
                         )}
                         {shownArtifacts.length > 0 && <Artifacts requestId={request.id} items={shownArtifacts} onToast={onToast} />}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 2, flexWrap: 'wrap' }}>
@@ -734,6 +766,14 @@ export function InboxView({
                   >
                     <div className="disclosure-summary">
                       <span className="badge badge-warn">等待回复</span>
+                      {(() => {
+                        const pm = PRIORITY_META[normalizePriority(n.request_priority)];
+                        return (
+                          <span className={`badge ${pm.cls}`} style={{ fontSize: 11, padding: '1px 7px', flexShrink: 0 }}>
+                            {pm.label}
+                          </span>
+                        );
+                      })()}
                       <span className="disclosure-title">待回复通知</span>
                     </div>
                     <div className="disclosure-right">
@@ -745,7 +785,9 @@ export function InboxView({
 
                   {open && (
                     <div className="disclosure-body">
-                      <p className="progress-text" style={{ margin: 0, fontSize: 14, lineHeight: 1.65 }}>{n.message}</p>
+                      <div className="md-body">
+                        <XMarkdown content={n.message} />
+                      </div>
                       {quickReplyId === n.id ? (
                         <div style={{ background: 'var(--bg-elevated)', borderRadius: 11, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
                           <input
@@ -842,9 +884,9 @@ export function InboxView({
                   {open && (
                     <div className="disclosure-body">
                       {item.questionBody && (
-                        <p className="progress-text" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65, color: 'var(--fg-secondary)' }}>
-                          {item.questionBody}
-                        </p>
+                        <div className="md-body" style={{ fontSize: 13.5, color: 'var(--fg-secondary)' }}>
+                          <XMarkdown content={item.questionBody} />
+                        </div>
                       )}
                       {item.replies && item.replies.length > 0 && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

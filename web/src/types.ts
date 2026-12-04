@@ -2,6 +2,23 @@ export type UiMode = 'simple' | 'advanced';
 export type ThemeMode = 'dark' | 'light';
 export type NavTab = 'inbox' | 'requests' | 'ai' | 'runtime';
 export type FieldKey = 'outcome' | 'constraint' | 'advice' | 'context';
+export type PriorityLevel = 'high' | 'medium' | 'low';
+
+export const PRIORITY_ORDER: PriorityLevel[] = ['high', 'medium', 'low'];
+
+export const PRIORITY_META: Record<
+  PriorityLevel,
+  { label: string; short: string; cls: string; rank: number }
+> = {
+  high: { label: '高优', short: '高', cls: 'badge-prio-high', rank: 0 },
+  medium: { label: '中优', short: '中', cls: 'badge-prio-medium', rank: 1 },
+  low: { label: '低优', short: '低', cls: 'badge-prio-low', rank: 2 },
+};
+
+export function normalizePriority(value?: string | null): PriorityLevel {
+  if (value === 'high' || value === 'medium' || value === 'low') return value;
+  return 'medium';
+}
 
 export interface HarnessOption {
   id: string;
@@ -47,6 +64,7 @@ export interface QuestionItem {
   id: string;
   request_id: string;
   request_title?: string;
+  request_priority?: PriorityLevel;
   body: string;
   reason: string;
   state: 'open' | 'resolved' | 'withdrawn';
@@ -136,6 +154,7 @@ export interface ProposalItem {
   id: string;
   request_id: string | null;
   request_title: string;
+  request_priority?: PriorityLevel;
   kind: string;
   actor: string;
   base: Record<string, number>;
@@ -149,6 +168,7 @@ export interface ProposalItem {
 export interface RequestSummary {
   id: string;
   title: string;
+  priority?: PriorityLevel;
   status: string;
   target_status?: string | null;
   generation: number;
@@ -166,6 +186,7 @@ export interface RequestDetailPayload {
   request: {
     id: string;
     title: string;
+    priority?: PriorityLevel;
     status: string;
     target_status?: string | null;
     generation: number;
@@ -201,6 +222,7 @@ export interface InboxPayload {
     kind: string;
     message: string;
     request_id?: string;
+    request_priority?: PriorityLevel;
     state: string;
     queued_at?: number;
   }>;

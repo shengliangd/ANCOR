@@ -429,6 +429,9 @@
 .badge-review { color: var(--review); background: var(--review-soft); }
 .badge-human { color: var(--human); background: var(--human-soft); }
 .badge-ai { color: var(--ai); background: var(--ai-soft); }
+.badge-prio-high { color: var(--err); background: var(--err-soft); border: 1px solid rgba(248, 113, 113, 0.28); }
+.badge-prio-medium { color: var(--fg-secondary); background: var(--bg-elevated); border: 1px solid var(--border-subtle); }
+.badge-prio-low { color: var(--fg-muted); background: transparent; border: 1px solid var(--border-subtle); }
 
 .chip {
   display: inline-flex;

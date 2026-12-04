@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { api } from '../api/client';
-import type { FieldKey, ProposalItem } from '../types';
+import {
+  normalizePriority,
+  PRIORITY_META,
+  PRIORITY_ORDER,
+  type FieldKey,
+  type PriorityLevel,
+  type ProposalItem,
+} from '../types';
 import { Icons } from './Icons';
 import { useDraft, useDraftField } from '../useDraft';
 import { DraftStatus } from './DraftStatus';
@@ -25,6 +32,7 @@ const OP_LABELS: Record<string, string> = {
   replace: '修改条目',
   invalidate: '移除条目',
   title: '修改标题',
+  priority: '调整优先级',
   reply: '回复问题',
   resolve_question: '标记问题已解决',
   pause: '暂停推进',
@@ -131,6 +139,9 @@ function PendingProposalCard({
   const draft = useDraft(`proposal:${proposal.id}`, {
     dirty: false,
     createTitle: isCreate ? String(proposal.operations[0]?.title || '') : '',
+    createPriority: isCreate
+      ? normalizePriority(proposal.operations[0]?.priority)
+      : ('medium' as PriorityLevel),
     createFields: {
       outcome: [...(raw.outcome || [])],
       constraint: [...(raw.constraint || [])],
@@ -141,6 +152,7 @@ function PendingProposalCard({
   });
   const [dirty, setDirty] = useDraftField(draft, 'dirty');
   const [createTitle, setCreateTitle] = useDraftField(draft, 'createTitle');
+  const [createPriority, setCreatePriority] = useDraftField(draft, 'createPriority');
   const [createFields, setCreateFields] = useDraftField(draft, 'createFields');
   const [editedOps, setEditedOps] = useDraftField(draft, 'editedOps');
 
@@ -160,7 +172,14 @@ function PendingProposalCard({
             setBusy(false);
             return;
           }
-          overrideOps = [{ op: 'create', title: createTitle.trim(), fields: cleanFields }];
+          overrideOps = [
+            {
+              op: 'create',
+              title: createTitle.trim(),
+              priority: normalizePriority(createPriority),
+              fields: cleanFields,
+            },
+          ];
         } else {
           overrideOps = editedOps;
         }
@@ -229,6 +248,26 @@ function PendingProposalCard({
                 setDirty(true);
               }}
             />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-muted)', marginBottom: 4 }}>
+              优先级
+            </div>
+            <div className="seg">
+              {PRIORITY_ORDER.map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  className={normalizePriority(createPriority) === lvl ? 'active' : ''}
+                  onClick={() => {
+                    setCreatePriority(lvl);
+                    setDirty(true);
+                  }}
+                >
+                  {PRIORITY_META[lvl].label}
+                </button>
+              ))}
+            </div>
           </div>
           {FIELD_ORDER.filter(
             ({ key }) => createFields[key].length > 0 || key === 'outcome' || key === 'constraint'
@@ -358,6 +397,31 @@ function PendingProposalCard({
                       setDirty(true);
                     }}
                   />
+                ) : kind === 'priority' ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {eop.old_priority && (
+                      <div style={{ fontSize: 12.5, color: 'var(--fg-muted)' }}>
+                        当前优先级：{PRIORITY_META[normalizePriority(eop.old_priority)].label}
+                      </div>
+                    )}
+                    <div className="seg">
+                      {PRIORITY_ORDER.map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          className={normalizePriority(op.priority) === lvl ? 'active' : ''}
+                          onClick={() => {
+                            setEditedOps((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, priority: lvl } : item))
+                            );
+                            setDirty(true);
+                          }}
+                        >
+                          {PRIORITY_META[lvl].label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 ) : kind === 'grant' ? (
                   <div style={{ fontSize: 13 }}>
                     {op.action} · {op.target}（{op.scope}）
