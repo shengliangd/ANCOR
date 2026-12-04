@@ -24,4 +24,4 @@ ancor = "ancor.cli.main:main"
 include = ["ancor*"]
 
 [tool.setuptools.package-data]
-ancor = ["assets/brand/*.svg", "web/dist/*", "web/dist/assets/*", "prompts/common.md", "prompts/*/SOUL.md", "prompts/entries/*.md", "assets/skills/ancor/SKILL.md", "assets/skills/ancor/references/*.md"]
+ancor = ["assets/brand/*.svg", "web/dist/*", "web/dist/assets/*", "prompts/common.md", "prompts/*/*.md", "assets/skills/ancor/SKILL.md", "assets/skills/ancor/references/*.md"]

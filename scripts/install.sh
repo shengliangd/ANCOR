@@ -18,6 +18,7 @@ VENV_DIR="$ANCOR_HOME/venv"
 SRC_DIR="$ANCOR_HOME/src"
 
 EDITABLE_PATH=""
+LOCAL_PATH=""
 ACTION="install"
 PURGE=0
 
@@ -26,6 +27,7 @@ usage() {
 ANCOR standalone installer (isolated venv at \$ANCOR_HOME/venv)
 
 Options:
+  --from <dir>       Install an isolated (non-editable) copy from a local ANCOR checkout
   --editable <dir>   Install in editable mode from a local ANCOR checkout
   --repo <url>       Git repository URL (default: $REPO_URL)
   --ref <branch|tag> Git branch or tag to install (default: $REF)
@@ -40,6 +42,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --from) LOCAL_PATH="$2"; shift 2 ;;
     --editable) EDITABLE_PATH="$2"; shift 2 ;;
     --repo) REPO_URL="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
@@ -72,7 +75,10 @@ mkdir -p "$ANCOR_HOME" "$BIN_DIR"
 # 1. Resolve source directory
 if [[ -n "$EDITABLE_PATH" ]]; then
   INSTALL_SRC="$(cd "$EDITABLE_PATH" && pwd)"
-  log "Using local checkout: $INSTALL_SRC"
+  log "Using local checkout (editable): $INSTALL_SRC"
+elif [[ -n "$LOCAL_PATH" ]]; then
+  INSTALL_SRC="$(cd "$LOCAL_PATH" && pwd)"
+  log "Using local checkout (isolated copy): $INSTALL_SRC"
 else
   if [[ -d "$SRC_DIR/.git" ]]; then
     log "Updating managed checkout in $SRC_DIR ($REF)..."
@@ -99,7 +105,7 @@ if command -v uv >/dev/null 2>&1; then
     uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation -e "$INSTALL_SRC" 2>/dev/null \
       || uv pip install --python "$VENV_DIR/bin/python" -e "$INSTALL_SRC"
   else
-    uv pip install --python "$VENV_DIR/bin/python" -e "$INSTALL_SRC"
+    uv pip install --python "$VENV_DIR/bin/python" --reinstall-package ancor "$INSTALL_SRC"
   fi
 else
   PYTHON_BIN="$(command -v python3 || true)"
@@ -119,7 +125,12 @@ else
   fi
   log "Installing ancor into $VENV_DIR..."
   "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
-  "$VENV_DIR/bin/pip" install -e "$INSTALL_SRC"
+  if [[ -n "$EDITABLE_PATH" ]]; then
+    "$VENV_DIR/bin/pip" install -e "$INSTALL_SRC"
+  else
+    "$VENV_DIR/bin/pip" install --force-reinstall --no-deps "$INSTALL_SRC" \
+      && "$VENV_DIR/bin/pip" install "$INSTALL_SRC"
+  fi
 fi
 
 # 3. Expose single entrypoint symlink
