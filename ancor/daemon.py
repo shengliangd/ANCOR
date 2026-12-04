@@ -300,6 +300,7 @@ class AncorDaemon:
         for notification in NotificationOutbox.read_existing(self.config.notifications_path):
             if notification.get('answer') is not None:
                 record_response_event(self.store, notification)
+        self._ensure_completion_notices(snapshot)
         self.last_stalled = self._reconcile_stalled_requests(snapshot)
         self.last_scan_at = float(self.clock())
         self._write_status()
@@ -378,6 +379,42 @@ class AncorDaemon:
             target='ancor:outbox',
             clock=self.clock,
         )
+
+    COMPLETION_FALLBACK_GRACE = 180.0
+
+    def _ensure_completion_notices(self, snapshot: dict) -> list[str]:
+        """Enqueue a plain completion notice when Root left an awaiting_acceptance request unannounced."""
+        seen = self.__dict__.setdefault('_awaiting_first_seen', {})
+        now = float(self.clock())
+        box = self.notification_outbox()
+        existing = {n['id'] for n in box.list()}
+        enqueued: list[str] = []
+        live = set()
+        for req in snapshot['requests']:
+            if req.get('status') != 'awaiting_acceptance' or req.get('target_status'):
+                continue
+            nid = completion_id(req)
+            live.add(nid)
+            if nid in existing:
+                continue
+            first = seen.setdefault(nid, now)
+            if now - first < self.COMPLETION_FALLBACK_GRACE:
+                continue
+            message = (
+                f"[ANCOR] 需求已验收通过，等待你的确认：{req['title']}\n"
+                f"request_id: {req['id']}\n"
+                "（Root 未发送详细完成通知，此为系统兜底提醒；请用 ancor_request 查看结果并 accept / request_changes。）"
+            )
+            try:
+                box.enqueue(nid, 'completion', message, actor='root', request_id=req['id'])
+            except Exception:
+                log.warning('ANCOR fallback completion notice failed for %s', nid, exc_info=True)
+                continue
+            enqueued.append(nid)
+        for nid in list(seen):
+            if nid not in live:
+                del seen[nid]
+        return enqueued
 
     def close_stale_notifications(self, snapshot: dict) -> list[dict]:
         path = self.config.notifications_path
