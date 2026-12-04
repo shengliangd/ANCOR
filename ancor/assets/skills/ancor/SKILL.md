@@ -31,12 +31,13 @@ your entry actually exposes; do not invent tool names.
 | `ancor_notification_list` | `ancor core notification list` |
 | `ancor_notification_get` | `ancor core notification get <id>` |
 | `ancor_change_propose` | `ancor core change propose --json ...` |
+| `ancor_change_propose` (priority) | `ancor core request priority <id> <high\|medium\|low>` |
 | `ancor_request_pause_propose` | `ancor core request pause <id> --reason ...` |
 | `ancor_request_resume_propose` | `ancor core request resume <id> --reason ...` |
 | `ancor_request_cancel_propose` | `ancor core request cancel <id> --reason ...` |
 | `ancor_request_accept_propose` | `ancor core request accept <id>` |
 | `ancor_request_changes_propose` | `ancor core request request-changes <id> --feedback ...` |
-| `ancor_signal_propose` | `ancor core signal <text>` (informational; no formal change) |
+| `ancor_signal_propose` | `ancor core signal <text>` |
 
 For progress questions (e.g. "what is the status/progress of X" or `/ancor show <id>`),
 prefer `ancor core request show <id>`: it returns active goals with inline `handoff`
@@ -46,8 +47,9 @@ Only call `ancor core request get <id> --include-content` when revising or audit
 the full requirement text, and `ancor core goal get <goal_id>` only when you need one
 specific goal's full objective or result payload.
 
-Reads are always safe. Every formal mutation is **proposal-only**: it writes a frozen
-confirmation file and returns a `confirmation.reference`; it does not commit.
+Reads are always safe. Every formal mutation and coordinator signal (`ancor core signal`)
+is **proposal-only**: it writes a frozen confirmation file and returns a
+`confirmation.reference`; it does not commit until `ancor core change commit <reference>`.
 
 ## Proposal and confirmation flow
 
@@ -99,8 +101,8 @@ These are user-facing commands; map them to the contract above.
 - `/ancor accept <request>` — `ancor core request accept <request>`, then show
   the confirmation file and commit the `confirmation.reference` after the user confirms.
 - `/ancor create <request intent>` — propose creation with
-  `ancor core request create` or `ancor core change propose`.
-- `/ancor revise <request> <change request>` — `ancor core request revise`.
+  `ancor core request create` (pass `--priority high|medium|low` or `"priority"` in JSON when specified; defaults to `medium`) or `ancor core change propose`.
+- `/ancor revise <request> <change request>` — `ancor core request revise` (or `ancor core request priority <request> <high|medium|low>` when only changing priority).
 - `/ancor help` — list these forms.
 
 Do not use `question answer` or `notification respond` as agent mutation paths;

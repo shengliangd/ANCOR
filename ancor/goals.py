@@ -861,6 +861,7 @@ class GoalStore:
             return {
                 'request_id': req['id'],
                 'title': req['title'],
+                'priority': req.get('priority') or 'medium',
                 'status': req['status'],
                 'generation': req['generation'],
                 'content_mode': req['content_mode'],
@@ -1658,10 +1659,22 @@ class GoalStore:
     def goals_needing_wake(self) -> list[dict]:
         with self.store._readonly() as db:
             rows = db.execute(
-                "SELECT * FROM active_goals WHERE status='running' AND needs_wake=1 "
-                '''AND pid IS NULL AND NOT EXISTS (SELECT 1 FROM goal_stop_intents s WHERE s.goal_id=active_goals.goal_id) AND NOT EXISTS (
+                "SELECT active_goals.* FROM active_goals "
+                "LEFT JOIN requests r ON r.id = active_goals.request_id "
+                "WHERE active_goals.status='running' AND active_goals.needs_wake=1 "
+                '''AND active_goals.pid IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM goal_stop_intents s WHERE s.goal_id=active_goals.goal_id
+                ) AND NOT EXISTS (
                     SELECT 1 FROM goal_run_failures f WHERE f.goal_id=active_goals.goal_id
-                    AND f.retry_at > ?) ORDER BY created_at, goal_id''', (float(self.clock()),)).fetchall()
+                    AND f.retry_at > ?
+                ) ORDER BY CASE r.priority
+                    WHEN 'high' THEN 0
+                    WHEN 'medium' THEN 1
+                    WHEN 'low' THEN 2
+                    ELSE 1
+                END, active_goals.created_at, active_goals.goal_id''',
+                (float(self.clock()),),
+            ).fetchall()
             return [_decode_goal(r) for r in rows]
 
     def total_active_usage(self) -> dict:

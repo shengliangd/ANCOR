@@ -87,15 +87,16 @@ def register_core_parser(subparsers) -> None:
         epilog=(
             'JSON shape (canonical):\n'
             '  {"title": "Short result",\n'
+            '   "priority": "high | medium | low",\n'
             '   "fields": {"outcome": ["..."], "constraint": ["..."],\n'
             '              "advice": ["..."], "context": ["..."]},\n'
             '   "input": "the user\'s exact request text"}\n'
             '\n'
             'Flat top-level field lists are also accepted:\n'
-            '  {"title": "Short result", "outcome": ["..."]}\n'
+            '  {"title": "Short result", "priority": "high", "outcome": ["..."]}\n'
             '\n'
             'Examples:\n'
-            '  ancor core request create --title "Sync report" --outcome "CSV ready"\n'
+            '  ancor core request create --title "Sync report" --priority high --outcome "CSV ready"\n'
             '  ancor core request create --json \'{"title":"Sync report","fields":{"outcome":["CSV ready"]}}\'\n'
             '\n'
             'The command writes a confirmation file and returns its path and confirmation reference.\n'
@@ -105,10 +106,18 @@ def register_core_parser(subparsers) -> None:
     )
     r_create.add_argument('--json', dest='json_payload', default=None)
     r_create.add_argument('--title', default=None)
+    r_create.add_argument('--priority', choices=['high', 'medium', 'low'], default=None)
     r_create.add_argument('--outcome', action='append', default=[])
     r_create.add_argument('--constraint', action='append', default=[])
     r_create.add_argument('--advice', action='append', default=[])
     r_create.add_argument('--context', action='append', default=[])
+
+    r_prio = req_sub.add_parser(
+        'priority',
+        help='Propose changing request priority (high | medium | low); nothing is committed until confirmed',
+    )
+    r_prio.add_argument('request_id')
+    r_prio.add_argument('priority', choices=['high', 'medium', 'low'])
 
     r_rev = req_sub.add_parser(
         'revise',
@@ -297,7 +306,16 @@ def register_core_parser(subparsers) -> None:
     nf_resp.add_argument('--answer', required=True)
 
     # signal
-    sg = sub.add_parser('signal', help='Send an informational signal to Root')
+    sg = sub.add_parser(
+        'signal',
+        help='Propose an informational signal to Root; nothing is sent until confirmed',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            'The command writes a frozen confirmation file and returns its path and confirmation reference.\n'
+            'Commit only that proposal after the user confirms:\n'
+            '  ancor core change commit <reference>'
+        ),
+    )
     sg.add_argument('text')
 
     # visualize
@@ -353,20 +371,27 @@ def handle_core(args: argparse.Namespace) -> int:
         cref = args.confirmation_ref
         domain = args.core_domain
 
+        proposal_dir = getattr(args, 'proposal_dir', None)
+
+        def emit_proposal(proposal):
+            return _emit(core.proposal_view(proposal))
+
         if domain == 'overview':
             return _emit(core.overview(include_events=not args.no_events))
 
         if domain == 'signal':
-            return _emit(core.signal_send(args.text, actor=actor, confirmation_ref=cref))
+            proposal = core.signal_propose(
+                args.text,
+                actor=actor,
+                materialize=True,
+                out_dir=proposal_dir,
+            )
+            return emit_proposal(proposal)
 
         if domain == 'visualize':
             return _emit(core.visualize(request_id=args.request_id, output_path=args.output_path))
 
         action = args.core_action
-        proposal_dir = getattr(args, 'proposal_dir', None)
-
-        def emit_proposal(proposal):
-            return _emit(core.proposal_view(proposal))
 
         if domain == 'request':
             if action == 'list':
@@ -391,6 +416,7 @@ def handle_core(args: argparse.Namespace) -> int:
             if action == 'create':
                 payload = _read_json_arg(args.json_payload)
                 title = payload.get('title') or args.title
+                priority = payload.get('priority') if 'priority' in payload else args.priority
                 fields = payload.get('fields')
                 if fields is None:
                     fields = {}
@@ -407,9 +433,22 @@ def handle_core(args: argparse.Namespace) -> int:
                         'request create requires title and fields; '
                         'example: {"title":"...","fields":{"outcome":["..."]},"input":"..."} '
                         '(flat outcome/constraint/advice/context lists are accepted too)')
+                create_op: dict[str, Any] = {'op': 'create', 'title': title, 'fields': fields}
+                if priority is not None:
+                    create_op['priority'] = priority
                 proposal = core.change_propose(
-                    operations=[{'op': 'create', 'title': title, 'fields': fields}],
+                    operations=[create_op],
                     input_text=payload.get('input') or title,
+                    actor=actor,
+                    materialize=True,
+                    out_dir=proposal_dir,
+                )
+                return emit_proposal(proposal)
+            if action == 'priority':
+                proposal = core.change_propose(
+                    request_id=args.request_id,
+                    operations=[{'op': 'priority', 'priority': args.priority}],
+                    input_text=f'set priority to {args.priority}',
                     actor=actor,
                     materialize=True,
                     out_dir=proposal_dir,

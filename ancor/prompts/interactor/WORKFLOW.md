@@ -15,7 +15,7 @@ A slash command declares the operation the user wants; it is not authorization, 
 - `/ancor accept <request>` accepts the latest verified delivery.
 - `/ancor help` returns the eight command forms above.
 
-Do not advertise unlisted commands (there is no flat `/ancor-create` command and no `/ancor changes` command). Pausing, resuming, cancelling, granting, revoking, requesting changes, and sending a general signal remain available through explicit natural language.
+Do not advertise unlisted commands (there is no flat `/ancor-create` command and no `/ancor changes` command). Pausing, resuming, cancelling, changing priority, granting, revoking, requesting changes, and sending a general signal remain available through explicit natural language.
 
 ## Shared rules
 
@@ -44,7 +44,7 @@ Complete the intake before drafting or proposing a request.
 1. Apply the Request Standard included below before proposing anything.
 2. Decide whether the resolved intent is one coherent commitment boundary. If it contains independently acceptable deliverables, propose a split before drafting multiple requests.
 3. Draft a concise title plus outcome, constraint, advice, and context points, and run the standard's quality checks against the complete draft.
-4. Call `ancor_change_propose` with a `create` operation and the exact relevant user input.
+4. Call `ancor_change_propose` with a `create` operation (setting optional `priority` to `"high"`, `"medium"`, or `"low"` when specified by the user; omitted defaults to `"medium"`) and the exact relevant user input.
 5. Present and submit the returned confirmation exactly as required by the entry-point rules.
 
 After an interrupted submission, check the known proposal and existing requests before proposing creation again. A model or transport failure after confirmation does not undo a committed request; if the request already exists, read it back and continue.
@@ -57,7 +57,7 @@ After an interrupted submission, check the known proposal and existing requests 
 4. Build the complete implied request after the change and check the whole result against the Request Standard.
 5. Use current point version IDs and base versions from the request context. Replace, append, or invalidate only affected points and preserve unrelated requirements.
 6. Keep `input` as the user's exact relevant change request; do not encode model guesses or implementation choices as requirement changes.
-7. Call `ancor_change_propose` with the minimal correct operations. Include `resolve_question`, `grant`, or `revoke` only when explicitly required.
+7. Call `ancor_change_propose` with the minimal correct operations. Use `{"op": "priority", "priority": "high" | "medium" | "low"}` when changing request priority (updates `control_version` without advancing `generation`). Include `resolve_question`, `grant`, or `revoke` only when explicitly required.
 8. Follow the entry-point confirmation rules, then read back the request and report what changed in one short paragraph.
 
 ## /ancor

@@ -7,7 +7,7 @@ import json
 import time
 from uuid import uuid4
 
-from .request_contract import FIELDS
+from .request_contract import DEFAULT_PRIORITY, FIELDS, normalize_priority
 
 POINT_OPS = {'append', 'replace', 'invalidate'}
 CONTROL_OPS = {'pause', 'resume', 'cancel', 'accept', 'request_changes', 'grant', 'revoke'}
@@ -161,14 +161,15 @@ class Changes:
             raise ValueError('source object and nonempty operations required')
         if len(operations) > 200:
             raise ValueError('at most 200 operations per change')
-        allowed = POINT_OPS | CONTROL_OPS | {'create', 'title', 'reply', 'resolve_question'}
+        allowed = POINT_OPS | CONTROL_OPS | {'create', 'title', 'priority', 'reply', 'resolve_question'}
         for op in operations:
             if not isinstance(op, dict) or op.get('op') not in allowed:
                 raise ValueError('unknown change operation')
         shapes = {
-            'create': ({'title', 'fields'}, set()),
+            'create': ({'title', 'fields'}, {'priority'}),
             'append': ({'field', 'body'}, set()), 'replace': ({'version_id', 'body'}, {'field'}),
             'invalidate': ({'version_id'}, set()), 'title': ({'title'}, set()),
+            'priority': ({'priority'}, set()),
             'reply': ({'question_id', 'revision', 'body'}, set()),
             'resolve_question': ({'question_id', 'revision', 'reason'}, set()),
             **{a: ({'reason'}, set()) for a in ('pause', 'resume', 'cancel')},
@@ -182,6 +183,8 @@ class Changes:
             for key in ('revision', 'verification_id'):
                 if key in op and (type(op[key]) is not int or op[key] < 1):
                     raise ValueError(f'{key} must be a positive integer')
+            if 'priority' in op:
+                normalize_priority(op['priority'], default=None)
         lifecycle = [op for op in operations if op['op'] in {'pause', 'resume', 'cancel', 'accept', 'request_changes'}]
         if len(lifecycle) > 1:
             raise ValueError('at most one lifecycle action per change')
@@ -223,6 +226,8 @@ class Changes:
                 touched.update(('generation', 'control_version'))
             elif kind == 'title':
                 touched.update(('title_version', 'control_version'))
+            elif kind == 'priority':
+                touched.update(('control_version',))
             elif kind in CONTROL_OPS:
                 touched.update(('generation', 'control_version'))
             elif kind in {'reply', 'resolve_question'}:
@@ -244,10 +249,15 @@ class Changes:
                                             change['actor'], confirmation_reference)
             db.execute('UPDATE changes SET committed_at=?, confirmation_reference=?, result=? WHERE id=?',
                        (time.time(), confirmation_reference, encode(result), cid))
-            self._add_event(db, 'request.changed', {
+            event_payload = {
                 'request_id': rid, 'change_id': cid,
                 'generation': result['generation'],
-                'content_changed': result['content_changed']}, source_key='change:' + cid,
+                'content_changed': result['content_changed'],
+            }
+            if result.get('priority_changed'):
+                event_payload['priority_changed'] = True
+                event_payload['priority'] = result['priority']
+            self._add_event(db, 'request.changed', event_payload, source_key='change:' + cid,
                 acknowledged=not result['needs_coordination'])
             return result
 
@@ -257,14 +267,16 @@ class Changes:
         if creating:
             op = operations[0]
             title = self._title(op['title'])
+            priority = normalize_priority(op.get('priority'), default=DEFAULT_PRIORITY)
             db.execute('INSERT INTO drafts(id,title,brief) VALUES(?,?,?)', (cid, title, ''))
-            db.execute('INSERT INTO requests(id,draft_id,title,brief,confirmation_reference,status,content_mode) '
-                       "VALUES(?,?,?,'',?,'active','points')", (rid, cid, title, reference))
+            db.execute('INSERT INTO requests(id,draft_id,title,priority,brief,confirmation_reference,status,content_mode) '
+                       "VALUES(?,?,?,?,'',?,'active','points')", (rid, cid, title, priority, reference))
         req = self._get(db, 'requests', rid)
         title_only = all(op['op'] == 'title' for op in operations)
         if not title_only and (req['status'] in {'cancelled', 'invalidated', 'accepted'} or req['target_status'] is not None):
             raise ValueError('request is terminal or transitioning')
         content_changed, title_changed, control_changed = creating, False, False
+        priority_changed = False
         significant = False
         touched_points = set()
         question_revisions = {}
@@ -295,6 +307,14 @@ class Changes:
             elif kind == 'title':
                 db.execute('UPDATE requests SET title=? WHERE id=?', (self._title(op['title']), rid))
                 title_changed = True
+            elif kind == 'priority':
+                new_priority = normalize_priority(op['priority'], default=None)
+                cur_priority = self._get(db, 'requests', rid)['priority']
+                db.execute('UPDATE requests SET priority=? WHERE id=?', (new_priority, rid))
+                control_changed = True
+                if new_priority != cur_priority:
+                    priority_changed = True
+                    significant = True
             elif kind in {'reply', 'resolve_question'}:
                 q = self._get(db, 'questions', op['question_id'])
                 initial_revision = question_revisions.setdefault(q['id'], q['revision'])
@@ -372,6 +392,7 @@ class Changes:
             db.execute('UPDATE requests SET control_version=control_version+1 WHERE id=?', (rid,))
         current = self._get(db, 'requests', rid)
         return {'request_id': rid, 'change_id': cid, 'generation': current['generation'],
+                'priority': current['priority'], 'priority_changed': priority_changed,
                 'content_changed': content_changed, 'needs_coordination': content_changed or significant,
                 'status': current['status']}
 

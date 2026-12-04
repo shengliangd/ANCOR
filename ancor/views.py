@@ -68,6 +68,7 @@ def request_ref(request, progression=None, *, exact_via=False):
         'id': request['id'],
         'short_id': request['id'][:8],
         'title': request['title'],
+        'priority': request.get('priority') or 'medium',
         'status': request['status'],
         'replacement_of': request.get('replacement_of'),
     }
@@ -127,6 +128,7 @@ def awaiting_acceptances(requests, notifications):
         item = {
             'id': request_id,
             'title': request['title'],
+            'priority': request.get('priority') or 'medium',
             'status': 'awaiting_acceptance',
             'state': 'awaiting_human_acceptance',
             'reason': 'human_acceptance_pending',
@@ -167,6 +169,7 @@ def request_detail(request, draft=None, *, include_text=True, include_audit=True
         'id': request['id'],
         'short_id': request['id'][:8],
         'title': request['title'],
+        'priority': request.get('priority') or 'medium',
         'status': request['status'],
         'target_status': request.get('target_status'),
         'replacement_of': request.get('replacement_of'),

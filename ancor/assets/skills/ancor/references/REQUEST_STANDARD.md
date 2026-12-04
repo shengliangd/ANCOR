@@ -16,6 +16,10 @@ State the final result or decision in one short label. Prefer roughly 12 to 40 C
 
 The title must still describe the request after implementation details and progress are removed.
 
+### Priority
+
+Every request carries a first-class `priority` attribute (`high`, `medium`, or `low`; defaults to `medium`). Record relative scheduling urgency in `priority` rather than encoding "high priority" or "low priority" as an outcome or constraint point.
+
 ### Outcome
 
 Write observable results the user wants to receive. Normally use one to three outcome points. Split a request when outcomes can be accepted independently. Merge points that describe the same result from different angles.

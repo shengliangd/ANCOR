@@ -16,7 +16,7 @@ from ..backends import BackendRegistry
 from ..config import AncorConfig, _parse_categories, save_categories, save_web_active_preset
 from ..core_api import AncorCore
 from ..daemon import daemon_status
-from ..request_contract import FIELDS, LABELS
+from ..request_contract import DEFAULT_PRIORITY, FIELDS, LABELS, PRIORITIES, PRIORITY_LABELS, normalize_priority
 from ..views import actionable_notifications, notification_detail, request_detail
 from ..visualizer import judge_shares_model
 from .chat_relay import ChatRelay, list_harnesses
@@ -141,11 +141,13 @@ def _enrich_proposal(core: AncorCore, change_row: dict[str, Any]) -> dict[str, A
     rid = change_row.get('request_id')
     creating = bool(ops and ops[0].get('op') == 'create')
     req_title = ops[0].get('title', '新需求') if creating else ''
+    req_priority = normalize_priority(ops[0].get('priority'), default=DEFAULT_PRIORITY) if creating else DEFAULT_PRIORITY
     req_row = None
     if not creating and rid:
         try:
             req_row = core.store.get_request(rid)
             req_title = req_row.get('title', '')
+            req_priority = normalize_priority(req_row.get('priority'), default=DEFAULT_PRIORITY)
         except KeyError:
             req_row = None
 
@@ -155,7 +157,9 @@ def _enrich_proposal(core: AncorCore, change_row: dict[str, Any]) -> dict[str, A
         for op in ops:
             kind = op.get('op')
             item = dict(op)
-            if kind in {'replace', 'invalidate'} and op.get('version_id'):
+            if kind == 'priority' and req_row is not None:
+                item['old_priority'] = req_priority
+            elif kind in {'replace', 'invalidate'} and op.get('version_id'):
                 pt = db.execute(
                     'SELECT field, body, revision FROM point_versions WHERE version_id=?',
                     (op['version_id'],),
@@ -180,6 +184,7 @@ def _enrich_proposal(core: AncorCore, change_row: dict[str, Any]) -> dict[str, A
         'id': change_row['id'],
         'request_id': rid,
         'request_title': req_title,
+        'request_priority': req_priority,
         'kind': kind,
         'actor': change_row.get('actor') or 'web-interactor',
         'base': change_row.get('base') or {},
@@ -358,6 +363,7 @@ def create_web_router(
                 open_questions.append({
                     **q,
                     'request_title': req['title'] if req else '',
+                    'request_priority': (req.get('priority') or 'medium') if req else 'medium',
                 })
 
         acceptances = []
@@ -376,7 +382,13 @@ def create_web_router(
 
         q_ids = {q['id'] for q in open_questions}
         notifs = [
-            notification_detail(n)
+            {
+                **notification_detail(n),
+                'request_priority': (
+                    (req_by_id[n['request_id']].get('priority') or 'medium')
+                    if n.get('request_id') in req_by_id else 'medium'
+                ),
+            }
             for n in actionable_notifications(ancor_core._notifications())
             if n['kind'] == 'question' and n['id'] not in q_ids
             and n.get('request_id') not in paused_ids
@@ -410,6 +422,8 @@ def create_web_router(
             'resources': ancor_core.cluster_status(),
             'field_labels': LABELS,
             'field_order': list(FIELDS),
+            'priorities': list(PRIORITIES),
+            'priority_labels': PRIORITY_LABELS,
         }
 
     @router.get('/stream')

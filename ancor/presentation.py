@@ -3,7 +3,7 @@ from collections import Counter
 import json
 import re
 
-from .request_contract import FIELDS, LABELS
+from .request_contract import DEFAULT_PRIORITY, FIELDS, LABELS, PRIORITY_LABELS, normalize_priority
 
 FIELD_ORDER = FIELDS
 CONTENT_OPS = {'create', 'append', 'replace', 'invalidate', 'title'}
@@ -18,11 +18,16 @@ def change_confirmation(store, db, rid, operations, identifier):
     creating = operations[0]['op'] == 'create'
     request = None if creating else store._get(db, 'requests', rid)
     title = operations[0]['title'] if creating else request['title']
+    cur_priority = normalize_priority(
+        operations[0].get('priority') if creating else request.get('priority'),
+        default=DEFAULT_PRIORITY,
+    )
     verb = '创建请求' if creating else '更新请求'
     if len(operations) == 1:
         verb = {'accept': '验收请求', 'pause': '暂停请求', 'resume': '恢复请求',
                 'cancel': '取消请求', 'request_changes': '要求返工',
-                'reply': '回复问题', 'title': '修改请求名称'}.get(operations[0]['op'], verb)
+                'reply': '回复问题', 'title': '修改请求名称',
+                'priority': '调整请求优先级'}.get(operations[0]['op'], verb)
     lines = [f'**{verb}「{_literal(title)}」**']
     groups = {'内容变更': [], '授权调整': [], '问题处理': [], '状态与验收': []}
     questions = {}
@@ -52,7 +57,7 @@ def change_confirmation(store, db, rid, operations, identifier):
             item['label'] = f"新增{LABELS[op['field']]}"
         else:
             item['label'] = {
-                'create': '完整要求', 'title': '修改请求名称',
+                'create': '完整要求', 'title': '修改请求名称', 'priority': '修改优先级',
                 'grant': '授予授权', 'revoke': '撤回授权',
                 'pause': '暂停推进此请求', 'resume': '恢复推进此请求', 'cancel': '取消此请求',
                 'request_changes': '将交付退回继续处理', 'accept': '接受本次已验证的交付',
@@ -100,6 +105,7 @@ def change_confirmation(store, db, rid, operations, identifier):
             op = item['op']
             kind = op['op']
             if kind == 'create':
+                value('优先级：', f'{PRIORITY_LABELS[cur_priority]}优')
                 for field in FIELD_ORDER:
                     for index, text in enumerate(op['fields'].get(field, []), 1):
                         value(f'{LABELS[field]} {index}：', text)
@@ -117,6 +123,11 @@ def change_confirmation(store, db, rid, operations, identifier):
                 value('原名称：', title)
                 value('新名称：', op['title'])
                 title = op['title']
+            elif kind == 'priority':
+                new_priority = normalize_priority(op['priority'], default=DEFAULT_PRIORITY)
+                value('原优先级：', f'{PRIORITY_LABELS[cur_priority]}优')
+                value('新优先级：', f'{PRIORITY_LABELS[new_priority]}优')
+                cur_priority = new_priority
             elif kind in {'reply', 'resolve_question'}:
                 value('问题：', item['question']['body'])
                 replies, reason = item['replies'], item['resolution']
@@ -173,5 +184,35 @@ def change_confirmation(store, db, rid, operations, identifier):
     if content_changed:
         lines.extend(['确认后，协调者会评估这些要求，并据此安排或调整工作。', ''])
     lines.extend(['请确认以上内容。', '', f'确认单：{identifier[:12]}'])
+    return {'questions': [{'question': '\n'.join(lines),
+                           'choices': ['暂不提交', '确认提交'], 'multi_select': False}]}
+
+
+def signal_confirmation(proposal):
+    identifier = str(proposal['id'])
+    text = str(proposal['text'])
+    lines = [
+        '**发送提醒给协调者**',
+        '',
+        '---',
+        '',
+        '### 提醒内容',
+        '',
+    ]
+    for line in text.split('\n'):
+        escaped = _literal(line)
+        lines.append('> ' + escaped + '  ' if escaped else '>')
+    lines.extend([
+        '',
+        '---',
+        '',
+        '**提交说明**',
+        '',
+        '确认后，该提醒将作为补充信息发送给协调者（不会直接修改正式需求条目）。',
+        '',
+        '请确认以上内容。',
+        '',
+        f'确认单：{identifier[:12]}',
+    ])
     return {'questions': [{'question': '\n'.join(lines),
                            'choices': ['暂不提交', '确认提交'], 'multi_select': False}]}

@@ -28,3 +28,30 @@ FIELD_SPECS = (
 FIELDS = tuple(field for field, _label, _description in FIELD_SPECS)
 LABELS = {field: label for field, label, _description in FIELD_SPECS}
 DESCRIPTIONS = {field: description for field, _label, description in FIELD_SPECS}
+
+PRIORITIES = ('high', 'medium', 'low')
+DEFAULT_PRIORITY = 'medium'
+PRIORITY_LABELS = {
+    'high': '高',
+    'medium': '中',
+    'low': '低',
+}
+PRIORITY_RANK = {
+    'high': 0,
+    'medium': 1,
+    'low': 2,
+}
+
+
+def normalize_priority(value, *, default: str | None = DEFAULT_PRIORITY) -> str:
+    """Validate and canonicalize a request priority ('high' | 'medium' | 'low')."""
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    if not isinstance(value, str):
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    cleaned = value.strip().lower()
+    if cleaned not in PRIORITIES:
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    return cleaned

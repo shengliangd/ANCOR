@@ -477,6 +477,53 @@ class AncorCore:
         req_id = str(change.get('request_id') or '').strip()
         return f'{base}/?request={req_id}' if req_id else base
 
+    def _signal_web_url(self, proposal_id: str) -> str | None:
+        base = (self.config.web.public_url or '').strip().rstrip('/')
+        if not base:
+            return None
+        return f'{base}/review/signals/{proposal_id}'
+
+    @staticmethod
+    def _signal_as_change(proposal: dict) -> dict:
+        return {
+            'id': proposal['id'],
+            'signal_id': proposal['id'],
+            'request_id': None,
+            'operations': [{'op': 'signal'}],
+            'source': {'kind': 'signal', 'source': proposal['source'], 'text': proposal['text']},
+            'actor': proposal['source'],
+            'created_at': proposal['created_at'],
+            'committed_at': proposal.get('committed_at'),
+            'confirmation_reference': proposal.get('confirmation_reference'),
+        }
+
+    def _with_signal_confirmation(
+        self,
+        proposal: dict,
+        *,
+        out_dir: str | Path | None = None,
+        write: bool = True,
+    ) -> dict:
+        from .presentation import signal_confirmation
+
+        change = self._signal_as_change(proposal)
+        presentation = signal_confirmation(proposal)
+        if write:
+            confirmation = write_proposal_file(
+                change,
+                presentation,
+                out_dir=out_dir,
+                title='',
+                web_url=self._signal_web_url(proposal['id']),
+            )
+        else:
+            confirmation = {
+                'reference': proposal['id'][:12],
+                'title': '',
+                'summary': build_proposal_summary(change, title=''),
+            }
+        return {**change, 'confirmation': confirmation}
+
     def _with_confirmation(
         self,
         change: dict,
@@ -507,11 +554,15 @@ class AncorCore:
     def proposal_view(self, change: dict) -> dict:
         """Compact proposal payload for agents: no full operations, no prose."""
         if 'confirmation' not in change:
-            change = self._with_confirmation(change, write=False)
+            if change.get('signal_id'):
+                proposal = self.store.get_signal_proposal(change['signal_id'])
+                change = self._with_signal_confirmation(proposal, write=False)
+            else:
+                change = self._with_confirmation(change, write=False)
         operations = change.get('operations') or []
         kinds = sorted({str(op.get('op')) for op in operations if isinstance(op, dict)})
         status = 'committed' if change.get('committed_at') else 'awaiting_confirmation'
-        return {
+        view = {
             'status': status,
             'change_id': change['id'],
             'request_id': change.get('request_id'),
@@ -523,6 +574,9 @@ class AncorCore:
             },
             'confirmation': change.get('confirmation') or {},
         }
+        if change.get('signal_id'):
+            view['signal_id'] = change['signal_id']
+        return view
 
     def change_materialize(
         self,
@@ -530,7 +584,11 @@ class AncorCore:
         *,
         out_dir: str | Path | None = None,
     ) -> dict:
-        cid = self._resolve_change(reference)
+        try:
+            cid = self._resolve_change(reference)
+        except KeyError:
+            proposal = self.store.get_signal_proposal(reference)
+            return self._with_signal_confirmation(proposal, out_dir=out_dir, write=True)['confirmation']
         change = self.store.get_change(cid)
         presentation = self.store.change_presentation_args(cid)
         if presentation is None:
@@ -550,7 +608,10 @@ class AncorCore:
         actor: str = 'ancor-core',
         confirmation_ref: str | None = None,
     ) -> dict:
-        cid = self._resolve_change(change_id)
+        try:
+            cid = self._resolve_change(change_id)
+        except KeyError:
+            return self.signal_commit(change_id, actor=actor, confirmation_ref=confirmation_ref)
         try:
             ref = self.store.change_presentation_reference(cid)
         except ValueError:
@@ -569,7 +630,10 @@ class AncorCore:
         return {**res, 'confirmation_reference': ref, 'short_id': cid[:8]}
 
     def change_get(self, change_id: str) -> dict:
-        return self.store.get_change(self._resolve_change(change_id))
+        try:
+            return self.store.get_change(self._resolve_change(change_id))
+        except KeyError:
+            return self._signal_as_change(self.store.get_signal_proposal(change_id))
 
 
     def change_history(
@@ -588,16 +652,36 @@ class AncorCore:
         *,
         title: str,
         fields: dict[str, list[str]],
+        priority: str | None = None,
         input_text: str | None = None,
         actor: str = 'ancor-core',
         confirmation_ref: str | None = None,
     ) -> dict:
+        create_op: dict[str, Any] = {'op': 'create', 'title': title, 'fields': fields}
+        if priority is not None:
+            create_op['priority'] = priority
         proposal = self.change_propose(
-            operations=[{'op': 'create', 'title': title, 'fields': fields}],
+            operations=[create_op],
             input_text=input_text or title,
             actor=actor,
         )
         return self.change_commit(proposal['id'], actor=actor, confirmation_ref=confirmation_ref)
+
+    def request_priority(
+        self,
+        request_id: str,
+        *,
+        priority: str,
+        actor: str = 'ancor-core',
+        confirmation_ref: str | None = None,
+    ) -> dict:
+        return self.request_revise(
+            request_id,
+            operations=[{'op': 'priority', 'priority': priority}],
+            input_text=f'priority:{priority}',
+            actor=actor,
+            confirmation_ref=confirmation_ref,
+        )
 
     def request_revise(
         self,
@@ -722,6 +806,41 @@ class AncorCore:
                 'outcome': 'queued' if request.get('target_status') else 'completed'}
 
     # --- Signals ---
+
+    def signal_propose(
+        self,
+        text: str,
+        *,
+        actor: str = 'ancor-core',
+        materialize: bool = False,
+        out_dir: str | Path | None = None,
+    ) -> dict:
+        proposal = self.store.propose_signal(text, actor)
+        if materialize:
+            return self._with_signal_confirmation(proposal, out_dir=out_dir, write=True)
+        return self._signal_as_change(proposal)
+
+    def signal_commit(
+        self,
+        identifier: str,
+        *,
+        actor: str = 'ancor-core',
+        confirmation_ref: str | None = None,
+    ) -> dict:
+        sid = self.store.resolve_signal_proposal_id(identifier)
+        ref = sid[:12]
+        provided = (confirmation_ref or '').strip()
+        if provided and provided != ref:
+            raise ValueError('confirmation reference does not match the proposal')
+        event = self.store.confirm_signal(sid, ref)
+        return {
+            'status': 'committed',
+            'signal_id': sid,
+            'change_id': sid,
+            'short_id': sid[:8],
+            'confirmation_reference': ref,
+            'event': event,
+        }
 
     def signal_send(
         self,

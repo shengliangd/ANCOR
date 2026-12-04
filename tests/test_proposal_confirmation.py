@@ -196,3 +196,62 @@ def test_default_proposal_dir_uses_home_not_cwd(tmp_path, monkeypatch):
     monkeypatch.delenv('ANCOR_PROPOSAL_DIR', raising=False)
     monkeypatch.chdir(tmp_path)
     assert proposal_dir() == (fake_home / '.ancor' / 'proposals').resolve()
+
+
+def test_cli_signal_is_proposal_only_and_commits_frozen_reference(tmp_path, capsys):
+    db = str(tmp_path / 'requests.db')
+    proposals = tmp_path / 'proposals'
+    core = _core(db)
+
+    rc, proposal = _run_cli(
+        db, proposals, capsys,
+        'signal', 'Heads up: cluster A is under maintenance',
+    )
+    assert rc == 0
+    assert proposal['status'] == 'awaiting_confirmation'
+    assert proposal['summary']['kinds'] == ['signal']
+    assert 'Heads up' not in json.dumps(proposal)
+    assert core.store.pending_events() == []
+
+    confirmation = proposal['confirmation']
+    ref = confirmation['reference']
+    path = Path(confirmation['path'])
+    assert path.is_file()
+    assert path.stat().st_mode & 0o777 == 0o444
+    assert '发送信号' in confirmation['summary']
+    assert f'/review/signals/{proposal["signal_id"]}' in confirmation.get('web_url', '')
+    rendered = path.read_text(encoding='utf-8')
+    assert ref in rendered
+    assert 'cluster A is under maintenance' in rendered
+
+    # `change file` can regenerate a deleted signal confirmation file, and `change get` resolves it.
+    path.unlink()
+    rc, regen = _run_cli(db, proposals, capsys, 'change', 'file', ref)
+    assert rc == 0
+    assert Path(regen['path']).is_file()
+    assert regen['hash'] == confirmation['hash']
+
+    rc, fetched = _run_cli(db, proposals, capsys, 'change', 'get', ref)
+    assert rc == 0
+    assert fetched['id'] == proposal['signal_id']
+    assert fetched['committed_at'] is None
+
+    with pytest.raises(ValueError, match='does not match'):
+        core.change_commit(ref, confirmation_ref='bogus')
+    assert core.store.pending_events() == []
+
+    rc, committed = _run_cli(db, proposals, capsys, 'change', 'commit', ref)
+    assert rc == 0
+    assert committed['status'] == 'committed'
+    assert committed['confirmation_reference'] == ref
+    events = core.store.pending_events()
+    assert len(events) == 1
+    assert events[0]['kind'] == 'interactor.signal'
+    assert events[0]['payload']['text'] == 'Heads up: cluster A is under maintenance'
+    assert events[0]['payload']['confirmation_reference'] == ref
+
+    # Committing the same reference again is idempotent, and status updates to committed.
+    again = core.change_commit(ref)
+    assert again['event']['id'] == events[0]['id']
+    assert len(core.store.pending_events()) == 1
+    assert core.change_get(ref)['committed_at'] is not None

@@ -17,9 +17,9 @@ This document may name ANCOR MCP tools. If your entry exposes only the `ancor` C
 | `ancor_request_pause_propose` / `resume` / `cancel` | `ancor core request pause|resume|cancel <id> --reason ...` |
 | `ancor_request_accept_propose` | `ancor core request accept <id>` |
 | `ancor_request_changes_propose` | `ancor core request request-changes <id> --feedback ...` |
-| `ancor_signal_propose` | `ancor core signal <text>` (informational) |
+| `ancor_signal_propose` | `ancor core signal <text>` |
 
-Reads are always safe. Every formal mutation is proposal-only: it writes a frozen confirmation file and returns a `confirmation.reference`; it does not commit.
+Reads are always safe. Every formal mutation and coordinator signal (`ancor core signal`) is proposal-only: it writes a frozen confirmation file and returns a `confirmation.reference`; it does not commit until `ancor core change commit <reference>`.
 
 ## Proposal protocol
 

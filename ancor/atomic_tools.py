@@ -1,10 +1,11 @@
 """Role-scoped interface to atomic changes and durable questions."""
 from .changes import envelope
-from .request_contract import DESCRIPTIONS, FIELDS
+from .request_contract import DESCRIPTIONS, FIELDS, PRIORITIES
 
 TEXT = {'type': 'string', 'minLength': 1}
 INTEGER = {'type': 'integer', 'minimum': 1}
 STRINGS = {'type': 'array', 'items': TEXT}
+PRIORITY = {'type': 'string', 'enum': list(PRIORITIES)}
 
 
 def interfaces(service, *, interactor, coordinator):
@@ -21,11 +22,12 @@ def interfaces(service, *, interactor, coordinator):
                 'required': ['op', *required], 'additionalProperties': False}
 
     ops = [
-        operation('create', {'title': TEXT, 'fields': fields}, ['title', 'fields']),
+        operation('create', {'title': TEXT, 'priority': PRIORITY, 'fields': fields}, ['title', 'fields']),
         operation('append', {'field': {'enum': list(FIELDS)}, 'body': TEXT}, ['field', 'body']),
         operation('replace', {'version_id': TEXT, 'field': {'enum': list(FIELDS)}, 'body': TEXT}, ['version_id', 'body']),
         operation('invalidate', {'version_id': TEXT}, ['version_id']),
         operation('title', {'title': TEXT}, ['title']),
+        operation('priority', {'priority': PRIORITY}, ['priority']),
         operation('reply', {'question_id': TEXT, 'revision': INTEGER, 'body': TEXT}, ['question_id', 'revision', 'body']),
         operation('resolve_question', {'question_id': TEXT, 'revision': INTEGER, 'reason': TEXT}, ['question_id', 'revision', 'reason']),
         *[operation(a, {'reason': TEXT}, ['reason']) for a in ('pause', 'resume', 'cancel')],

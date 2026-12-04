@@ -29,7 +29,7 @@ class Store(Changes):
                 raise RuntimeError('Unsupported ANCOR schema; automatic migration is not supported')
             require_columns(db, 'drafts', ('title', 'summary'))
             require_columns(db, 'requests', (
-                'title', 'target_status', 'content_mode', 'generation', 'title_version',
+                'title', 'priority', 'target_status', 'content_mode', 'generation', 'title_version',
                 'control_version', 'notes_version', 'observed_generation', 'verification_id',
             ))
             require_columns(db, 'note_versions', (
@@ -49,6 +49,7 @@ class Store(Changes):
                 CREATE TABLE IF NOT EXISTS requests (
                     id TEXT PRIMARY KEY, draft_id TEXT UNIQUE NOT NULL,
                     title TEXT NOT NULL,
+                    priority TEXT NOT NULL DEFAULT 'medium',
                     brief TEXT NOT NULL,
                     replacement_of TEXT, confirmation_reference TEXT NOT NULL,
                     status TEXT NOT NULL, target_status TEXT,
@@ -483,12 +484,51 @@ class Store(Changes):
                        (identifier, text, source, time.time()))
         return self.get_signal_proposal(identifier)
 
+    @staticmethod
+    def _signal_proposal_row(db, row):
+        proposal = dict(row)
+        ev = db.execute(
+            'SELECT payload FROM events WHERE source_key=?',
+            ('signal:' + proposal['id'],),
+        ).fetchone()
+        if ev is not None:
+            payload = json.loads(ev['payload'])
+            proposal['committed_at'] = payload.get('created_at')
+            proposal['confirmation_reference'] = payload.get('confirmation_reference')
+        else:
+            proposal['committed_at'] = None
+            proposal['confirmation_reference'] = None
+        return proposal
+
+    def resolve_signal_proposal_id(self, identifier):
+        """Resolve a full signal proposal ID or its frozen 12-character confirmation reference."""
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise KeyError(identifier)
+        value = identifier.strip()
+        with self._readonly() as db:
+            row = db.execute('SELECT id FROM signal_proposals WHERE id=?', (value,)).fetchone()
+            if row is not None:
+                return row['id']
+            if len(value) != 12:
+                raise KeyError(identifier)
+            pattern = value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+            rows = db.execute(
+                "SELECT id FROM signal_proposals WHERE id LIKE ? ESCAPE '\\' ORDER BY id LIMIT 2",
+                (pattern,),
+            ).fetchall()
+        if not rows:
+            raise KeyError(identifier)
+        if len(rows) > 1:
+            raise ValueError(f'ambiguous signal confirmation reference {value!r}')
+        return rows[0]['id']
+
     def get_signal_proposal(self, identifier):
-        with self._transaction() as db:
-            row = db.execute('SELECT * FROM signal_proposals WHERE id=?', (identifier,)).fetchone()
+        sid = self.resolve_signal_proposal_id(identifier)
+        with self._readonly() as db:
+            row = db.execute('SELECT * FROM signal_proposals WHERE id=?', (sid,)).fetchone()
             if row is None:
                 raise KeyError(identifier)
-            return dict(row)
+            return self._signal_proposal_row(db, row)
 
     def confirm_signal(self, identifier, reference):
         self._text(reference)
