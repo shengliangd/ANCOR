@@ -27,5 +27,5 @@
   <rect x="165.17" y="89.36" width="2.55" height="1.28" rx="1.5" fill="#1B9AAA"/>
   <rect x="165.17" y="93.40" width="2.55" height="1.28" rx="1.5" fill="#1B9AAA"/>
   <text x="196" y="92" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="62" font-weight="800" letter-spacing="8" fill="#16324F">ANCOR</text>
-  <text x="199" y="124" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Noto Sans SC,sans-serif" font-size="18" font-weight="500" letter-spacing="2" fill="#4B5D73">人–AI 协作系统 · HUMAN–AI COLLABORATION SYSTEM</text>
+  <text x="199" y="124" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="16" font-weight="500" letter-spacing="1.6" fill="#4B5D73">HUMAN–AI COLLABORATION SYSTEM</text>
 </svg>
