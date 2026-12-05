@@ -6,12 +6,12 @@
 # configuration or environment.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/shengliangd/ANCOR-Hermes/dev/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/shengliangd/ANCOR/main/scripts/install.sh | bash
 #   bash scripts/install.sh [--editable /path/to/repo] [--ref main] [--upgrade] [--uninstall] [--purge]
 set -euo pipefail
 
-REPO_URL="${ANCOR_REPO_URL:-https://github.com/shengliangd/ANCOR-Hermes.git}"
-REF="${ANCOR_REF:-dev}"
+REPO_URL="${ANCOR_REPO_URL:-https://github.com/shengliangd/ANCOR.git}"
+REF="${ANCOR_REF:-main}"
 ANCOR_HOME="${ANCOR_HOME:-$HOME/.ancor}"
 BIN_DIR="${ANCOR_BIN_DIR:-$HOME/.local/bin}"
 VENV_DIR="$ANCOR_HOME/venv"
