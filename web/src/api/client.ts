@@ -69,6 +69,11 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  renameRequest: (id: string, title: string) =>
+    reqJSON<{ request_id: string; title: string; previous_title: string; title_version: number; changed: boolean }>(
+      `/requests/${encodeURIComponent(id)}/title`,
+      { method: 'PATCH', body: JSON.stringify({ title }) },
+    ),
   acceptRequest: (id: string) => reqJSON<Record<string, any>>(`/requests/${encodeURIComponent(id)}/accept`, { method: 'POST' }),
   artifactURL: (id: string, path: string) => `${BASE}/requests/${encodeURIComponent(id)}/artifact?${new URLSearchParams({ path })}`,
   previewArtifact: (id: string, path: string) => reqJSON<{ content: string; truncated: boolean }>(
@@ -131,7 +136,15 @@ export const api = {
   memoryWrite: (payload: { path: string; content: string; expected_hash?: string }) =>
     reqJSON<Record<string, any>>('/memory/doc', { method: 'PUT', body: JSON.stringify(payload) }),
 
-  chatHarnesses: () => reqJSON<{ items: HarnessOption[]; default_id: string }>('/chat/harnesses'),
+  chatHarnesses: () => reqJSON<{ items: HarnessOption[]; default_id: string; default_workspace?: string }>('/chat/harnesses'),
+
+  chatModels: (presetId?: string, refresh = false) => {
+    const params = new URLSearchParams();
+    if (presetId) params.set('preset_id', presetId);
+    if (refresh) params.set('refresh', 'true');
+    const qs = params.toString();
+    return reqJSON<import('../types').BackendModelsPayload>(qs ? `/chat/models?${qs}` : '/chat/models');
+  },
 
   setActiveHarness: (presetId: string) =>
     reqJSON<{ preset_id: string; persisted: boolean }>('/chat/harness', {
@@ -153,8 +166,87 @@ export const api = {
     request_id?: string | null;
     question_id?: string | null;
     harness_preset_id?: string | null;
+    mode?: 'ancor' | 'workspace';
+    cwd?: string | null;
     force_new?: boolean;
   }) => reqJSON<ChatThread>('/chat/threads', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateThread: (
+    threadId: string,
+    payload: { mode?: 'ancor' | 'workspace'; cwd?: string | null; model?: string | null; reasoning_effort?: string | null }
+  ) =>
+    reqJSON<ChatThread>(`/chat/threads/${encodeURIComponent(threadId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  uploadThreadAttachment: (
+    threadId: string,
+    payload: { filename: string; mime: string; data_base64: string }
+  ) =>
+    reqJSON<{ id: string; name: string; mime: string; size: number; path: string; url: string }>(
+      `/chat/threads/${encodeURIComponent(threadId)}/uploads`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  recallThreadMessage: (threadId: string, messageId: number) =>
+    reqJSON<{
+      thread_id: string;
+      truncated_from_id: number;
+      deleted_count: number;
+      turns_removed: number;
+      rollback_strategy: string;
+      discarded_proposal_ids: string[];
+      retained_committed_proposal_ids: string[];
+    }>(`/chat/threads/${encodeURIComponent(threadId)}/messages/${messageId}/recall`, {
+      method: 'POST',
+    }),
+
+  async editThreadMessage(
+    threadId: string,
+    messageId: number,
+    payload: { content: string; preset_id?: string | null; client_message_id: string; attachments?: Array<Record<string, any>> },
+    onEvent: (ev: Record<string, any>) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const res = await fetch(`${BASE}/chat/threads/${encodeURIComponent(threadId)}/messages/${messageId}/edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.detail) detail = j.detail;
+      } catch {
+        /* ignore */
+      }
+      throw new Error(detail);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() || '';
+      for (const chunk of chunks) {
+        for (const line of chunk.split('\n')) {
+          if (line.startsWith('data: ')) {
+            try {
+              onEvent(JSON.parse(line.slice(6)));
+            } catch {
+              /* ignore malformed frame */
+            }
+          }
+        }
+      }
+    }
+  },
 
   getThreadMessages: (threadId: string) =>
     reqJSON<{
@@ -207,7 +299,7 @@ export const api = {
 
   async streamThreadMessage(
     threadId: string,
-    payload: { content: string; preset_id?: string | null; client_message_id: string },
+    payload: { content: string; preset_id?: string | null; client_message_id: string; attachments?: Array<Record<string, any>> },
     onEvent: (ev: Record<string, any>) => void,
     signal?: AbortSignal
   ): Promise<void> {

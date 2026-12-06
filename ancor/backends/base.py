@@ -99,6 +99,8 @@ class ChatStreamEvent:
     tool_args: Any = None
     tool_result: Any = None
     error: str | None = None
+    item_id: str | None = None
+    usage: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,13 @@ class LaunchSpec:
     cwd: Path | None = None
     writable_dirs: list[Path] = field(default_factory=list)
     mcp_auto_approve: bool = False
+    # Explicit read-only override: None falls back to role-based default (root/judge/interactor).
+    read_only: bool | None = None
+    # Real local image file paths to pass to multimodal-capable backends.
+    images: list[Path] = field(default_factory=list)
+    # Optional per-turn / per-thread model & reasoning effort overrides.
+    model: str | None = None
+    reasoning_effort: str | None = None
     # The interaction owner is independent of the CLI used to run the agent.
     entry_point: Literal['web', 'runtime'] | None = None
 

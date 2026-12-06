@@ -438,6 +438,9 @@ export function RequestsView({
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [expandedQuestionId, setExpandedQuestionId] = useState<string | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [renamingTitle, setRenamingTitle] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const req = detail?.request.id === selectedReqId ? detail.request : undefined;
@@ -451,6 +454,8 @@ export function RequestsView({
     lastInitializedReq.current = req.id;
     setViewingGen(null);
     setViewingDeliveryId(null);
+    setEditingTitle(false);
+    setTitleDraft(req.title);
     if ((req.status === 'awaiting_acceptance' || req.status === 'accepted') && artifactsCount > 0) {
       setSubTab('artifacts');
     } else {
@@ -646,6 +651,45 @@ export function RequestsView({
       onToast(`提交失败：${err?.message || err}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  function startTitleEdit() {
+    if (!req) return;
+    setTitleDraft(req.title);
+    setEditingTitle(true);
+  }
+
+  function cancelTitleEdit() {
+    setEditingTitle(false);
+    if (req) setTitleDraft(req.title);
+  }
+
+  async function saveTitleEdit() {
+    if (!req || renamingTitle) return;
+    const next = titleDraft.trim();
+    if (!next) {
+      onToast('需求名称不能为空');
+      return;
+    }
+    if (next.length > 80) {
+      onToast('需求名称不能超过 80 个字符');
+      return;
+    }
+    if (next === req.title) {
+      setEditingTitle(false);
+      return;
+    }
+    setRenamingTitle(true);
+    try {
+      await api.renameRequest(req.id, next);
+      setEditingTitle(false);
+      onToast('已更新需求名称');
+      onRefresh();
+    } catch (err: any) {
+      onToast(`改名失败：${err?.message || err}`);
+    } finally {
+      setRenamingTitle(false);
     }
   }
 
@@ -1257,9 +1301,56 @@ export function RequestsView({
                         </span>
                       )}
                     </div>
-                    <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, lineHeight: 1.35, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
-                      {req.title}
-                    </h2>
+                    {editingTitle ? (
+                      <form
+                        onSubmit={(e) => { e.preventDefault(); void saveTitleEdit(); }}
+                        style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 }}
+                      >
+                        <input
+                          type="text"
+                          className="input"
+                          aria-label="需求名称"
+                          value={titleDraft}
+                          maxLength={80}
+                          autoFocus
+                          disabled={renamingTitle}
+                          onChange={(e) => setTitleDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelTitleEdit();
+                            }
+                          }}
+                          style={{ fontSize: 16, fontWeight: 600, padding: '4px 10px', minWidth: 220, flex: '1 1 260px' }}
+                        />
+                        <button type="submit" className="btn btn-sm btn-primary" disabled={renamingTitle || !titleDraft.trim()}>
+                          {renamingTitle ? '保存中…' : '保存'}
+                        </button>
+                        <button type="button" className="btn btn-sm btn-ghost" disabled={renamingTitle} onClick={cancelTitleEdit}>
+                          取消
+                        </button>
+                      </form>
+                    ) : (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <h2
+                          style={{ margin: 0, fontSize: 18, fontWeight: 700, lineHeight: 1.35, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}
+                          onDoubleClick={startTitleEdit}
+                          title="双击修改需求名称（仅用于展示，不影响运行）"
+                        >
+                          {req.title}
+                        </h2>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost btn-icon"
+                          aria-label="修改需求名称"
+                          title="修改需求名称（仅用于展示，不影响运行）"
+                          onClick={startTitleEdit}
+                          style={{ flexShrink: 0, opacity: 0.7 }}
+                        >
+                          {Icons.edit}
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowHistoryModal(true)}>

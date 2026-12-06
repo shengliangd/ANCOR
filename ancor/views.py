@@ -62,16 +62,17 @@ def event_exact_via(event_id):
     return {'tool': 'ancor_event_get', 'args': {'event_id': event_id}}
 
 
-def request_ref(request, progression=None, *, exact_via=False):
+def request_ref(request, progression=None, *, exact_via=False, include_title=True):
     """Identity and health for one request in a collection."""
     item = {
         'id': request['id'],
         'short_id': request['id'][:8],
-        'title': request['title'],
         'priority': request.get('priority') or 'medium',
         'status': request['status'],
         'replacement_of': request.get('replacement_of'),
     }
+    if include_title:
+        item['title'] = request['title']
     for key in ('generation', 'observed_generation'):
         if key in request:
             item[key] = request[key]
@@ -109,7 +110,7 @@ def completion_id(request):
     return base
 
 
-def awaiting_acceptances(requests, notifications):
+def awaiting_acceptances(requests, notifications, *, include_title=True):
     """Requests whose coordinator-verified result needs the human's decision."""
     waiting = {request['id']: request for request in requests or ()
                if request.get('status') == 'awaiting_acceptance'}
@@ -127,7 +128,6 @@ def awaiting_acceptances(requests, notifications):
             row.get('message') if row else None, DEFAULT_PREVIEW_CHARS)
         item = {
             'id': request_id,
-            'title': request['title'],
             'priority': request.get('priority') or 'medium',
             'status': 'awaiting_acceptance',
             'state': 'awaiting_human_acceptance',
@@ -147,6 +147,8 @@ def awaiting_acceptances(requests, notifications):
                          'feedback': '<exact human change request>'},
             },
         }
+        if include_title:
+            item['title'] = request['title']
         if row is not None:
             item['notice_state'] = row.get('state')
             item['notice_delivered'] = row.get('state') == 'sent'
@@ -163,18 +165,21 @@ def awaiting_acceptances(requests, notifications):
     return items
 
 
-def request_detail(request, draft=None, *, include_text=True, include_audit=True):
+def request_detail(request, draft=None, *, include_text=True, include_audit=True, include_title=True):
     """One request; compact model queries omit text, expanded details retain it."""
     item = {
         'id': request['id'],
         'short_id': request['id'][:8],
-        'title': request['title'],
         'priority': request.get('priority') or 'medium',
         'status': request['status'],
         'target_status': request.get('target_status'),
         'replacement_of': request.get('replacement_of'),
     }
-    keys = ['content_mode', 'generation', 'title_version', 'control_version', 'observed_generation']
+    if include_title:
+        item['title'] = request['title']
+    keys = ['content_mode', 'generation', 'control_version', 'observed_generation']
+    if include_title:
+        keys.insert(2, 'title_version')
     if include_audit:
         keys.extend(('notes_version', 'verification_id'))
     for key in keys:

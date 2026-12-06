@@ -53,7 +53,6 @@ def find_stalled_active_requests(store, goal_store, snapshot=None) -> list[dict]
             continue
         stalled.append({
             'request_id': rid,
-            'title': req.get('title', ''),
             'generation': req['generation'],
             'has_open_questions': has_open_q,
             'latest_goal_updated_at': g_ts,

@@ -1,0 +1,19 @@
+{
+  "name": "ANCOR — 人–AI 协作工作台",
+  "short_name": "ANCOR",
+  "description": "PC 与移动端统一的 ANCOR Agent 对话与协作工作台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0B121B",
+  "background_color": "#0B121B",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -115,6 +115,13 @@ def create_serve_app(
             return FileResponse(favicon_path, media_type='image/svg+xml')
         return Response(status_code=404)
 
+    @app.get('/manifest.webmanifest')
+    def web_manifest():
+        manifest_path = web_dist_dir / 'manifest.webmanifest'
+        if manifest_path.is_file():
+            return FileResponse(manifest_path, media_type='application/manifest+json')
+        return Response(status_code=404)
+
     @app.get('/snapshot', response_class=HTMLResponse)
     def static_snapshot():
         if cfg.store_path.exists():

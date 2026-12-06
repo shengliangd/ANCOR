@@ -237,6 +237,24 @@ export interface ArtifactItem {
   previewable: boolean;
 }
 
+export type ChatMode = 'ancor' | 'workspace';
+
+export interface BackendModelOption {
+  id: string;
+  label: string;
+  efforts: string[];
+  default_effort?: string | null;
+}
+
+export interface BackendModelsPayload {
+  preset_id: string;
+  backend: string;
+  adapter: string;
+  default_model?: string | null;
+  default_effort?: string | null;
+  models: BackendModelOption[];
+}
+
 export interface ChatThread {
   id: string;
   scope_key: string;
@@ -246,10 +264,32 @@ export interface ChatThread {
   request_id?: string | null;
   question_id?: string | null;
   harness_preset_id?: string | null;
+  mode?: ChatMode;
+  cwd?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
   message_count?: number;
   preview?: string;
   created_at: number;
   updated_at: number;
+}
+
+export interface ChatToolTrace {
+  id?: string;
+  name: string;
+  status: string;
+  args_summary?: string;
+  result_summary?: string;
+  duration_ms?: number;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  path: string;
+  url: string;
 }
 
 export interface ChatMessage {
@@ -261,8 +301,13 @@ export interface ChatMessage {
   harness_id?: string | null;
   backend?: string | null;
   model?: string | null;
-  tools?: Array<{ id?: string; name: string; status: string }>;
+  tools?: ChatToolTrace[];
   proposal_ids?: string[];
+  native_item_id?: string | null;
+  thinking?: string | null;
+  attachments?: ChatAttachment[];
+  usage?: Record<string, any> | null;
+  error_text?: string | null;
   created_at: number;
 }
 

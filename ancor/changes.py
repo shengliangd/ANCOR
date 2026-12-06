@@ -225,7 +225,7 @@ class Changes:
             if kind in POINT_OPS:
                 touched.update(('generation', 'control_version'))
             elif kind == 'title':
-                touched.update(('title_version', 'control_version'))
+                touched.update(('title_version',))
             elif kind == 'priority':
                 touched.update(('control_version',))
             elif kind in CONTROL_OPS:
@@ -395,6 +395,28 @@ class Changes:
                 'priority': current['priority'], 'priority_changed': priority_changed,
                 'content_changed': content_changed, 'needs_coordination': content_changed or significant,
                 'status': current['status']}
+
+    def rename_request(self, rid, title):
+        """Update a request's display-only title without touching execution state or events."""
+        rid = self.resolve_request_id(rid)
+        new_title = self._title(title)
+        with self._transaction() as db:
+            req = self._get(db, 'requests', rid)
+            previous_title = req['title']
+            changed = new_title != previous_title
+            if changed:
+                db.execute(
+                    'UPDATE requests SET title=?, title_version=title_version+1 WHERE id=?',
+                    (new_title, rid),
+                )
+            updated = self._get(db, 'requests', rid)
+            return {
+                'request_id': rid,
+                'title': updated['title'],
+                'previous_title': previous_title,
+                'title_version': updated['title_version'],
+                'changed': changed,
+            }
 
     def _append_fields(self, db, rid, fields, cid, actor, now):
         if not isinstance(fields, dict) or set(fields) - set(FIELDS):

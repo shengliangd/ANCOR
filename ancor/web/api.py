@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
@@ -19,7 +22,7 @@ from ..daemon import daemon_status
 from ..request_contract import DEFAULT_PRIORITY, FIELDS, LABELS, PRIORITIES, PRIORITY_LABELS, normalize_priority
 from ..views import actionable_notifications, notification_detail, request_detail
 from ..visualizer import judge_shares_model
-from .chat_relay import ChatRelay, list_harnesses
+from .chat_relay import ChatRelay, list_backend_models, list_harnesses
 from .chat_store import ChatStore
 from .session_pool import SessionPool
 
@@ -64,6 +67,10 @@ class RequestOrganizationBody(BaseModel):
     ungroupedCollapsed: bool = False
 
 
+class RenameRequestBody(BaseModel):
+    title: str = Field(min_length=1)
+
+
 class CreateThreadBody(BaseModel):
     thread_id: str | None = None
     scope_key: str | None = None
@@ -73,13 +80,33 @@ class CreateThreadBody(BaseModel):
     request_id: str | None = None
     question_id: str | None = None
     harness_preset_id: str | None = None
+    mode: str | None = None
+    cwd: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
     force_new: bool = False
 
 
+class UpdateThreadBody(BaseModel):
+    mode: str | None = None
+    cwd: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
+class UploadAttachmentBody(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    mime: str = Field(default='application/octet-stream', max_length=128)
+    data_base64: str = Field(min_length=1)
+
+
 class SendMessageBody(BaseModel):
-    content: str = Field(min_length=1)
+    content: str = Field(default='')
     preset_id: str | None = None
     client_message_id: str = Field(min_length=1, max_length=128)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+    reasoning_effort: str | None = None
 
 
 class SetActiveHarnessBody(BaseModel):
@@ -356,8 +383,9 @@ def create_web_router(
         # notifications stay out of the human inbox until the user resumes them.
         paused_ids = {r['id'] for r in all_reqs if r['status'] == 'paused'}
 
+        all_questions = ancor_core.store.questions()
         open_questions = []
-        for q in ancor_core.store.questions():
+        for q in all_questions:
             if q['state'] == 'open' and q['request_id'] not in paused_ids:
                 req = req_by_id.get(q['request_id'])
                 open_questions.append({
@@ -380,7 +408,7 @@ def create_web_router(
                     'artifacts': _request_artifacts(r, goals, verdicts, store=ancor_core.store),
                 })
 
-        q_ids = {q['id'] for q in open_questions}
+        known_q_ids = {q['id'] for q in all_questions}
         notifs = [
             {
                 **notification_detail(n),
@@ -390,7 +418,7 @@ def create_web_router(
                 ),
             }
             for n in actionable_notifications(ancor_core._notifications())
-            if n['kind'] == 'question' and n['id'] not in q_ids
+            if n['kind'] == 'question' and n['id'] not in known_q_ids
             and n.get('request_id') not in paused_ids
         ]
 
@@ -714,6 +742,13 @@ def create_web_router(
         except Exception as exc:
             raise _http_error(exc)
 
+    @router.patch('/requests/{request_id}/title')
+    def rename_request(request_id: str, body: RenameRequestBody):
+        try:
+            return ancor_core.request_rename(request_id, title=body.title)
+        except Exception as exc:
+            raise _http_error(exc)
+
     @router.post('/requests/{request_id}/accept')
     def accept_request_direct(request_id: str):
         try:
@@ -834,7 +869,20 @@ def create_web_router(
     @router.get('/chat/harnesses')
     def chat_harnesses():
         items = [h.to_dict() for h in list_harnesses(config, registry)]
-        return {'items': items, 'default_id': _effective_default_harness_id(items)}
+        ws = getattr(config, 'workspace', None)
+        default_cwd = str(Path(ws).expanduser().resolve()) if ws else str(Path.home().resolve())
+        return {
+            'items': items,
+            'default_id': _effective_default_harness_id(items),
+            'default_workspace': default_cwd,
+        }
+
+    @router.get('/chat/models')
+    def chat_models(preset_id: str | None = None, refresh: bool = Query(default=False)):
+        try:
+            return list_backend_models(config, preset_id, registry, refresh=refresh)
+        except Exception as exc:
+            raise _http_error(exc)
 
     @router.put('/chat/harness')
     def set_active_harness(body: SetActiveHarnessBody):
@@ -857,30 +905,139 @@ def create_web_router(
 
     @router.post('/chat/threads')
     def create_thread(body: CreateThreadBody):
-        if body.scope_key:
-            return cstore.open_scoped_thread(
-                scope_key=body.scope_key,
+        if body.cwd is not None and body.cwd.strip():
+            cwd_path = Path(body.cwd.strip()).expanduser().resolve()
+            if not cwd_path.is_dir():
+                raise HTTPException(status_code=400, detail=f'工作目录不存在：{cwd_path}')
+        try:
+            if body.scope_key:
+                return cstore.open_scoped_thread(
+                    scope_key=body.scope_key,
+                    kind=body.kind,
+                    title=body.title,
+                    subtitle=body.subtitle,
+                    request_id=body.request_id,
+                    question_id=body.question_id,
+                    harness_preset_id=body.harness_preset_id,
+                    mode=body.mode,
+                    cwd=body.cwd,
+                    model=body.model,
+                    reasoning_effort=body.reasoning_effort,
+                    force_new=body.force_new,
+                )
+            return cstore.create_thread(
+                thread_id=body.thread_id,
                 kind=body.kind,
                 title=body.title,
                 subtitle=body.subtitle,
                 request_id=body.request_id,
                 question_id=body.question_id,
                 harness_preset_id=body.harness_preset_id,
-                force_new=body.force_new,
+                mode=body.mode,
+                cwd=body.cwd,
+                model=body.model,
+                reasoning_effort=body.reasoning_effort,
             )
-        return cstore.create_thread(
-            thread_id=body.thread_id,
-            kind=body.kind,
-            title=body.title,
-            subtitle=body.subtitle,
-            request_id=body.request_id,
-            question_id=body.question_id,
-            harness_preset_id=body.harness_preset_id,
-        )
+        except Exception as exc:
+            raise _http_error(exc)
+
+    @router.patch('/chat/threads/{thread_id}')
+    async def update_thread(thread_id: str, body: UpdateThreadBody):
+        try:
+            before = cstore.get_thread(thread_id)
+        except KeyError as exc:
+            raise _http_error(exc)
+        fields_set = body.model_fields_set
+        update_cwd = 'cwd' in fields_set
+        normalized_cwd: str | None = None
+        if update_cwd and body.cwd is not None and body.cwd.strip():
+            cwd_path = Path(body.cwd.strip()).expanduser().resolve()
+            if not cwd_path.is_dir():
+                raise HTTPException(status_code=400, detail=f'工作目录不存在：{cwd_path}')
+            normalized_cwd = str(cwd_path)
+        try:
+            updated = cstore.update_thread_settings(
+                thread_id,
+                mode=body.mode if 'mode' in fields_set else None,
+                cwd=normalized_cwd,
+                update_cwd=update_cwd,
+                model=body.model if 'model' in fields_set else None,
+                update_model=('model' in fields_set),
+                reasoning_effort=body.reasoning_effort if 'reasoning_effort' in fields_set else None,
+                update_reasoning_effort=('reasoning_effort' in fields_set),
+            )
+        except Exception as exc:
+            raise _http_error(exc)
+        if updated.get('mode') != before.get('mode') or updated.get('cwd') != before.get('cwd'):
+            await relay.reset_thread_sessions(thread_id)
+        return updated
 
     @router.delete('/chat/threads/{thread_id}')
-    def delete_thread(thread_id: str):
+    async def delete_thread(thread_id: str):
+        await relay.reset_thread_sessions(thread_id)
         return {'deleted': cstore.delete_thread(thread_id)}
+
+    def _discard_uncommitted_proposals(proposal_ids: list[str]) -> tuple[list[str], list[str]]:
+        discarded: list[str] = []
+        retained: list[str] = []
+        for pid in proposal_ids:
+            try:
+                existing = ancor_core.change_get(pid)
+            except KeyError:
+                continue
+            if existing.get('committed_at') is not None:
+                retained.append(pid)
+                continue
+            with ancor_core.store._transaction() as db:
+                db.execute('DELETE FROM change_presentations WHERE change_id=?', (pid,))
+                db.execute('DELETE FROM changes WHERE id=? AND committed_at IS NULL', (pid,))
+            discarded.append(pid)
+        return discarded, retained
+
+    @router.post('/chat/threads/{thread_id}/uploads')
+    def upload_thread_attachment(thread_id: str, body: UploadAttachmentBody):
+        try:
+            cstore.get_thread(thread_id)
+        except KeyError as exc:
+            raise _http_error(exc)
+        raw_b64 = body.data_base64.strip()
+        if ',' in raw_b64 and raw_b64.startswith('data:'):
+            raw_b64 = raw_b64.split(',', 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail='无效的 Base64 文件数据')
+        max_bytes = 15 * 1024 * 1024
+        if len(raw_bytes) > max_bytes:
+            raise HTTPException(status_code=400, detail='附件大小不能超过 15 MB')
+        safe_tid = re.sub(r'[^A-Za-z0-9._-]+', '_', thread_id).strip('._') or 'thread'
+        orig_name = Path(body.filename).name
+        safe_name = re.sub(r'[^A-Za-z0-9._-]+', '_', orig_name).strip('._') or 'upload.bin'
+        stored_name = f'{uuid4().hex[:10]}-{safe_name}'
+        uploads_dir = (Path(config.runtime_dir).expanduser().resolve() / 'chat_uploads' / safe_tid)
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        dest = uploads_dir / stored_name
+        dest.write_bytes(raw_bytes)
+        return {
+            'id': stored_name,
+            'name': orig_name,
+            'mime': body.mime,
+            'size': len(raw_bytes),
+            'path': str(dest),
+            'url': f'/api/web/chat/uploads/{safe_tid}/{stored_name}',
+        }
+
+    @router.get('/chat/uploads/{thread_dir}/{filename}')
+    def get_uploaded_attachment(thread_dir: str, filename: str):
+        uploads_root = (Path(config.runtime_dir).expanduser().resolve() / 'chat_uploads').resolve()
+        candidate = (uploads_root / thread_dir / filename).resolve()
+        try:
+            candidate.relative_to(uploads_root)
+        except ValueError:
+            raise HTTPException(status_code=403, detail='forbidden path')
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail='attachment not found')
+        return FileResponse(candidate)
 
     @router.get('/chat/threads/{thread_id}/messages')
     def get_thread_messages(thread_id: str):
@@ -906,9 +1063,76 @@ def create_web_router(
             cstore.get_thread(thread_id)
         except KeyError as exc:
             raise _http_error(exc)
+        if not body.content.strip() and not body.attachments:
+            raise HTTPException(status_code=400, detail='消息内容和附件不能同时为空')
 
         async def gen():
-            async for event in relay.stream_turn(thread_id, body.content, preset_id=body.preset_id, client_message_id=body.client_message_id):
+            async for event in relay.stream_turn(
+                thread_id,
+                body.content,
+                preset_id=body.preset_id,
+                client_message_id=body.client_message_id,
+                attachments=body.attachments,
+                model=body.model,
+                reasoning_effort=body.reasoning_effort,
+            ):
+                if event.get('type') == 'proposal' and event.get('change_id'):
+                    try:
+                        event = {
+                            **event,
+                            'proposal': _enrich_proposal(ancor_core, ancor_core.change_get(event['change_id'])),
+                        }
+                    except KeyError:
+                        pass
+                yield _sse(event)
+
+        return StreamingResponse(
+            gen(),
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+        )
+
+    @router.post('/chat/threads/{thread_id}/messages/{message_id}/recall')
+    async def recall_thread_message(thread_id: str, message_id: int):
+        try:
+            res = await relay.rollback_thread(thread_id, message_id)
+        except Exception as exc:
+            raise _http_error(exc)
+        discarded, retained = _discard_uncommitted_proposals(res.get('affected_proposal_ids') or [])
+        return {
+            **res,
+            'discarded_proposal_ids': discarded,
+            'retained_committed_proposal_ids': retained,
+        }
+
+    @router.post('/chat/threads/{thread_id}/messages/{message_id}/edit')
+    async def edit_thread_message(thread_id: str, message_id: int, body: SendMessageBody):
+        if not body.content.strip() and not body.attachments:
+            raise HTTPException(status_code=400, detail='编辑后的消息内容和附件不能同时为空')
+        try:
+            rollback_res = await relay.rollback_thread(thread_id, message_id)
+        except Exception as exc:
+            raise _http_error(exc)
+        discarded, retained = _discard_uncommitted_proposals(rollback_res.get('affected_proposal_ids') or [])
+
+        async def gen():
+            yield _sse({
+                'type': 'rolled_back',
+                'truncated_from_id': message_id,
+                'turns_removed': rollback_res.get('turns_removed', 0),
+                'rollback_strategy': rollback_res.get('rollback_strategy', 'none'),
+                'discarded_proposal_ids': discarded,
+                'retained_committed_proposal_ids': retained,
+            })
+            async for event in relay.stream_turn(
+                thread_id,
+                body.content,
+                preset_id=body.preset_id,
+                client_message_id=body.client_message_id,
+                attachments=body.attachments,
+                model=body.model,
+                reasoning_effort=body.reasoning_effort,
+            ):
                 if event.get('type') == 'proposal' and event.get('change_id'):
                     try:
                         event = {

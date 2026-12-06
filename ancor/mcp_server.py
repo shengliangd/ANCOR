@@ -59,8 +59,9 @@ def build_role_tools(
                 include_closed_notifications=bool(args.get('include_closed_notifications', False)),
                 notification_limit=args.get('notification_limit', 10),
                 before_id=args.get('before_id'),
+                include_title=(role != 'root'),
             )
-        return core.overview(include_events=(role == 'root'))
+        return core.overview(include_events=(role == 'root'), include_title=(role != 'root'))
 
     def _question(args):
         action = args['action']
@@ -246,6 +247,7 @@ def build_role_tools(
             recent_notification_limit=args.get('recent_notifications', 3),
             recent_note_limit=args.get('recent_notes', 3),
             include_events=(role == 'root'),
+            include_title=(role != 'root'),
         ),
         'visualize': lambda args: core.visualize(request_id=args.get('request_id'), output_path=args.get('output_path')),
         'ack_events': lambda args: core.event_ack(args['event_ids'], reason=args.get('reason')),
@@ -300,7 +302,7 @@ def build_role_tools(
             artifacts=args['artifacts'],
             eval_evidence=args.get('eval_evidence'),
         ),
-        'judge_read_request': lambda args: core.request_read(args['request_id']),
+        'judge_read_request': lambda args: core.request_read(args['request_id'], include_title=False),
         'judge_verdict': lambda args: core.judge_verdict(
             request_id=args['request_id'],
             delivery_event_id=args.get('delivery_event_id'),

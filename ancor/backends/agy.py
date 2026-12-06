@@ -108,23 +108,34 @@ class AgyBackend(ExecutionBackend):
             cmd.extend(['--add-dir', str(overlay_dir)])
 
         permissions: dict[str, list[str]] = {}
-        if spec.role in _READONLY_ROLES:
+        effective_readonly = spec.read_only if spec.read_only is not None else (spec.role in _READONLY_ROLES)
+        cwd_resolved = spec.cwd.resolve() if spec.cwd is not None else None
+        seen_dirs: set[Path] = {cwd_resolved} if cwd_resolved is not None else set()
+
+        def _add_dir_once(path: Path) -> None:
+            resolved = path.resolve()
+            if resolved not in seen_dirs:
+                seen_dirs.add(resolved)
+                cmd.extend(['--add-dir', str(path)])
+
+        if effective_readonly:
             cmd.append('--sandbox')
             permissions['deny'] = ['write_file(*)', 'command(*)']
         else:
-            mode = str(self.extra.get('mode') or '').strip()
+            mode = str(self.extra.get('mode') or ('auto' if spec.entry_point == 'web' else '')).strip()
             if mode:
                 cmd.extend(['--mode', mode])
             if self.extra.get('dangerously_skip_permissions'):
                 cmd.append('--dangerously-skip-permissions')
             if spec.writable_dirs:
-                cwd_resolved = spec.cwd.resolve() if spec.cwd is not None else None
-                seen_dirs: set[Path] = {cwd_resolved} if cwd_resolved is not None else set()
                 for writable_dir in spec.writable_dirs:
-                    resolved = writable_dir.resolve()
-                    if resolved not in seen_dirs:
-                        seen_dirs.add(resolved)
-                        cmd.extend(['--add-dir', str(writable_dir)])
+                    _add_dir_once(writable_dir)
+
+        if spec.images:
+            for img_path in spec.images:
+                img_dir = Path(img_path).expanduser().resolve().parent
+                if img_dir.is_dir():
+                    _add_dir_once(img_dir)
 
         if mcp_namespace and spec.mcp_auto_approve:
             permissions['allow'] = [f'mcp({mcp_namespace}/*)']
@@ -138,15 +149,35 @@ class AgyBackend(ExecutionBackend):
             )
             cmd.extend(['--settings', str(settings_path)])
 
+        # Guard headless print turns against indefinite hangs unless explicitly disabled.
+        has_timeout_arg = any(
+            a == '--print-timeout' or a.startswith('--print-timeout=')
+            for a in (*self.default_args, *spec.extra_args)
+        )
+        if not has_timeout_arg:
+            raw_timeout = self.extra.get('print_timeout')
+            if raw_timeout is None and spec.entry_point == 'web':
+                raw_timeout = '600s'
+            if raw_timeout is not None and str(raw_timeout).strip() not in {'', '0', '0s', 'false', 'False'}:
+                cmd.extend(['--print-timeout', str(raw_timeout).strip()])
+
         if spec.session_id:
             cmd.extend(['-r', spec.session_id])
 
         if spec.extra_args:
             cmd.extend(spec.extra_args)
 
+        if spec.model and spec.model.strip():
+            cmd.extend(['--model', spec.model.strip()])
+        if spec.reasoning_effort and spec.reasoning_effort.strip():
+            cmd.extend(['--effort', spec.reasoning_effort.strip()])
+
         prompt = spec.prompt
+        if spec.images:
+            img_lines = '\n'.join(f'[Attached Image File: {Path(p).expanduser().resolve()}]' for p in spec.images)
+            prompt = f'{img_lines}\n\n{prompt}' if prompt else img_lines
         if not spec.session_id and spec.system_prompt and spec.system_prompt.strip():
-            prompt = f'{spec.system_prompt.strip()}\n\n{spec.prompt}'
+            prompt = f'{spec.system_prompt.strip()}\n\n{prompt}'
         cmd.append(f'-p={prompt}')
 
         return cmd, env, cleanup
@@ -219,6 +250,11 @@ class AgyBackend(ExecutionBackend):
                 if isinstance(delta, str) and delta:
                     return [ChatStreamEvent(kind='delta', text=delta)]
                 return []
+            if step_type in {'thinking', 'reasoning', 'thought'}:
+                delta = update.get('text_delta') or update.get('text')
+                if isinstance(delta, str) and delta:
+                    return [ChatStreamEvent(kind='thinking', text=delta)]
+                return []
             if step_type == 'tool':
                 state = update.get('state')
                 tool_name = update.get('tool_name')
@@ -257,7 +293,8 @@ class AgyBackend(ExecutionBackend):
             if isinstance(result, dict) and result.get('status') not in (None, 'SUCCESS'):
                 err = result.get('error') or result.get('response') or f"agy exited with status {result.get('status')}"
                 return [ChatStreamEvent(kind='error', error=str(err))]
-            return [ChatStreamEvent(kind='done')]
+            usage = (result.get('usage') if isinstance(result, dict) else None) or data.get('usage')
+            return [ChatStreamEvent(kind='done', usage=usage if isinstance(usage, dict) else None)]
 
         if event == 'error':
             err = data.get('error') or data.get('message') or 'agy error'

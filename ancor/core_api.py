@@ -141,6 +141,7 @@ class AncorCore:
         include_events: bool = True,
         include_closed_notifications: bool = False,
         notification_limit: int = 10,
+        include_title: bool = True,
     ) -> dict:
         from .host import goal_summary
         data = self.store.snapshot()
@@ -153,17 +154,17 @@ class AncorCore:
         active_goals = self.goal_store.list_goals(include_terminal=False)
         pending_coordination_ids = {row['id'] for row in self.store.pending_coordination()}
         pending_coordination = [
-            request_ref(row) for row in data['requests']
+            request_ref(row, include_title=include_title) for row in data['requests']
             if row['id'] in pending_coordination_ids
         ]
-        reviews = awaiting_acceptances(data['requests'], notification_rows)
+        reviews = awaiting_acceptances(data['requests'], notification_rows, include_title=include_title)
         notification_source = (
             notification_rows if include_closed_notifications
             else actionable_notifications(notification_rows)
         )
         selected = notification_selection(notification_source, notification_limit)
         return {
-            'requests': collection([request_ref(r, exact_via=True) for r in open_requests]),
+            'requests': collection([request_ref(r, exact_via=True, include_title=include_title) for r in open_requests]),
             'active_goals': collection([goal_summary(g) for g in active_goals]),
             'resources': self.goal_store.total_active_usage(),
             'awaiting_acceptance': collection(reviews),
@@ -207,6 +208,7 @@ class AncorCore:
         include_closed_notifications: bool = False,
         notification_limit: int = 10,
         before_id: int | None = None,
+        include_title: bool = True,
     ) -> dict:
         from .host import goal_summary
         request_id = self.store.resolve_request_id(request_id)
@@ -221,7 +223,7 @@ class AncorCore:
             self.store.content(request_id), request['brief'], expanded=include_content)
         grants = self.store.active_grants(request_id)
         result: dict[str, Any] = {
-            'request': request_detail(request, include_text=False, include_audit=include_history),
+            'request': request_detail(request, include_text=False, include_audit=include_history, include_title=include_title),
             'content': content,
             'grants': (
                 collection([{k: g[k] for k in ('id', 'action', 'target', 'scope')} for g in grants])
@@ -322,6 +324,7 @@ class AncorCore:
         recent_notification_limit: int = 3,
         recent_note_limit: int = 3,
         include_events: bool = True,
+        include_title: bool = True,
     ) -> dict:
         """Compact progress-oriented view of one request (avoids historical constraint bloat)."""
         request_id = self.store.resolve_request_id(request_id)
@@ -350,7 +353,7 @@ class AncorCore:
             question_ref(q) for q in self.store.questions(request_id) if q['state'] == 'open'
         ]
         result: dict[str, Any] = {
-            'request': request_detail(request, include_text=False, include_audit=include_history),
+            'request': request_detail(request, include_text=False, include_audit=include_history, include_title=include_title),
             'content': content,
             'grants': (
                 collection([{k: g[k] for k in ('id', 'action', 'target', 'scope')} for g in grants])
@@ -398,7 +401,7 @@ class AncorCore:
                 event_summaries(req_events, 50, exact_via=True), total=len(req_events))
         return result
 
-    def request_read(self, request_id: str, *, goal_id: str | None = None) -> dict:
+    def request_read(self, request_id: str, *, goal_id: str | None = None, include_title: bool = True) -> dict:
         if goal_id and goal_id != 'root':
             request_id = self.store.resolve_request_id(request_id)
             return self.goal_store.read_request_for_goal(goal_id, request_id)
@@ -407,7 +410,7 @@ class AncorCore:
         content = self.store.content(request_id)
         grants = self.store.active_grants(request_id)
         return {
-            'request': request_detail(req, include_text=True, include_audit=False),
+            'request': request_detail(req, include_text=True, include_audit=False, include_title=include_title),
             'content': content,
             'grants': [{k: g[k] for k in ('id', 'action', 'target', 'scope')} for g in grants],
         }
@@ -621,6 +624,13 @@ class AncorCore:
         if provided and provided != ref:
             raise ValueError('confirmation reference does not match the proposal')
         res = self.store.commit_change(cid, ref)
+        if self.config.notifications_path.exists():
+            try:
+                committed_ops = (self.store.get_change(cid).get('operations') or [])
+                if any(op.get('op') in {'reply', 'resolve_question'} for op in committed_ops):
+                    self.store.sync_questions(self.outbox())
+            except Exception:
+                pass
         req_id = res.get('request_id')
         if req_id:
             try:
@@ -666,6 +676,12 @@ class AncorCore:
             actor=actor,
         )
         return self.change_commit(proposal['id'], actor=actor, confirmation_ref=confirmation_ref)
+
+    def request_rename(self, request_id: str, *, title: str) -> dict:
+        """Directly update a request's display-only title without affecting runtime state."""
+        res = self.store.rename_request(request_id, title)
+        req = self.store.get_request(res['request_id'])
+        return {**res, 'request': request_detail(req, include_text=False)}
 
     def request_priority(
         self,

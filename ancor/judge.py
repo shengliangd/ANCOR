@@ -51,7 +51,6 @@ class JudgeGate:
         return {
             'request': {
                 'id': req['id'],
-                'title': req['title'],
                 'generation': req['generation'],
                 'content_mode': req['content_mode'],
                 'fields': {

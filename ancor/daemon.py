@@ -509,7 +509,7 @@ class AncorDaemon:
         visible_notifications = actionable_notifications(notifications)
         selected = notification_selection(visible_notifications, 10)
         return {
-            'requests': collection([request_ref(r) for r in requests]),
+            'requests': collection([request_ref(r, include_title=False) for r in requests]),
             'active_goals': collection([goal_summary(g) for g in active_goals]),
             'resources': self.goals.total_active_usage(),
             'pending_coordination': collection(self.store.pending_coordination()),

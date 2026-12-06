@@ -15,11 +15,15 @@ from collections import deque
 from dataclasses import asdict, dataclass
 import json
 import logging
+import os
 from pathlib import Path
+import subprocess
 import sys
+import time
+import tomllib
 from typing import Any, AsyncIterator
 
-from ..backends import BackendRegistry, ExecutionBackend, LaunchSpec, ensure_readonly_workspace
+from ..backends import AgyBackend, BackendRegistry, CodexBackend, ExecutionBackend, LaunchSpec, ensure_readonly_workspace
 from ..config import AncorConfig
 from ..prompt_loader import load_interactor_prompt
 from .chat_store import ChatStore
@@ -28,6 +32,38 @@ from .session_pool import LiveTurnBuffer, SessionPool
 log = logging.getLogger(__name__)
 
 _WEB_INTERACTOR_PROMPT = load_interactor_prompt('web')
+
+_WORKSPACE_EXECUTION_PROMPT = (
+    'You are a capable AI engineering assistant running in Workspace Execution Mode '
+    'inside the ANCOR Web Workbench.\n'
+    '- You have direct read/write access and command execution permissions in the active working directory.\n'
+    '- Answer questions, inspect the machine, edit files, and run commands directly as requested by the user.\n'
+    '- Do NOT force ordinary coding, debugging, or system tasks into ANCOR request proposals unless the user '
+    'explicitly asks to create or modify an ANCOR tracked request.\n'
+    '- Be concise, accurate, and verify your changes when appropriate.'
+)
+
+_MAX_HANDOFF_MESSAGES = 24
+_MAX_HANDOFF_MSG_CHARS = 2000
+_MAX_HANDOFF_TOTAL_CHARS = 24000
+_DEFAULT_ONESHOT_IDLE_TIMEOUT_S = 300.0
+_DEFAULT_ONESHOT_TURN_TIMEOUT_S = 660.0
+
+
+def _summarize_tool_payload(value: Any, max_chars: int = 240) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        text = value.strip()
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(value)
+    text = ' '.join(text.split())
+    if len(text) > max_chars:
+        return text[: max_chars - 1] + '…'
+    return text
 
 
 @dataclass(frozen=True)
@@ -117,6 +153,156 @@ def list_harnesses(
         ))
 
     return options
+
+
+_MODEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MODEL_CACHE_TTL_S = 120.0
+_DEFAULT_CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh']
+_DEFAULT_AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+
+def _load_codex_models(backend: CodexBackend) -> dict[str, Any]:
+    codex_home = Path(
+        backend.env.get('CODEX_HOME')
+        or os.environ.get('CODEX_HOME')
+        or (Path.home() / '.codex')
+    ).expanduser().resolve()
+
+    default_model: str | None = None
+    default_effort: str | None = None
+    cfg_path = codex_home / 'config.toml'
+    if cfg_path.is_file():
+        try:
+            with cfg_path.open('rb') as fh:
+                parsed = tomllib.load(fh)
+            if isinstance(parsed.get('model'), str) and parsed['model'].strip():
+                default_model = parsed['model'].strip()
+            if isinstance(parsed.get('model_reasoning_effort'), str) and parsed['model_reasoning_effort'].strip():
+                default_effort = parsed['model_reasoning_effort'].strip()
+        except (OSError, ValueError):
+            pass
+
+    models_by_id: dict[str, dict[str, Any]] = {}
+    for fname in ('models_cache.json', 'models.json'):
+        fpath = codex_home / fname
+        if not fpath.is_file():
+            continue
+        try:
+            data = json.loads(fpath.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        raw_list = data.get('models') if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get('slug') or item.get('id') or '').strip()
+            if not slug or slug in models_by_id:
+                continue
+            label = str(item.get('display_name') or item.get('name') or slug).strip()
+            levels = item.get('supported_reasoning_levels')
+            efforts: list[str] = []
+            if isinstance(levels, list):
+                for lv in levels:
+                    eff = lv.get('effort') if isinstance(lv, dict) else lv
+                    if isinstance(eff, str) and eff.strip() and eff.strip() not in efforts:
+                        efforts.append(eff.strip())
+            if not efforts:
+                efforts = list(_DEFAULT_CODEX_EFFORTS)
+            def_eff = item.get('default_reasoning_level')
+            models_by_id[slug] = {
+                'id': slug,
+                'label': label,
+                'efforts': efforts,
+                'default_effort': str(def_eff).strip() if isinstance(def_eff, str) and def_eff.strip() else None,
+            }
+
+    if default_model and default_model not in models_by_id:
+        models_by_id[default_model] = {
+            'id': default_model,
+            'label': default_model,
+            'efforts': list(_DEFAULT_CODEX_EFFORTS),
+            'default_effort': default_effort,
+        }
+
+    return {
+        'default_model': default_model,
+        'default_effort': default_effort,
+        'models': list(models_by_id.values()),
+    }
+
+
+def _load_agy_models(backend: AgyBackend) -> dict[str, Any]:
+    models: list[dict[str, Any]] = []
+    try:
+        proc = subprocess.run(
+            [backend.command, 'models'],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for raw_line in proc.stdout.splitlines():
+                line = raw_line.strip()
+                if not line or line.lower().startswith('fetching'):
+                    continue
+                if '\t' in line:
+                    mid, label = line.split('\t', 1)
+                else:
+                    parts = line.split(None, 1)
+                    mid = parts[0]
+                    label = parts[1] if len(parts) > 1 else parts[0]
+                mid = mid.strip()
+                label = label.strip() or mid
+                if mid and not any(m['id'] == mid for m in models):
+                    models.append({
+                        'id': mid,
+                        'label': label,
+                        'efforts': list(_DEFAULT_AGY_EFFORTS),
+                        'default_effort': None,
+                    })
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug('Failed to fetch agy models via %s: %s', backend.command, exc)
+    return {
+        'default_model': None,
+        'default_effort': None,
+        'models': models,
+    }
+
+
+def list_backend_models(
+    config: AncorConfig,
+    preset_id: str | None = None,
+    registry: BackendRegistry | None = None,
+    *,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    option, backend = resolve_harness(config, preset_id, registry)
+    cache_key = f'{option.backend}::{backend.command}'
+    now = time.monotonic()
+    if not refresh and cache_key in _MODEL_CACHE:
+        cached_at, cached_val = _MODEL_CACHE[cache_key]
+        if (now - cached_at) < _MODEL_CACHE_TTL_S:
+            return {**cached_val, 'preset_id': option.id}
+
+    if isinstance(backend, CodexBackend):
+        info = _load_codex_models(backend)
+    elif isinstance(backend, AgyBackend):
+        info = _load_agy_models(backend)
+    else:
+        info = {'default_model': None, 'default_effort': None, 'models': []}
+
+    payload = {
+        'backend': option.backend,
+        'adapter': option.adapter,
+        'default_model': info.get('default_model'),
+        'default_effort': info.get('default_effort'),
+        'models': info.get('models') or [],
+    }
+    _MODEL_CACHE[cache_key] = (now, payload)
+    return {**payload, 'preset_id': option.id}
 
 
 def resolve_harness(
@@ -220,6 +406,87 @@ class ChatRelay:
     def get_live_turn(self, thread_id: str) -> LiveTurnBuffer | None:
         return self.session_pool.get_live_turn(thread_id)
 
+    def _resolve_execution_context(self, thread: dict[str, Any]) -> tuple[str, Path, str, bool]:
+        """Return (mode, cwd, system_prompt, read_only) for a thread."""
+        mode = str(thread.get('mode') or 'ancor').strip().lower()
+        if mode == 'workspace':
+            raw_cwd = thread.get('cwd')
+            candidate = Path(raw_cwd).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+            if candidate is None or not candidate.is_dir():
+                ws = getattr(self.config, 'workspace', None)
+                candidate = Path(ws).expanduser().resolve() if ws else Path.home().resolve()
+                if not candidate.is_dir():
+                    candidate = Path.home().resolve()
+            return 'workspace', candidate, _WORKSPACE_EXECUTION_PROMPT, False
+        readonly_cwd = ensure_readonly_workspace(self.config.runtime_dir)
+        return 'ancor', readonly_cwd, _WEB_INTERACTOR_PROMPT, True
+
+    async def reset_thread_sessions(self, thread_id: str) -> None:
+        """Drop warm sessions and clear persisted backend mappings (e.g. after mode/cwd switch)."""
+        await self.session_pool.drop_thread_sessions(thread_id)
+        self.chat_store.clear_backend_sessions(thread_id)
+
+    async def rollback_thread(self, thread_id: str, message_id: int) -> dict[str, Any]:
+        """Truncate messages from message_id onward and synchronize backend session context."""
+        if self.session_pool.get_live_turn(thread_id) is not None:
+            raise RuntimeError('当前对话仍在生成中，请先中断生成后再撤回或编辑')
+
+        thread = self.chat_store.get_thread(thread_id)
+        mode, effective_cwd, system_prompt, read_only = self._resolve_execution_context(thread)
+        sandbox_mode = 'read-only' if read_only else 'workspace-write'
+        sessions = self.chat_store.list_backend_sessions(thread_id)
+        trunc = self.chat_store.truncate_from(thread_id, message_id)
+        turns_removed = int(trunc.get('turns_removed') or 0)
+
+        strategies: list[str] = []
+        for sess_row in sessions:
+            hkey = sess_row['harness_key']
+            native_sid = sess_row['native_session_id']
+            preset_part = hkey.split('::', 1)[0] if '::' in hkey else hkey
+            rolled_back_natively = False
+            try:
+                option, backend = resolve_harness(self.config, preset_part, self.registry)
+                if turns_removed > 0 and self.session_pool.supports_warm_session(backend):
+                    warm = self.session_pool.get_or_create(
+                        thread_id,
+                        hkey,
+                        backend,
+                        extra_args=list(option.args),
+                        mcp_url=self.mcp_url,
+                        mcp_command=_mcp_command(self.config, 'web_interactor'),
+                        env={
+                            'ANCOR_STORE_PATH': str(self.config.store_path),
+                            'ANCOR_LAUNCH_CWD': str(effective_cwd),
+                        },
+                        sandbox_mode=sandbox_mode,
+                        cwd=str(effective_cwd),
+                    )
+                    if warm is not None:
+                        rolled_back_natively = await warm.rollback(
+                            turns_removed,
+                            resume_session_id=native_sid,
+                            system_prompt=system_prompt,
+                        )
+            except Exception as exc:
+                log.warning('Native rollback failed for thread %s (%s): %s', thread_id, hkey, exc)
+
+            if rolled_back_natively:
+                strategies.append('native_thread_rollback')
+            else:
+                await self.session_pool.drop_session(thread_id, hkey)
+                self.chat_store.clear_backend_sessions(thread_id, hkey)
+                strategies.append('reset_with_handoff')
+
+        if not sessions:
+            await self.session_pool.drop_thread_sessions(thread_id)
+
+        strategy = (
+            'native_thread_rollback'
+            if strategies and all(s == 'native_thread_rollback' for s in strategies)
+            else ('reset_with_handoff' if strategies else 'none')
+        )
+        return {**trunc, 'rollback_strategy': strategy, 'mode': mode}
+
     def _build_prompt(
         self,
         thread: dict[str, Any],
@@ -230,37 +497,73 @@ class ChatRelay:
         last_synced_msg_id: int,
     ) -> str:
         sections: list[str] = []
+        mode = str(thread.get('mode') or 'ancor').strip().lower()
         if not resuming:
-            ctx_bits = [f"conversation_kind={thread['kind']}"]
-            if thread.get('request_id'):
-                ctx_bits.append(f"focused_request_id={thread['request_id']}")
-            if thread.get('question_id'):
-                ctx_bits.append(f"focused_question_id={thread['question_id']}")
-            if thread.get('title'):
-                ctx_bits.append(f"topic={thread['title']}")
-            sections.append('[ANCOR Web Context]\n' + '\n'.join(ctx_bits))
+            if mode == 'workspace':
+                ctx_bits = ['chat_mode=workspace']
+                if thread.get('cwd'):
+                    ctx_bits.append(f"working_directory={thread['cwd']}")
+                if thread.get('title'):
+                    ctx_bits.append(f"topic={thread['title']}")
+                sections.append('[Workspace Session Context]\n' + '\n'.join(ctx_bits))
+            else:
+                ctx_bits = [f"conversation_kind={thread['kind']}"]
+                if thread.get('request_id'):
+                    ctx_bits.append(f"focused_request_id={thread['request_id']}")
+                if thread.get('question_id'):
+                    ctx_bits.append(f"focused_question_id={thread['question_id']}")
+                if thread.get('title'):
+                    ctx_bits.append(f"topic={thread['title']}")
+                sections.append('[ANCOR Web Context]\n' + '\n'.join(ctx_bits))
 
-            prior = [m for m in history if m['role'] in {'user', 'assistant'}][-8:]
+            prior = [m for m in history if m['role'] in {'user', 'assistant'}][-_MAX_HANDOFF_MESSAGES:]
             if prior:
-                lines = [
-                    f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content'][:600]}"
-                    for m in prior
-                ]
+                lines: list[str] = []
+                total_chars = 0
+                for m in reversed(prior):
+                    snippet = str(m['content'] or '')[:_MAX_HANDOFF_MSG_CHARS]
+                    line = f"{'User' if m['role'] == 'user' else 'Assistant'}: {snippet}"
+                    if total_chars + len(line) > _MAX_HANDOFF_TOTAL_CHARS and lines:
+                        break
+                    lines.append(line)
+                    total_chars += len(line)
+                lines.reverse()
                 sections.append('[Prior Conversation Handoff]\n' + '\n'.join(lines))
         else:
             delta_msgs = [
                 m for m in history
                 if m['id'] > last_synced_msg_id and m['role'] in {'user', 'assistant'}
-            ][-6:]
+            ][-10:]
             if delta_msgs:
                 lines = [
-                    f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content'][:500]}"
+                    f"{'User' if m['role'] == 'user' else 'Assistant'}: {str(m['content'] or '')[:1200]}"
                     for m in delta_msgs
                 ]
                 sections.append('[Messages Exchanged on Another Harness Since Last Turn]\n' + '\n'.join(lines))
 
         sections.append(user_text)
         return '\n\n'.join(sections)
+
+    def _resolve_attachment_images(self, attachments: list[dict[str, Any]] | None) -> list[Path]:
+        if not attachments:
+            return []
+        uploads_root = (Path(self.config.runtime_dir).expanduser().resolve() / 'chat_uploads').resolve()
+        images: list[Path] = []
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            raw_path = att.get('path')
+            mime = str(att.get('mime') or att.get('type') or '')
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            p = Path(raw_path).expanduser().resolve()
+            try:
+                p.relative_to(uploads_root)
+            except ValueError:
+                continue
+            if p.is_file() and (mime.startswith('image/') or p.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp', '.gif'}):
+                images.append(p)
+        return images
 
     async def _run_turn_into_buffer(
         self,
@@ -270,6 +573,9 @@ class ChatRelay:
         *,
         preset_id: str | None,
         client_message_id: str,
+        attachments: list[dict[str, Any]] | None = None,
+        model_override: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> None:
         thread_id = thread['id']
         try:
@@ -307,6 +613,7 @@ class ChatRelay:
                 client_message_id=client_message_id,
                 harness_id=option.id,
                 backend=option.backend,
+                attachments=attachments or [],
             )
             buf.publish({'type': 'user_message', 'message': user_msg})
 
@@ -317,50 +624,89 @@ class ChatRelay:
                 history=prev_messages,
                 last_synced_msg_id=last_synced_id,
             )
+            image_paths = self._resolve_attachment_images(attachments)
 
             captured_sid = native_sid
             captured_model: str | None = None
+            captured_item_id: str | None = None
+            captured_usage: dict[str, Any] | None = None
             deltas: list[str] = []
+            thinking_chunks: list[str] = []
             final_message_text: str | None = None
             tools_trace: list[dict[str, Any]] = []
+            tool_started_at: dict[int, float] = {}
             proposal_ids: list[str] = []
             error_text: str | None = None
 
             async def _on_norm_event(ev: dict[str, Any]) -> None:
-                nonlocal captured_model, final_message_text, error_text
+                nonlocal captured_model, captured_item_id, captured_usage, final_message_text, error_text
                 k = ev.get('kind')
                 if k == 'model' and ev.get('model'):
                     captured_model = str(ev['model'])
                     buf.publish({'type': 'model', 'model': captured_model, 'provider': ev.get('provider')})
                 elif k == 'thinking' and ev.get('text'):
-                    buf.publish({'type': 'thinking', 'text': ev['text']})
+                    t_text = str(ev['text'])
+                    thinking_chunks.append(t_text)
+                    buf.publish({'type': 'thinking', 'text': t_text})
+                elif k == 'usage' and isinstance(ev.get('usage'), dict):
+                    captured_usage = dict(ev['usage'])
+                    buf.publish({'type': 'usage', 'usage': captured_usage})
                 elif k == 'tool_start' and ev.get('tool_name'):
-                    entry = {'id': str(ev.get('tool_id') or ''), 'name': str(ev['tool_name']), 'status': 'running'}
+                    entry: dict[str, Any] = {
+                        'id': str(ev.get('tool_id') or ''),
+                        'name': str(ev['tool_name']),
+                        'status': 'running',
+                    }
+                    args_summary = _summarize_tool_payload(ev.get('tool_args'))
+                    if args_summary:
+                        entry['args_summary'] = args_summary
+                    idx = len(tools_trace)
                     tools_trace.append(entry)
+                    tool_started_at[idx] = time.monotonic()
                     buf.publish({'type': 'tool_start', 'tool': entry})
                 elif k == 'tool_end':
                     tid = str(ev.get('tool_id') or '')
                     tname = str(ev.get('tool_name') or '')
-                    for entry in reversed(tools_trace):
+                    matched_entry: dict[str, Any] | None = None
+                    for idx in range(len(tools_trace) - 1, -1, -1):
+                        entry = tools_trace[idx]
                         if (tid and entry['id'] == tid) or (not tid and entry['name'] == tname):
-                            entry['status'] = 'done'
+                            entry['status'] = 'error' if ev.get('tool_error') else 'done'
+                            res_summary = _summarize_tool_payload(ev.get('tool_result'))
+                            if res_summary:
+                                entry['result_summary'] = res_summary
+                            if idx in tool_started_at:
+                                entry['duration_ms'] = max(0, int((time.monotonic() - tool_started_at[idx]) * 1000))
+                            matched_entry = entry
                             break
                     for cid in _extract_change_ids_from_result(ev.get('tool_result'), tname):
                         if cid not in proposal_ids:
                             proposal_ids.append(cid)
                             buf.publish({'type': 'proposal', 'change_id': cid})
-                    buf.publish({'type': 'tool_end', 'tool_name': tname, 'tool_id': tid})
+                    buf.publish({
+                        'type': 'tool_end',
+                        'tool_name': tname,
+                        'tool_id': tid,
+                        'tool': matched_entry,
+                    })
                 elif k == 'delta' and ev.get('text'):
                     deltas.append(str(ev['text']))
                     buf.publish({'type': 'delta', 'text': ev['text']})
                 elif k == 'message' and ev.get('text'):
                     final_message_text = str(ev['text'])
+                    if ev.get('item_id'):
+                        captured_item_id = str(ev['item_id'])
                     buf.publish({'type': 'message', 'text': final_message_text})
                 elif k == 'error' and ev.get('error'):
                     error_text = str(ev['error'])
                     buf.publish({'type': 'error', 'error': error_text})
 
-            readonly_cwd = ensure_readonly_workspace(self.config.runtime_dir)
+            mode, effective_cwd, system_prompt, read_only = self._resolve_execution_context(thread)
+            sandbox_mode = 'read-only' if read_only else 'workspace-write'
+            effective_model = (model_override if model_override is not None else thread.get('model')) or None
+            effective_effort = (
+                reasoning_effort_override if reasoning_effort_override is not None else thread.get('reasoning_effort')
+            ) or None
 
             # Try Warm Persistent Session first (registered warm-session adapters)
             warm = self.session_pool.get_or_create(
@@ -372,8 +718,10 @@ class ChatRelay:
                 mcp_command=_mcp_command(self.config, 'web_interactor'),
                 env={
                     'ANCOR_STORE_PATH': str(self.config.store_path),
-                    'ANCOR_LAUNCH_CWD': str(readonly_cwd),
+                    'ANCOR_LAUNCH_CWD': str(effective_cwd),
                 },
+                sandbox_mode=sandbox_mode,
+                cwd=str(effective_cwd),
             )
             used_warm = False
             if warm is not None:
@@ -382,6 +730,8 @@ class ChatRelay:
                     'harness_id': option.id,
                     'harness_label': option.label,
                     'backend': option.backend,
+                    'mode': mode,
+                    'cwd': str(effective_cwd),
                     'resumed': bool(native_sid),
                     'transport': 'warm',
                 })
@@ -389,8 +739,11 @@ class ChatRelay:
                     w_sid, w_err = await warm.run_turn(
                         prompt,
                         resume_session_id=native_sid,
-                        system_prompt=_WEB_INTERACTOR_PROMPT,
+                        system_prompt=system_prompt,
                         on_event=_on_norm_event,
+                        images=image_paths,
+                        model=effective_model,
+                        reasoning_effort=effective_effort,
                     )
                     if w_sid:
                         captured_sid = w_sid
@@ -408,14 +761,18 @@ class ChatRelay:
                     role='interactor',
                     entry_point='web',
                     prompt=prompt,
-                    system_prompt=_WEB_INTERACTOR_PROMPT,
+                    system_prompt=system_prompt,
                     session_id=native_sid,
                     session_title=f'ancor-web-{thread_id}',
                     extra_args=list(option.args),
                     mcp_command=_mcp_command(self.config, 'web_interactor'),
                     mcp_url=self.mcp_url,
                     env={'ANCOR_STORE_PATH': str(self.config.store_path)},
-                    cwd=readonly_cwd,
+                    cwd=effective_cwd,
+                    read_only=read_only,
+                    images=image_paths,
+                    model=effective_model,
+                    reasoning_effort=effective_effort,
                     mcp_auto_approve=True,
                 )
                 cmd, env, temp_files = backend.build_command(spec)
@@ -424,6 +781,8 @@ class ChatRelay:
                     'harness_id': option.id,
                     'harness_label': option.label,
                     'backend': option.backend,
+                    'mode': mode,
+                    'cwd': str(effective_cwd),
                     'resumed': bool(native_sid),
                     'transport': 'oneshot',
                 })
@@ -457,8 +816,27 @@ class ChatRelay:
                     t_err = asyncio.create_task(_pump(proc.stderr, True))
                     eof_count = 0
                     stderr_tail = deque(maxlen=20)
+                    idle_timeout_s = float(backend.extra.get('idle_timeout_seconds') or _DEFAULT_ONESHOT_IDLE_TIMEOUT_S)
+                    turn_timeout_s = float(backend.extra.get('turn_timeout_seconds') or _DEFAULT_ONESHOT_TURN_TIMEOUT_S)
+                    turn_deadline = time.monotonic() + max(10.0, turn_timeout_s)
+                    timed_out = False
                     while eof_count < 2:
-                        is_stderr, line = await queue.get()
+                        remaining = turn_deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            error_text = f'{option.backend} 执行超过总时长限制（{int(turn_timeout_s)}s），已自动终止以防止卡死'
+                            buf.publish({'type': 'error', 'error': error_text})
+                            break
+                        try:
+                            is_stderr, line = await asyncio.wait_for(
+                                queue.get(),
+                                timeout=min(idle_timeout_s, remaining),
+                            )
+                        except asyncio.TimeoutError:
+                            timed_out = True
+                            error_text = f'{option.backend} 长时间无输出（>{int(idle_timeout_s)}s），已自动终止以防止卡死'
+                            buf.publish({'type': 'error', 'error': error_text})
+                            break
                         if line is None:
                             eof_count += 1
                             continue
@@ -473,16 +851,38 @@ class ChatRelay:
                             elif ev.kind == 'thinking' and ev.text:
                                 await _on_norm_event({'kind': 'thinking', 'text': ev.text})
                             elif ev.kind == 'tool_start' and ev.tool_name:
-                                await _on_norm_event({'kind': 'tool_start', 'tool_name': ev.tool_name, 'tool_id': ev.tool_id})
+                                await _on_norm_event({
+                                    'kind': 'tool_start',
+                                    'tool_name': ev.tool_name,
+                                    'tool_id': ev.tool_id,
+                                    'tool_args': ev.tool_args,
+                                })
                             elif ev.kind == 'tool_end':
-                                await _on_norm_event({'kind': 'tool_end', 'tool_name': ev.tool_name, 'tool_id': ev.tool_id, 'tool_result': ev.tool_result})
+                                await _on_norm_event({
+                                    'kind': 'tool_end',
+                                    'tool_name': ev.tool_name,
+                                    'tool_id': ev.tool_id,
+                                    'tool_result': ev.tool_result,
+                                })
                             elif ev.kind == 'delta' and ev.text:
                                 await _on_norm_event({'kind': 'delta', 'text': ev.text})
                             elif ev.kind == 'message' and ev.text:
-                                await _on_norm_event({'kind': 'message', 'text': ev.text})
+                                await _on_norm_event({'kind': 'message', 'text': ev.text, 'item_id': ev.item_id})
+                            elif ev.kind == 'done' and ev.usage:
+                                await _on_norm_event({'kind': 'usage', 'usage': ev.usage})
                             elif ev.kind == 'error' and ev.error:
                                 await _on_norm_event({'kind': 'error', 'error': ev.error})
 
+                    if timed_out:
+                        try:
+                            await backend.stop_session(proc.pid, captured_sid)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        t_out.cancel()
+                        t_err.cancel()
                     await asyncio.gather(t_out, t_err, return_exceptions=True)
                     rc = await proc.wait()
                     if rc != 0 and not error_text and not final_message_text and not deltas:
@@ -499,12 +899,13 @@ class ChatRelay:
                     cleanup_launch_files(temp_files)
 
             assistant_text = (final_message_text or ''.join(deltas)).strip()
+            thinking_text = ''.join(thinking_chunks).strip() or None
             if not assistant_text and error_text:
                 assistant_text = f'执行出错：{error_text}'
             if not assistant_text and proposal_ids:
                 assistant_text = '已为你准备好待确认提案，请在下方确认卡中核对并确认锚定。'
 
-            if assistant_text or proposal_ids:
+            if assistant_text or proposal_ids or error_text:
                 saved = self.chat_store.add_message(
                     thread_id,
                     role='assistant',
@@ -514,6 +915,10 @@ class ChatRelay:
                     model=captured_model,
                     tools=tools_trace,
                     proposal_ids=proposal_ids,
+                    native_item_id=captured_item_id,
+                    thinking=thinking_text,
+                    usage=captured_usage,
+                    error_text=error_text,
                 )
                 if captured_sid:
                     self.chat_store.upsert_backend_session(
@@ -525,7 +930,7 @@ class ChatRelay:
                     thread_id, harness_key, captured_sid, user_msg['id'],
                 )
 
-            buf.publish({'type': 'done'})
+            buf.publish({'type': 'done', **({'usage': captured_usage} if captured_usage else {})})
         except Exception as exc:
             log.exception('ChatRelay turn failed for thread %s', thread_id)
             buf.publish({'type': 'error', 'error': str(exc)})
@@ -540,6 +945,9 @@ class ChatRelay:
         *,
         preset_id: str | None = None,
         client_message_id: str,
+        attachments: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         thread = self.chat_store.get_thread(thread_id)
         existing = self.chat_store.find_client_message(thread_id, client_message_id)
@@ -569,8 +977,18 @@ class ChatRelay:
         buf.client_message_content = user_text
         # Run turn in a decoupled background task so browser disconnect/refresh
         # does NOT abort the in-flight turn; reconnecting tabs can re-attach!
+        run_kwargs: dict[str, Any] = {
+            'preset_id': preset_id,
+            'client_message_id': client_message_id,
+        }
+        if attachments:
+            run_kwargs['attachments'] = attachments
+        if model is not None:
+            run_kwargs['model_override'] = model
+        if reasoning_effort is not None:
+            run_kwargs['reasoning_effort_override'] = reasoning_effort
         asyncio.create_task(
-            self._run_turn_into_buffer(buf, thread, user_text, preset_id=preset_id, client_message_id=client_message_id),
+            self._run_turn_into_buffer(buf, thread, user_text, **run_kwargs),
             name=f'ancor:chat-turn:{thread_id}',
         )
         async for ev in buf.subscribe():

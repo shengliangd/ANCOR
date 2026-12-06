@@ -112,6 +112,13 @@ def register_core_parser(subparsers) -> None:
     r_create.add_argument('--advice', action='append', default=[])
     r_create.add_argument('--context', action='append', default=[])
 
+    r_rename = req_sub.add_parser(
+        'rename',
+        help='Directly rename a request display title (presentation-only; does not affect execution)',
+    )
+    r_rename.add_argument('request_id')
+    r_rename.add_argument('title')
+
     r_prio = req_sub.add_parser(
         'priority',
         help='Propose changing request priority (high | medium | low); nothing is committed until confirmed',
@@ -444,6 +451,8 @@ def handle_core(args: argparse.Namespace) -> int:
                     out_dir=proposal_dir,
                 )
                 return emit_proposal(proposal)
+            if action == 'rename':
+                return _emit(core.request_rename(args.request_id, title=args.title))
             if action == 'priority':
                 proposal = core.change_propose(
                     request_id=args.request_id,

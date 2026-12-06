@@ -1,18 +1,35 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, ConfigProvider, theme as antdTheme } from 'antd';
 import {
+  ArrowDownOutlined,
   CloudUploadOutlined,
   CopyOutlined,
   CheckOutlined,
+  EditOutlined,
+  FolderOpenOutlined,
   PaperClipOutlined,
   FileTextOutlined,
+  ReloadOutlined,
+  RollbackOutlined,
 } from '@ant-design/icons';
 import { Attachments, Bubble, Prompts, Sender } from '@ant-design/x';
 import type { AttachmentsProps } from '@ant-design/x';
 import XMarkdown from '@ant-design/x-markdown';
 import type { UploadFile } from 'antd';
 import { api } from '../api/client';
-import type { ChatMessage, ChatThread, HarnessOption, ProposalItem, RequestSummary, ThemeMode } from '../types';
+import type {
+  BackendModelsPayload,
+  ChatAttachment,
+  ChatMessage,
+  ChatMode,
+  ChatThread,
+  ChatToolTrace,
+  HarnessOption,
+  ProposalItem,
+  RequestSummary,
+  ThemeMode,
+} from '../types';
+import { ConfirmDialog } from './ConfirmDialog';
 import { Icons } from './Icons';
 import { ProposalCard } from './ProposalCard';
 import { useDraft } from '../useDraft';
@@ -74,29 +91,162 @@ function isTextFile(file: File): boolean {
   return TEXT_EXTS.has(ext);
 }
 
-async function serializeAttachments(files: UploadFile[]): Promise<string[]> {
-  const blocks: string[] = [];
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function prepareAttachments(
+  threadId: string,
+  files: UploadFile[],
+): Promise<{ textBlocks: string[]; uploaded: ChatAttachment[] }> {
+  const textBlocks: string[] = [];
+  const uploaded: ChatAttachment[] = [];
   for (const item of files) {
     const raw = item.originFileObj;
     if (!raw) continue;
     const name = raw.name || item.name || '未命名文件';
     const ext = name.split('.').pop()?.toLowerCase() || '';
-    if (isTextFile(raw)) {
+    if (raw.type.startsWith('image/')) {
+      const dataUrl = await fileToBase64(raw);
+      const saved = await api.uploadThreadAttachment(threadId, {
+        filename: name,
+        mime: raw.type || 'image/png',
+        data_base64: dataUrl,
+      });
+      uploaded.push(saved);
+    } else if (isTextFile(raw)) {
       try {
         const slice = raw.slice(0, MAX_TEXT_ATTACHMENT_BYTES);
         const text = await slice.text();
         const truncNote = raw.size > MAX_TEXT_ATTACHMENT_BYTES ? '\n…（文件超过 64 KB，已截断）' : '';
-        blocks.push(`[附件: ${name}]\n\`\`\`${ext}\n${text}${truncNote}\n\`\`\``);
+        textBlocks.push(`[附件: ${name}]\n\`\`\`${ext}\n${text}${truncNote}\n\`\`\``);
       } catch {
-        blocks.push(`[附件: ${name} (${fmtBytes(raw.size)})]`);
+        textBlocks.push(`[附件: ${name} (${fmtBytes(raw.size)})]`);
       }
-    } else if (raw.type.startsWith('image/')) {
-      blocks.push(`[图片附件: ${name} (${raw.type}, ${fmtBytes(raw.size)})]`);
     } else {
-      blocks.push(`[附件: ${name} (${raw.type || 'binary'}, ${fmtBytes(raw.size)})]`);
+      textBlocks.push(`[附件: ${name} (${raw.type || 'binary'}, ${fmtBytes(raw.size)})]`);
     }
   }
-  return blocks;
+  return { textBlocks, uploaded };
+}
+
+function fmtTokens(n: number): string {
+  if (!Number.isFinite(n)) return '';
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function formatUsageBadge(usage?: Record<string, any> | null): string | null {
+  if (!usage || typeof usage !== 'object') return null;
+  const totalObj = usage.total && typeof usage.total === 'object' ? usage.total : usage;
+  const input = Number(totalObj.input_tokens ?? totalObj.inputTokens ?? totalObj.prompt_tokens ?? 0);
+  const output = Number(totalObj.output_tokens ?? totalObj.outputTokens ?? totalObj.completion_tokens ?? 0);
+  const total = Number(totalObj.total_tokens ?? totalObj.totalTokens ?? (input + output));
+  const ctxWindow = Number(usage.model_context_window ?? usage.modelContextWindow ?? totalObj.context_window ?? 0);
+  if (ctxWindow > 0 && total > 0) {
+    const pct = Math.min(100, Math.round((total / ctxWindow) * 100));
+    return `ctx ${fmtTokens(total)}/${fmtTokens(ctxWindow)} (${pct}%)`;
+  }
+  if (input > 0 || output > 0) {
+    return `${fmtTokens(input)} in · ${fmtTokens(output)} out`;
+  }
+  if (total > 0) {
+    return `${fmtTokens(total)} tok`;
+  }
+  return null;
+}
+
+function ThinkingBlock({
+  text,
+  streaming,
+  hasMainText,
+}: {
+  text: string;
+  streaming?: boolean;
+  hasMainText?: boolean;
+}) {
+  const [open, setOpen] = useState<boolean>(Boolean(streaming && !hasMainText));
+  const userToggledRef = useRef(false);
+
+  useEffect(() => {
+    if (!streaming || userToggledRef.current) return;
+    setOpen(!hasMainText);
+  }, [streaming, hasMainText]);
+
+  return (
+    <details
+      className="chat-thinking-details"
+      open={open}
+      onToggle={(e) => {
+        const next = (e.currentTarget as HTMLDetailsElement).open;
+        if (next !== open) {
+          userToggledRef.current = true;
+          setOpen(next);
+        }
+      }}
+    >
+      <summary>
+        {streaming && !hasMainText ? '正在思考…' : '思考过程'}
+      </summary>
+      <div className="chat-thinking-body">{text}</div>
+    </details>
+  );
+}
+
+function ToolTraceCards({
+  tools,
+  streaming,
+}: {
+  tools: ChatToolTrace[];
+  streaming?: boolean;
+}) {
+  if (!tools || tools.length === 0) return null;
+  const running = tools.filter((t) => t.status === 'running');
+  const summaryText = streaming && running.length > 0
+    ? `正在调用：${running[running.length - 1].name}（共 ${tools.length} 项）`
+    : `已调用 ${tools.length} 个工具`;
+
+  return (
+    <details className="chat-tools-details" open={Boolean(streaming && running.length > 0)}>
+      <summary>{summaryText}</summary>
+      <div className="chat-tools-list">
+        {tools.map((t, idx) => {
+          const st = t.status || 'done';
+          const dotCls = st === 'running' ? 'is-running' : st === 'error' ? 'is-error' : 'is-done';
+          return (
+            <div key={t.id || idx} className="chat-tool-card">
+              <div className="chat-tool-card-head">
+                <span className="chat-tool-card-name mono">
+                  <span className={`chat-tool-dot ${dotCls}`} />
+                  {t.name}
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', flexShrink: 0 }}>
+                  {st === 'running'
+                    ? '执行中…'
+                    : t.duration_ms !== undefined
+                      ? `${t.duration_ms}ms`
+                      : st === 'error'
+                        ? '失败'
+                        : '完成'}
+                </span>
+              </div>
+              {t.args_summary && (
+                <div className="chat-tool-io mono">入参: {t.args_summary}</div>
+              )}
+              {t.result_summary && (
+                <div className="chat-tool-io mono">结果: {t.result_summary}</div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
 }
 
 interface ParsedUserContent {
@@ -191,13 +341,32 @@ export function ChatSurface({
   const [disconnected, setDisconnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState('');
-  const [streamTools, setStreamTools] = useState<Array<{ id?: string; name: string; status: string }>>([]);
+  const [streamThinking, setStreamThinking] = useState('');
+  const [streamTools, setStreamTools] = useState<ChatToolTrace[]>([]);
   const [streamProposals, setStreamProposals] = useState<string[]>([]);
+  const [streamError, setStreamError] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [sessionsModalOpen, setSessionsModalOpen] = useState(false);
   const [scopedSessions, setScopedSessions] = useState<ChatThread[]>([]);
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const [attachedFiles, setAttachedFiles] = useState<UploadFile[]>([]);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [defaultWorkspace, setDefaultWorkspace] = useState<string>('');
+  const [modelsInfo, setModelsInfo] = useState<BackendModelsPayload | null>(null);
+  const [editingCwd, setEditingCwd] = useState(false);
+  const [cwdDraft, setCwdDraft] = useState(thread.cwd || '');
+  const [updatingMode, setUpdatingMode] = useState(false);
+  const [editingMsgId, setEditingMsgId] = useState<number | null>(null);
+  const [editingMsgText, setEditingMsgText] = useState('');
+  const [pendingAction, setPendingAction] = useState<{
+    kind: 'recall' | 'edit';
+    message: ChatMessage;
+    editedText?: string;
+    pendingProposalsCount: number;
+    committedProposalsCount: number;
+    affectedMessagesCount: number;
+  } | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('ancor.drawerWidth'));
@@ -211,9 +380,88 @@ export function ChatSurface({
   const containerRef = useRef<HTMLElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
   const currentThread = useRef(thread.id);
   currentThread.current = thread.id;
+
+  const chatMode: ChatMode = thread.mode === 'workspace' ? 'workspace' : 'ancor';
+
+  useEffect(() => {
+    setCwdDraft(thread.cwd || defaultWorkspace || '');
+    setEditingCwd(false);
+  }, [thread.id, thread.cwd, defaultWorkspace]);
+
+  useEffect(() => {
+    api.chatHarnesses()
+      .then((res) => {
+        if (res.default_workspace) setDefaultWorkspace(res.default_workspace);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.chatModels(selectedHarnessId)
+      .then((res) => {
+        if (!cancelled) setModelsInfo(res);
+      })
+      .catch(() => {
+        if (!cancelled) setModelsInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedHarnessId]);
+
+  const availableModels = modelsInfo?.models || [];
+  const selectedModelId = thread.model || '';
+  const activeModelObj = useMemo(
+    () => availableModels.find((m) => m.id === (selectedModelId || modelsInfo?.default_model || '')),
+    [availableModels, selectedModelId, modelsInfo?.default_model]
+  );
+  const availableEfforts = useMemo(() => {
+    if (activeModelObj?.efforts?.length) return activeModelObj.efforts;
+    if (modelsInfo?.adapter === 'agy') return ['low', 'medium', 'high', 'xhigh', 'max'];
+    return ['low', 'medium', 'high', 'xhigh'];
+  }, [activeModelObj, modelsInfo?.adapter]);
+
+  async function handleModelChange(nextModel: string) {
+    if (updatingMode || streaming) return;
+    setUpdatingMode(true);
+    try {
+      const targetModelObj = availableModels.find((m) => m.id === nextModel);
+      const currentEffort = thread.reasoning_effort || '';
+      const nextEffort =
+        currentEffort && targetModelObj?.efforts?.length && !targetModelObj.efforts.includes(currentEffort)
+          ? ''
+          : currentEffort;
+      const updated = await api.updateThread(thread.id, {
+        model: nextModel || null,
+        ...(nextEffort !== currentEffort ? { reasoning_effort: nextEffort || null } : {}),
+      });
+      onSwitchThread(updated);
+      onToast(nextModel ? `已切换模型：${targetModelObj?.label || nextModel}` : '已恢复默认模型');
+    } catch (err: any) {
+      onToast(`切换模型失败：${err?.message || err}`);
+    } finally {
+      setUpdatingMode(false);
+    }
+  }
+
+  async function handleEffortChange(nextEffort: string) {
+    if (updatingMode || streaming) return;
+    setUpdatingMode(true);
+    try {
+      const updated = await api.updateThread(thread.id, { reasoning_effort: nextEffort || null });
+      onSwitchThread(updated);
+      onToast(nextEffort ? `已切换思考强度：${nextEffort}` : '已恢复默认思考强度');
+    } catch (err: any) {
+      onToast(`切换思考强度失败：${err?.message || err}`);
+    } finally {
+      setUpdatingMode(false);
+    }
+  }
 
   const isDark = theme === 'dark';
 
@@ -266,7 +514,10 @@ export function ChatSurface({
   }
 
   function applyStreamEvent(ev: Record<string, any>) {
-    if (ev.type === 'user_message' && ev.message) {
+    if (ev.type === 'rolled_back' && ev.truncated_from_id) {
+      setMessages((prev) => prev.filter((m) => m.id < ev.truncated_from_id));
+      onDataChanged();
+    } else if (ev.type === 'user_message' && ev.message) {
       setMessages((prev) =>
         prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message]
       );
@@ -274,6 +525,8 @@ export function ChatSurface({
       setMessages((prev) =>
         prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message]
       );
+    } else if (ev.type === 'thinking' && ev.text) {
+      setStreamThinking((prev) => prev + ev.text);
     } else if (ev.type === 'delta' && ev.text) {
       setStreamText((prev) => prev + ev.text);
     } else if (ev.type === 'message' && ev.text) {
@@ -284,7 +537,7 @@ export function ChatSurface({
       setStreamTools((prev) =>
         prev.map((t) =>
           (ev.tool_id && t.id === ev.tool_id) || (!ev.tool_id && t.name === ev.tool_name)
-            ? { ...t, status: 'done' }
+            ? { ...t, ...(ev.tool || {}), status: ev.tool?.status || 'done' }
             : t
         )
       );
@@ -299,10 +552,12 @@ export function ChatSurface({
         prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message]
       );
       setStreamText('');
+      setStreamThinking('');
       setStreamTools([]);
       setStreamProposals([]);
+      setStreamError(null);
     } else if (ev.type === 'error' && ev.error) {
-      onToast(ev.error);
+      setStreamError(String(ev.error));
     }
   }
 
@@ -310,13 +565,18 @@ export function ChatSurface({
     let cancelled = false;
     const ac = new AbortController();
     setStreamText('');
+    setStreamThinking('');
     setStreamTools([]);
     setStreamProposals([]);
+    setStreamError(null);
     setMenuOpen(false);
     setStreaming(false);
     setDisconnected(false);
     setAttachedFiles([]);
     setAttachmentsOpen(false);
+    setEditingMsgId(null);
+    stickToBottomRef.current = true;
+    setShowScrollToBottom(false);
     (async () => {
       await loadMessages();
       if (cancelled) return;
@@ -357,11 +617,191 @@ export function ChatSurface({
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [menuOpen]);
 
+  function handleTimelineScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = dist <= 80;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollToBottom(!nearBottom);
+  }
+
+  function scrollToBottom(smooth = true) {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setShowScrollToBottom(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  }
+
   useEffect(() => {
-    if (scrollRef.current) {
+    if (scrollRef.current && stickToBottomRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, streamText, streamTools, streamProposals]);
+  }, [messages, streamText, streamThinking, streamTools, streamProposals, streamError]);
+
+  async function handleModeChange(nextMode: ChatMode) {
+    if (updatingMode || streaming || nextMode === chatMode) return;
+    setUpdatingMode(true);
+    try {
+      const nextCwd = nextMode === 'workspace' ? (thread.cwd || defaultWorkspace || undefined) : thread.cwd;
+      const updated = await api.updateThread(thread.id, {
+        mode: nextMode,
+        ...(nextMode === 'workspace' && nextCwd ? { cwd: nextCwd } : {}),
+      });
+      onSwitchThread(updated);
+      onToast(nextMode === 'workspace' ? '已切换至工作区执行模式（可读写/执行）' : '已切换至 ANCOR 需求模式（只读沙箱）');
+    } catch (err: any) {
+      onToast(`切换模式失败：${err?.message || err}`);
+    } finally {
+      setUpdatingMode(false);
+    }
+  }
+
+  async function handleSaveCwd() {
+    const trimmed = cwdDraft.trim();
+    if (!trimmed) {
+      onToast('工作目录不能为空');
+      return;
+    }
+    setUpdatingMode(true);
+    try {
+      const updated = await api.updateThread(thread.id, { mode: 'workspace', cwd: trimmed });
+      setEditingCwd(false);
+      onSwitchThread(updated);
+      onToast(`已更新工作目录：${updated.cwd || trimmed}`);
+    } catch (err: any) {
+      onToast(`更新工作目录失败：${err?.message || err}`);
+    } finally {
+      setUpdatingMode(false);
+    }
+  }
+
+  function inspectTruncationImpact(targetMsgId: number) {
+    const affected = messages.filter((m) => m.id >= targetMsgId);
+    const seen = new Set<string>();
+    let pendingProposalsCount = 0;
+    let committedProposalsCount = 0;
+    for (const m of affected) {
+      for (const pid of m.proposal_ids || []) {
+        if (seen.has(pid)) continue;
+        seen.add(pid);
+        const p = proposals[pid];
+        if (!p || p.status === 'pending') pendingProposalsCount += 1;
+        else if (p.status === 'committed') committedProposalsCount += 1;
+      }
+    }
+    return { affectedMessagesCount: affected.length, pendingProposalsCount, committedProposalsCount };
+  }
+
+  function requestRecall(msg: ChatMessage) {
+    if (streaming) return;
+    const impact = inspectTruncationImpact(msg.id);
+    setPendingAction({ kind: 'recall', message: msg, ...impact });
+  }
+
+  function requestEditAndResend(msg: ChatMessage, editedText: string) {
+    if (streaming) return;
+    const nextText = editedText.trim();
+    if (!nextText && !(msg.attachments && msg.attachments.length > 0)) {
+      onToast('消息内容不能为空');
+      return;
+    }
+    const impact = inspectTruncationImpact(msg.id);
+    if (impact.pendingProposalsCount > 0 || impact.committedProposalsCount > 0 || impact.affectedMessagesCount > 2) {
+      setPendingAction({ kind: 'edit', message: msg, editedText: nextText, ...impact });
+    } else {
+      void executeEditMessage(msg, nextText);
+    }
+  }
+
+  async function executeRecallMessage(msg: ChatMessage) {
+    setActionBusy(true);
+    try {
+      const res = await api.recallThreadMessage(thread.id, msg.id);
+      setPendingAction(null);
+      setEditingMsgId(null);
+      await loadMessages();
+      onDataChanged();
+      const suffix = res.discarded_proposal_ids.length > 0
+        ? `（已同步丢弃 ${res.discarded_proposal_ids.length} 条未提交提案）`
+        : '';
+      onToast(`已撤回消息并同步回滚上下文${suffix}`);
+    } catch (err: any) {
+      onToast(`撤回失败：${err?.message || err}`);
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function executeEditMessage(msg: ChatMessage, nextText: string) {
+    setPendingAction(null);
+    setEditingMsgId(null);
+    setStreaming(true);
+    setDisconnected(false);
+    setStreamText('');
+    setStreamThinking('');
+    setStreamTools([]);
+    setStreamProposals([]);
+    setStreamError(null);
+    stickToBottomRef.current = true;
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const clientMessageId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      await api.editThreadMessage(
+        thread.id,
+        msg.id,
+        {
+          content: nextText,
+          preset_id: selectedHarnessId,
+          client_message_id: clientMessageId,
+          attachments: msg.attachments || [],
+        },
+        (ev) => {
+          if (currentThread.current === thread.id) applyStreamEvent(ev);
+        },
+        ac.signal
+      );
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        if (currentThread.current === thread.id) {
+          setDisconnected(true);
+          setStreamError(`编辑重发失败：${err?.message || err}`);
+        }
+      }
+    } finally {
+      if (currentThread.current === thread.id) {
+        abortRef.current = null;
+        setStreaming(false);
+      }
+      await loadMessages();
+      onDataChanged();
+    }
+  }
+
+  async function retryLastTurn(erroredAssistantMsgId?: number) {
+    if (streaming) return;
+    let targetUser: ChatMessage | undefined;
+    if (erroredAssistantMsgId !== undefined) {
+      const idx = messages.findIndex((m) => m.id === erroredAssistantMsgId);
+      for (let i = idx - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+          targetUser = messages[i];
+          break;
+        }
+      }
+    } else {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+          targetUser = messages[i];
+          break;
+        }
+      }
+    }
+    if (!targetUser) return;
+    await executeEditMessage(targetUser, targetUser.content);
+  }
 
   async function startNewScopedSession() {
     try {
@@ -429,16 +869,26 @@ export function ChatSurface({
     }
 
     let finalContent = baseText;
+    let uploadedAttachments: ChatAttachment[] = [];
     if (hasFiles) {
-      const blocks = await serializeAttachments(attachedFiles);
-      finalContent = [baseText, ...blocks].filter(Boolean).join('\n\n');
+      try {
+        const prepared = await prepareAttachments(thread.id, attachedFiles);
+        uploadedAttachments = prepared.uploaded;
+        finalContent = [baseText, ...prepared.textBlocks].filter(Boolean).join('\n\n');
+      } catch (err: any) {
+        onToast(`附件上传失败：${err?.message || err}`);
+        return;
+      }
     }
 
     setStreaming(true);
     setDisconnected(false);
     setStreamText('');
+    setStreamThinking('');
     setStreamTools([]);
     setStreamProposals([]);
+    setStreamError(null);
+    stickToBottomRef.current = true;
     const ac = new AbortController();
     abortRef.current = ac;
     const submitted = {
@@ -458,7 +908,12 @@ export function ChatSurface({
     try {
       await api.streamThreadMessage(
         thread.id,
-        { content: finalContent, preset_id: selectedHarnessId, client_message_id: submitted.clientMessageId },
+        {
+          content: finalContent,
+          preset_id: selectedHarnessId,
+          client_message_id: submitted.clientMessageId,
+          attachments: uploadedAttachments,
+        },
         (ev) => {
           if (
             ev.type === 'user_message' &&
@@ -473,8 +928,10 @@ export function ChatSurface({
       );
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        if (currentThread.current === thread.id) setDisconnected(true);
-        onToast(`对话连接失败：${err?.message || err}`);
+        if (currentThread.current === thread.id) {
+          setDisconnected(true);
+          setStreamError(`对话连接失败：${err?.message || err}`);
+        }
       }
     } finally {
       if (currentThread.current === thread.id) {
@@ -673,6 +1130,126 @@ export function ChatSurface({
           )}
         </header>
 
+        {/* Chat Mode Switcher & Workspace CWD Bar */}
+        <div className="chat-mode-bar">
+          <div className="chat-mode-pills" role="group" aria-label="对话模式">
+            <button
+              type="button"
+              className={`chat-mode-pill ${chatMode === 'ancor' ? 'active' : ''}`}
+              disabled={updatingMode || streaming}
+              onClick={() => handleModeChange('ancor')}
+              title="只读沙箱 + ANCOR 需求协作约束，适合需求澄清与提案确认"
+            >
+              ANCOR 需求（只读）
+            </button>
+            <button
+              type="button"
+              className={`chat-mode-pill is-workspace ${chatMode === 'workspace' ? 'active' : ''}`}
+              disabled={updatingMode || streaming}
+              onClick={() => handleModeChange('workspace')}
+              title="允许读写指定工作目录并直接执行命令，不强行走 ANCOR 提案"
+            >
+              工作区执行（读写）
+            </button>
+          </div>
+
+          <div className="chat-model-controls">
+            {availableModels.length > 0 && (
+              <select
+                className="chat-model-select mono"
+                aria-label="选择模型"
+                title="选择本会话使用的模型"
+                disabled={updatingMode || streaming}
+                value={selectedModelId}
+                onChange={(e) => handleModelChange(e.target.value)}
+              >
+                <option value="">
+                  模型：默认{modelsInfo?.default_model ? ` (${modelsInfo.default_model})` : ''}
+                </option>
+                {selectedModelId && !availableModels.some((m) => m.id === selectedModelId) && (
+                  <option value={selectedModelId}>{selectedModelId}</option>
+                )}
+                {availableModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              className="chat-model-select mono"
+              aria-label="选择思考强度"
+              title="选择本会话的 Reasoning Effort 强度"
+              disabled={updatingMode || streaming}
+              value={thread.reasoning_effort || ''}
+              onChange={(e) => handleEffortChange(e.target.value)}
+              style={{ maxWidth: 120 }}
+            >
+              <option value="">
+                强度：默认{activeModelObj?.default_effort || modelsInfo?.default_effort ? ` (${activeModelObj?.default_effort || modelsInfo?.default_effort})` : ''}
+              </option>
+              {availableEfforts.map((eff) => (
+                <option key={eff} value={eff}>
+                  {eff}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {chatMode === 'workspace' && (
+            <div className="chat-cwd-bar">
+              {editingCwd ? (
+                <form
+                  onSubmit={(e) => { e.preventDefault(); void handleSaveCwd(); }}
+                  style={{ display: 'flex', alignItems: 'center', gap: 5, width: '100%' }}
+                >
+                  <input
+                    type="text"
+                    className="input mono"
+                    aria-label="工作目录路径"
+                    value={cwdDraft}
+                    onChange={(e) => setCwdDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setEditingCwd(false);
+                        setCwdDraft(thread.cwd || defaultWorkspace || '');
+                      }
+                    }}
+                    autoFocus
+                    disabled={updatingMode}
+                    style={{ fontSize: 11.5, padding: '3px 8px', flex: 1, minWidth: 120 }}
+                  />
+                  <button type="submit" className="btn btn-sm btn-primary" disabled={updatingMode}>保存</button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={updatingMode}
+                    onClick={() => {
+                      setEditingCwd(false);
+                      setCwdDraft(thread.cwd || defaultWorkspace || '');
+                    }}
+                  >
+                    取消
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="chat-cwd-chip mono"
+                  onClick={() => {
+                    setCwdDraft(thread.cwd || defaultWorkspace || '');
+                    setEditingCwd(true);
+                  }}
+                  title={`当前工作目录：${thread.cwd || defaultWorkspace || '默认'}（点击修改）`}
+                >
+                  <FolderOpenOutlined style={{ marginRight: 5 }} />
+                  {thread.cwd || defaultWorkspace || '设置工作目录'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Contextual Sync Bar (shown only when stale or out-of-sync with left pane) */}
         {isDrawer && syncMeta && (syncMeta.isStale || (syncMeta.leftRequest && syncMeta.leftRequest.id !== thread.request_id && thread.kind !== 'create')) && (
           <div className={`chat-sync-bar ${syncMeta.isStale ? 'is-stale' : ''}`}>
@@ -696,14 +1273,16 @@ export function ChatSurface({
         )}
 
         {/* Messages Timeline powered by @ant-design/x Bubble + XMarkdown */}
-        <div
-          ref={scrollRef}
-          className="scroll-area chat-timeline"
-        >
+        <div className="chat-timeline-wrap">
           <div
-            className="chat-timeline-inner"
-            style={{ maxWidth: isDrawer ? '100%' : 760 }}
+            ref={scrollRef}
+            className="scroll-area chat-timeline"
+            onScroll={handleTimelineScroll}
           >
+            <div
+              className="chat-timeline-inner"
+              style={{ maxWidth: isDrawer ? '100%' : 760 }}
+            >
             {messages.length === 0 && greeting && (
               <Bubble
                 placement="start"
@@ -731,35 +1310,123 @@ export function ChatSurface({
 
               if (m.role === 'user') {
                 const parsed = parseUserMessage(m.content);
+                const imgAtts = (m.attachments || []).filter((a) => a.mime?.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(a.name || ''));
+                const isEditingThis = editingMsgId === m.id;
                 return (
-                  <Bubble
-                    key={m.id}
-                    placement="end"
-                    shape="corner"
-                    variant="filled"
-                    classNames={{ content: 'chat-bubble-user' }}
-                    content={m.content}
-                    contentRender={() => (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                        {parsed.attachments.length > 0 && (
-                          <div className="chat-msg-attachments">
-                            {parsed.attachments.map((att, idx) => (
-                              <span key={idx} className="chat-att-pill">
-                                <FileTextOutlined /> {att.name}
-                              </span>
-                            ))}
+                  <div key={m.id} className="chat-user-group">
+                    <Bubble
+                      placement="end"
+                      shape="corner"
+                      variant="filled"
+                      classNames={{ content: 'chat-bubble-user' }}
+                      content={m.content}
+                      contentRender={() => (
+                        isEditingThis ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: isMobile ? 220 : 300 }}>
+                            <textarea
+                              className="input"
+                              rows={3}
+                              value={editingMsgText}
+                              onChange={(e) => setEditingMsgText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  setEditingMsgId(null);
+                                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                  e.preventDefault();
+                                  requestEditAndResend(m, editingMsgText);
+                                }
+                              }}
+                              autoFocus
+                              style={{ width: '100%', fontSize: 13.5, resize: 'vertical' }}
+                            />
+                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setEditingMsgId(null)}>
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => requestEditAndResend(m, editingMsgText)}
+                              >
+                                保存并重发
+                              </button>
+                            </div>
                           </div>
-                        )}
-                        {parsed.text && (
-                          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{parsed.text}</div>
-                        )}
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            {imgAtts.length > 0 && (
+                              <div className="chat-msg-attachments">
+                                {imgAtts.map((att) => (
+                                  <a
+                                    key={att.id}
+                                    href={att.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="chat-att-thumb-link"
+                                    title={att.name}
+                                  >
+                                    <img src={att.url} alt={att.name} className="chat-att-thumb" />
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                            {parsed.attachments.length > 0 && (
+                              <div className="chat-msg-attachments">
+                                {parsed.attachments.map((att, idx) => (
+                                  <span key={idx} className="chat-att-pill">
+                                    <FileTextOutlined /> {att.name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {parsed.text && (
+                              <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{parsed.text}</div>
+                            )}
+                          </div>
+                        )
+                      )}
+                    />
+                    {!isEditingThis && !streaming && (
+                      <div className="chat-user-actions">
+                        <CopyButton text={m.content} onToast={onToast} />
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<EditOutlined />}
+                          title="编辑并重发"
+                          aria-label="编辑并重发"
+                          style={{ color: 'var(--fg-muted)' }}
+                          onClick={() => {
+                            setEditingMsgId(m.id);
+                            setEditingMsgText(m.content);
+                          }}
+                        />
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<ReloadOutlined />}
+                          title="重新发送"
+                          aria-label="重新发送"
+                          style={{ color: 'var(--fg-muted)' }}
+                          onClick={() => requestEditAndResend(m, m.content)}
+                        />
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<RollbackOutlined />}
+                          title="撤回此消息及后续回复"
+                          aria-label="撤回消息"
+                          style={{ color: 'var(--fg-muted)' }}
+                          onClick={() => requestRecall(m)}
+                        />
                       </div>
                     )}
-                  />
+                  </div>
                 );
               }
 
               const hasProposals = (m.proposal_ids || []).some((pid) => Boolean(proposals[pid]));
+              const usageLabel = formatUsageBadge(m.usage);
               return (
                 <div key={m.id} className="chat-assistant-group">
                   <Bubble
@@ -768,15 +1435,11 @@ export function ChatSurface({
                     variant="outlined"
                     classNames={{ content: 'chat-bubble-assistant' }}
                     header={
-                      m.tools && m.tools.length > 0 ? (
-                        <details className="chat-tools-details">
-                          <summary>已调用 {m.tools.length} 个工具</summary>
-                          <div className="chat-tools-list">
-                            {m.tools.map((t, idx) => (
-                              <div key={idx} className="mono">• {t.name}</div>
-                            ))}
-                          </div>
-                        </details>
+                      (m.thinking || (m.tools && m.tools.length > 0)) ? (
+                        <div>
+                          {m.thinking && <ThinkingBlock text={m.thinking} />}
+                          {m.tools && m.tools.length > 0 && <ToolTraceCards tools={m.tools} />}
+                        </div>
                       ) : undefined
                     }
                     content={m.content}
@@ -786,10 +1449,22 @@ export function ChatSurface({
                       </div>
                     )}
                     footer={
-                      m.content ? (
-                        <div className="chat-bubble-footer">
-                          <CopyButton text={m.content} onToast={onToast} />
+                      (m.content || m.model || usageLabel || m.error_text) ? (
+                        <div className="chat-bubble-footer" style={{ flexWrap: 'wrap' }}>
+                          {m.content && <CopyButton text={m.content} onToast={onToast} />}
+                          {m.error_text && !streaming && (
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={<ReloadOutlined />}
+                              onClick={() => retryLastTurn(m.id)}
+                              style={{ color: 'var(--ai)' }}
+                            >
+                              重试
+                            </Button>
+                          )}
                           {m.model && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>{m.model}</span>}
+                          {usageLabel && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>· {usageLabel}</span>}
                         </div>
                       ) : undefined
                     }
@@ -831,24 +1506,29 @@ export function ChatSurface({
                   variant="outlined"
                   classNames={{ content: 'chat-bubble-assistant' }}
                   streaming
-                  loading={!streamText}
+                  loading={!streamText && !streamThinking && streamTools.length === 0}
                   loadingRender={() => (
                     <div style={{ fontSize: 13, color: 'var(--ai)', display: 'flex', alignItems: 'center', gap: 8 }}>
                       <span className="ai-pulse">●</span> {activeHarness.label} 正在思考…
                     </div>
                   )}
                   header={
-                    streamTools.length > 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--ai)', marginBottom: 4 }}>
-                        正在调用：{streamTools[streamTools.length - 1].name}…
+                    (streamThinking || streamTools.length > 0) ? (
+                      <div>
+                        {streamThinking && (
+                          <ThinkingBlock text={streamThinking} streaming hasMainText={Boolean(streamText)} />
+                        )}
+                        {streamTools.length > 0 && <ToolTraceCards tools={streamTools} streaming />}
                       </div>
                     ) : undefined
                   }
                   content={streamText}
                   contentRender={(text) => (
-                    <div className="md-body">
-                      <XMarkdown content={String(text)} streaming={{ hasNextChunk: true }} />
-                    </div>
+                    text ? (
+                      <div className="md-body">
+                        <XMarkdown content={String(text)} streaming={{ hasNextChunk: true }} />
+                      </div>
+                    ) : null
                   )}
                 />
                 {streamProposals.length > 0 && (
@@ -878,7 +1558,36 @@ export function ChatSurface({
                 )}
               </div>
             )}
+
+            {streamError && !streaming && (
+              <div className="chat-error-banner" role="alert">
+                <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', flex: 1 }}>
+                  {streamError}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ai"
+                  onClick={() => {
+                    setStreamError(null);
+                    void retryLastTurn();
+                  }}
+                >
+                  <ReloadOutlined /> 重试
+                </button>
+              </div>
+            )}
+            </div>
           </div>
+
+          {showScrollToBottom && (
+            <button
+              type="button"
+              className="chat-scroll-bottom-btn"
+              onClick={() => scrollToBottom(true)}
+            >
+              <ArrowDownOutlined /> {streaming ? '回到底部（生成中）' : '回到底部'}
+            </button>
+          )}
         </div>
 
         {/* Composer powered by @ant-design/x Sender + Attachments + Prompts */}
@@ -919,6 +1628,38 @@ export function ChatSurface({
             <DraftStatus active={!!input || attachedFiles.length > 0} saved={draft.saved} disconnected={disconnected} />
           </div>
         </footer>
+
+        {pendingAction && (
+          <ConfirmDialog
+            open
+            title={pendingAction.kind === 'recall' ? '确认撤回此消息？' : '确认编辑并重新生成？'}
+            confirmLabel={pendingAction.kind === 'recall' ? '确认撤回' : '确认重发'}
+            confirmClassName={pendingAction.kind === 'recall' ? 'btn-danger' : 'btn-primary'}
+            busy={actionBusy}
+            onClose={() => setPendingAction(null)}
+            onConfirm={() => {
+              if (pendingAction.kind === 'recall') {
+                void executeRecallMessage(pendingAction.message);
+              } else {
+                void executeEditMessage(pendingAction.message, pendingAction.editedText || '');
+              }
+            }}
+          >
+            <p style={{ margin: 0, fontSize: 13.5, color: 'var(--fg-secondary)', lineHeight: 1.55 }}>
+              将移除此条及后续共 <strong>{pendingAction.affectedMessagesCount}</strong> 条消息，并同步回滚底层 CLI 会话上下文。
+            </p>
+            {pendingAction.pendingProposalsCount > 0 && (
+              <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--warn, #e5a54b)' }}>
+                注意：后续消息中包含 <strong>{pendingAction.pendingProposalsCount}</strong> 条未提交提案，撤回后将自动丢弃。
+              </p>
+            )}
+            {pendingAction.committedProposalsCount > 0 && (
+              <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--fg-muted)' }}>
+                提示：其中 <strong>{pendingAction.committedProposalsCount}</strong> 条已锚定提交的提案会继续保留在 ANCOR 需求中，不会被撤销。
+              </p>
+            )}
+          </ConfirmDialog>
+        )}
 
         {sessionsModalOpen && (
           <div className="modal-backdrop" onClick={() => setSessionsModalOpen(false)}>

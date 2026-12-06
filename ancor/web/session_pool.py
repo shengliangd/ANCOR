@@ -93,8 +93,20 @@ class WarmSession:
         resume_session_id: str | None,
         system_prompt: str,
         on_event: EventCallback,
+        images: list[Path] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[str | None, str | None]:
         raise NotImplementedError
+
+    async def rollback(
+        self,
+        num_turns: int,
+        *,
+        resume_session_id: str | None = None,
+        system_prompt: str = '',
+    ) -> bool:
+        return False
 
     async def interrupt(self) -> bool:
         return False
@@ -115,12 +127,16 @@ class CodexAppServerSession(WarmSession):
         mcp_url: str | None,
         mcp_command: list[str],
         env: dict[str, str],
+        sandbox_mode: str = 'read-only',
+        cwd: str | None = None,
     ):
         super().__init__(key, backend)
         self.extra_args = list(extra_args)
         self.mcp_url = mcp_url
         self.mcp_command = list(mcp_command)
         self.env = dict(env)
+        self.sandbox_mode = sandbox_mode
+        self.cwd = cwd
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._rpc_id = 0
@@ -130,6 +146,8 @@ class CodexAppServerSession(WarmSession):
         self._active_turn_id: str | None = None
         self._initialized = False
         self._thread_ready = False
+        self._last_usage: dict[str, Any] | None = None
+        self._saw_reasoning_delta = False
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
@@ -147,6 +165,8 @@ class CodexAppServerSession(WarmSession):
             mcp_command=self.mcp_command,
             mcp_url=self.mcp_url,
             env=self.env,
+            cwd=Path(self.cwd) if self.cwd else None,
+            read_only=(self.sandbox_mode == 'read-only'),
             mcp_auto_approve=True,
         )
         assert isinstance(self.backend, CodexBackend)
@@ -246,31 +266,158 @@ class CodexAppServerSession(WarmSession):
             delta = params.get('delta')
             if isinstance(delta, str) and delta and cb:
                 await cb({'kind': 'delta', 'text': delta})
+        elif method in {
+            'item/reasoning/summaryTextDelta',
+            'item/reasoning/textDelta',
+            'item/reasoning/delta',
+        }:
+            delta = params.get('delta') or params.get('text')
+            if isinstance(delta, str) and delta and cb:
+                self._saw_reasoning_delta = True
+                await cb({'kind': 'thinking', 'text': delta})
+        elif method in {'thread/tokenUsage/updated', 'turn/tokenUsage/updated'}:
+            usage = params.get('tokenUsage') or params.get('usage') or params
+            if isinstance(usage, dict):
+                self._last_usage = usage
+                if cb:
+                    await cb({'kind': 'usage', 'usage': usage})
+        elif method in {'thread/started', 'turn/started'}:
+            obj = params.get('thread') or params.get('turn') or params
+            if isinstance(obj, dict):
+                model = obj.get('model') or params.get('model')
+                if isinstance(model, str) and model.strip() and cb:
+                    await cb({'kind': 'model', 'model': model.strip(), 'provider': 'openai'})
         elif method in {'item/started', 'item/completed'}:
             item = params.get('item') if isinstance(params.get('item'), dict) else {}
             itype = str(item.get('type') or '').lower()
             if itype == 'agentmessage' and method == 'item/completed':
                 text = item.get('text')
                 if isinstance(text, str) and text and cb:
-                    await cb({'kind': 'message', 'text': text})
-            elif itype in {'mcptoolcall', 'commandexecution', 'toolcall'}:
+                    await cb({
+                        'kind': 'message',
+                        'text': text,
+                        'item_id': str(item.get('id') or '') or None,
+                    })
+            elif itype in {'reasoning', 'thinking'} and method == 'item/completed' and not self._saw_reasoning_delta:
+                r_text = item.get('text')
+                if not r_text and isinstance(item.get('summary'), list):
+                    r_text = '\n'.join(str(s) for s in item['summary'] if s)
+                if isinstance(r_text, str) and r_text.strip() and cb:
+                    await cb({'kind': 'thinking', 'text': r_text})
+            elif itype in {'mcptoolcall', 'commandexecution', 'toolcall', 'filechange'}:
                 name = str(item.get('tool') or item.get('name') or item.get('command') or itype)
                 tid = str(item.get('id') or '')
                 if method == 'item/started' and cb:
-                    await cb({'kind': 'tool_start', 'tool_name': name, 'tool_id': tid})
+                    await cb({
+                        'kind': 'tool_start',
+                        'tool_name': name,
+                        'tool_id': tid,
+                        'tool_args': item.get('arguments') or item.get('command') or item.get('input') or item.get('changes'),
+                    })
                 elif method == 'item/completed' and cb:
+                    err_val = item.get('error')
+                    res_val = (
+                        item.get('result')
+                        or item.get('aggregatedOutput')
+                        or item.get('aggregated_output')
+                        or item.get('output')
+                        or err_val
+                    )
                     await cb({
                         'kind': 'tool_end',
                         'tool_name': name,
                         'tool_id': tid,
-                        'tool_result': item.get('result') or item.get('error'),
+                        'tool_result': res_val,
+                        'tool_error': bool(err_val or str(item.get('status') or '').lower() == 'failed'),
                     })
         elif method == 'turn/completed':
             turn = params.get('turn') if isinstance(params.get('turn'), dict) else {}
+            model = turn.get('model') or params.get('model')
+            if isinstance(model, str) and model.strip() and cb:
+                await cb({'kind': 'model', 'model': model.strip(), 'provider': 'openai'})
+            usage = turn.get('usage') or params.get('usage') or self._last_usage
+            if isinstance(usage, dict) and cb:
+                await cb({'kind': 'usage', 'usage': usage})
             err = turn.get('error')
             err_text = (err.get('message') if isinstance(err, dict) else str(err)) if err else None
             if self._turn_done and not self._turn_done.done():
                 self._turn_done.set_result((self.native_session_id, err_text))
+
+    async def _ensure_thread(self, *, resume_session_id: str | None, system_prompt: str) -> None:
+        if self._thread_ready:
+            return
+        thread_opts: dict[str, Any] = {
+            'sandbox': self.sandbox_mode,
+            'approvalPolicy': 'never',
+            'developerInstructions': system_prompt,
+        }
+        if self.cwd:
+            thread_opts['cwd'] = self.cwd
+        target_sid = resume_session_id or self.native_session_id
+        if target_sid:
+            try:
+                res = await self._rpc('thread/resume', {'threadId': target_sid, **thread_opts})
+                tid = (res or {}).get('thread', {}).get('id') or target_sid
+                self.native_session_id = str(tid)
+                self._thread_ready = True
+                model = (res or {}).get('model') or (res or {}).get('thread', {}).get('model')
+                if isinstance(model, str) and model.strip() and self._turn_cb:
+                    await self._turn_cb({'kind': 'model', 'model': model.strip(), 'provider': 'openai'})
+            except Exception:
+                target_sid = None
+        if not self._thread_ready:
+            res = await self._rpc('thread/start', thread_opts)
+            tid = (res or {}).get('thread', {}).get('id')
+            if not tid:
+                raise RuntimeError('codex app-server thread/start returned no thread id')
+            self.native_session_id = str(tid)
+            self._thread_ready = True
+            model = (res or {}).get('model') or (res or {}).get('thread', {}).get('model')
+            if isinstance(model, str) and model.strip() and self._turn_cb:
+                await self._turn_cb({'kind': 'model', 'model': model.strip(), 'provider': 'openai'})
+
+    async def rollback(
+        self,
+        num_turns: int,
+        *,
+        resume_session_id: str | None = None,
+        system_prompt: str = '',
+    ) -> bool:
+        if num_turns <= 0:
+            return True
+        target_sid = resume_session_id or self.native_session_id
+        if not target_sid:
+            return False
+        self.busy = True
+        self.touch()
+        try:
+            await self._ensure_started()
+            if not self._thread_ready:
+                thread_opts: dict[str, Any] = {
+                    'threadId': target_sid,
+                    'sandbox': self.sandbox_mode,
+                    'approvalPolicy': 'never',
+                }
+                if system_prompt:
+                    thread_opts['developerInstructions'] = system_prompt
+                if self.cwd:
+                    thread_opts['cwd'] = self.cwd
+                res = await self._rpc('thread/resume', thread_opts, timeout=15.0)
+                tid = (res or {}).get('thread', {}).get('id') or target_sid
+                self.native_session_id = str(tid)
+                self._thread_ready = True
+            await self._rpc(
+                'thread/rollback',
+                {'threadId': self.native_session_id, 'numTurns': int(num_turns)},
+                timeout=15.0,
+            )
+            return True
+        except Exception as exc:
+            log.warning('codex app-server thread/rollback failed for %s: %s', self.key[0], exc)
+            return False
+        finally:
+            self.busy = False
+            self.touch()
 
     async def run_turn(
         self,
@@ -279,53 +426,32 @@ class CodexAppServerSession(WarmSession):
         resume_session_id: str | None,
         system_prompt: str,
         on_event: EventCallback,
+        images: list[Path] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[str | None, str | None]:
         self.busy = True
         self.touch()
+        self._saw_reasoning_delta = False
+        self._last_usage = None
         try:
             await self._ensure_started()
-            if not self._thread_ready:
-                target_sid = resume_session_id or self.native_session_id
-                if target_sid:
-                    try:
-                        res = await self._rpc(
-                            'thread/resume',
-                            {
-                                'threadId': target_sid,
-                                'sandbox': 'read-only',
-                                'approvalPolicy': 'never',
-                                'developerInstructions': system_prompt,
-                            },
-                        )
-                        tid = (res or {}).get('thread', {}).get('id') or target_sid
-                        self.native_session_id = str(tid)
-                        self._thread_ready = True
-                    except Exception:
-                        target_sid = None
-                if not self._thread_ready:
-                    res = await self._rpc(
-                        'thread/start',
-                        {
-                            'sandbox': 'read-only',
-                            'approvalPolicy': 'never',
-                            'developerInstructions': system_prompt,
-                        },
-                    )
-                    tid = (res or {}).get('thread', {}).get('id')
-                    if not tid:
-                        raise RuntimeError('codex app-server thread/start returned no thread id')
-                    self.native_session_id = str(tid)
-                    self._thread_ready = True
-
             self._turn_cb = on_event
+            await self._ensure_thread(resume_session_id=resume_session_id, system_prompt=system_prompt)
             self._turn_done = asyncio.get_running_loop().create_future()
-            turn_res = await self._rpc(
-                'turn/start',
-                {
-                    'threadId': self.native_session_id,
-                    'input': [{'type': 'text', 'text': prompt}],
-                },
-            )
+            input_items: list[dict[str, Any]] = []
+            for img_path in images or []:
+                input_items.append({'type': 'localImage', 'path': str(Path(img_path).expanduser().resolve())})
+            input_items.append({'type': 'text', 'text': prompt})
+            turn_params: dict[str, Any] = {
+                'threadId': self.native_session_id,
+                'input': input_items,
+            }
+            if model and model.strip():
+                turn_params['model'] = model.strip()
+            if reasoning_effort and reasoning_effort.strip():
+                turn_params['effort'] = reasoning_effort.strip()
+            turn_res = await self._rpc('turn/start', turn_params)
             self._active_turn_id = (turn_res or {}).get('turn', {}).get('id')
             sid, err = await self._turn_done
             return sid, err
@@ -429,6 +555,8 @@ class SessionPool:
         mcp_url: str | None,
         mcp_command: list[str],
         env: dict[str, str],
+        sandbox_mode: str = 'read-only',
+        cwd: str | None = None,
     ) -> WarmSession | None:
         if not self.supports_warm_session(backend):
             return None
@@ -436,11 +564,24 @@ class SessionPool:
         key = (thread_id, harness_key)
         existing = self._sessions.get(key)
         if existing is not None and existing.is_alive():
-            existing.touch()
-            return existing
+            if isinstance(existing, CodexAppServerSession) and (
+                existing.sandbox_mode != sandbox_mode or existing.cwd != cwd
+            ):
+                self._sessions.pop(key, None)
+                asyncio.create_task(existing.close())
+            else:
+                existing.touch()
+                return existing
         if isinstance(backend, CodexBackend):
             sess: WarmSession = CodexAppServerSession(
-                key, backend, extra_args=extra_args, mcp_url=mcp_url, mcp_command=mcp_command, env=env,
+                key,
+                backend,
+                extra_args=extra_args,
+                mcp_url=mcp_url,
+                mcp_command=mcp_command,
+                env=env,
+                sandbox_mode=sandbox_mode,
+                cwd=cwd,
             )
         else:
             return None
@@ -451,6 +592,12 @@ class SessionPool:
         sess = self._sessions.pop((thread_id, harness_key), None)
         if sess is not None:
             await sess.close()
+
+    async def drop_thread_sessions(self, thread_id: str) -> None:
+        for key in [k for k in self._sessions if k[0] == thread_id]:
+            sess = self._sessions.pop(key, None)
+            if sess is not None:
+                await sess.close()
 
     def begin_live_turn(self, thread_id: str) -> LiveTurnBuffer:
         buf = LiveTurnBuffer(thread_id)

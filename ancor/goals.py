@@ -860,7 +860,6 @@ class GoalStore:
             from .request_contract import FIELDS
             return {
                 'request_id': req['id'],
-                'title': req['title'],
                 'priority': req.get('priority') or 'medium',
                 'status': req['status'],
                 'generation': req['generation'],
