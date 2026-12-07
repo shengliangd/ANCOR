@@ -282,8 +282,11 @@ def build_goal_prompt(
         packet['rotation_reason'] = rotation_reason
 
     handoff_guidance = (
-        'If handoff or checklist is present (especially after a session rotation), verify workspace state '
-        'against handoff first, do NOT repeat listed dead_ends, and continue from next_step. '
+        'If handoff or checklist is present (especially after a session rotation or relay), verify workspace state '
+        'and current authoritative requirements (ancor_request_read) against handoff first, and do NOT repeat listed dead_ends; '
+        'continue from next_step only when it still serves end-to-end throughput under the current generation — '
+        'if predecessor scaffolding (locks, gates, thresholds) or next_step bottlenecks throughput or rests on obsolete premises, '
+        'simplify or refactor directly rather than patching or following it mechanically. '
         'Use ancor_goal_handoff(handoff=..., checklist=..., usage=...) to cleanly rotate into a fresh session when context grows '
         'or between phases; you may also pass handoff/checklist/usage to ancor_goal_wait. '
     )

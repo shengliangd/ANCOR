@@ -4,6 +4,7 @@ from ancor.backends import LaunchSpec
 from ancor.backends import CodexBackend
 from ancor.daemon import AncorDaemon
 from ancor.prompt_loader import load_execution_prompt
+from ancor.watcher import build_goal_prompt
 
 
 @pytest.mark.parametrize('role', ['root', 'goal', 'judge'])
@@ -37,3 +38,31 @@ def test_launches_receive_only_their_role_instructions(role):
 def test_unknown_execution_role_is_rejected():
     with pytest.raises(ValueError):
         load_execution_prompt('../goal')
+
+
+def test_goal_prompt_and_soul_encode_scaffolding_goodput_and_handoff_subtraction():
+    goal_soul = load_execution_prompt('goal')
+    assert 'disposable scaffolding' in goal_soul
+    assert 'update_generation' in goal_soul
+    assert 'goodput' in goal_soul.lower()
+    assert 'implied ETA' in goal_soul
+
+    launch_prompt = build_goal_prompt(
+        {
+            'goal_id': 'g-lead',
+            'request_id': 'req1',
+            'parent_goal_id': 'root',
+            'request_ref': {'id': 'req1', 'generation': 2},
+            'objective': 'Run pipeline',
+            'done_criteria': 'All outputs verified',
+            'scope': {'readable_requests': ['req1']},
+            'budget': {},
+            'handoff': {'verified_progress': 'phase 1 done', 'next_step': 'check lock'},
+        },
+        [],
+        shift_seq=2,
+        rotation_reason='agent_handoff',
+    )
+    assert 'predecessor scaffolding' in launch_prompt
+    assert 'obsolete premises' in launch_prompt
+    assert 'simplify or refactor directly' in launch_prompt
