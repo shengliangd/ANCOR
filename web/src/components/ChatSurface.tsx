@@ -416,10 +416,17 @@ export function ChatSurface({
 
   const availableModels = modelsInfo?.models || [];
   const selectedModelId = thread.model || '';
+  const effectiveModelId = selectedModelId || modelsInfo?.default_model || '';
   const activeModelObj = useMemo(
-    () => availableModels.find((m) => m.id === (selectedModelId || modelsInfo?.default_model || '')),
-    [availableModels, selectedModelId, modelsInfo?.default_model]
+    () => availableModels.find((m) => m.id === effectiveModelId),
+    [availableModels, effectiveModelId]
   );
+  const effectiveEffort =
+    thread.reasoning_effort ||
+    (selectedModelId
+      ? activeModelObj?.default_effort || modelsInfo?.default_effort
+      : modelsInfo?.default_effort || activeModelObj?.default_effort) ||
+    '';
   const availableEfforts = useMemo(() => {
     if (activeModelObj?.efforts?.length) return activeModelObj.efforts;
     if (modelsInfo?.adapter === 'agy') return ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -1160,14 +1167,16 @@ export function ChatSurface({
                 aria-label="选择模型"
                 title="选择本会话使用的模型"
                 disabled={updatingMode || streaming}
-                value={selectedModelId}
+                value={effectiveModelId}
                 onChange={(e) => handleModelChange(e.target.value)}
               >
-                <option value="">
-                  模型：默认{modelsInfo?.default_model ? ` (${modelsInfo.default_model})` : ''}
-                </option>
-                {selectedModelId && !availableModels.some((m) => m.id === selectedModelId) && (
-                  <option value={selectedModelId}>{selectedModelId}</option>
+                {!effectiveModelId && (
+                  <option value="" disabled>
+                    选择模型
+                  </option>
+                )}
+                {effectiveModelId && !availableModels.some((m) => m.id === effectiveModelId) && (
+                  <option value={effectiveModelId}>{effectiveModelId}</option>
                 )}
                 {availableModels.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -1181,16 +1190,18 @@ export function ChatSurface({
               aria-label="选择思考强度"
               title="选择本会话的 Reasoning Effort 强度"
               disabled={updatingMode || streaming}
-              value={thread.reasoning_effort || ''}
+              value={effectiveEffort}
               onChange={(e) => handleEffortChange(e.target.value)}
-              style={{ maxWidth: 120 }}
+              style={{ maxWidth: 132 }}
             >
-              <option value="">
-                强度：默认{activeModelObj?.default_effort || modelsInfo?.default_effort ? ` (${activeModelObj?.default_effort || modelsInfo?.default_effort})` : ''}
-              </option>
+              {!effectiveEffort && (
+                <option value="" disabled>
+                  思考强度
+                </option>
+              )}
               {availableEfforts.map((eff) => (
                 <option key={eff} value={eff}>
-                  {eff}
+                  强度：{eff}
                 </option>
               ))}
             </select>
@@ -1427,48 +1438,56 @@ export function ChatSurface({
 
               const hasProposals = (m.proposal_ids || []).some((pid) => Boolean(proposals[pid]));
               const usageLabel = formatUsageBadge(m.usage);
+              const hasContent = Boolean(m.content && m.content.trim());
+              const assistantHeader =
+                (m.thinking || (m.tools && m.tools.length > 0)) ? (
+                  <div>
+                    {m.thinking && <ThinkingBlock text={m.thinking} />}
+                    {m.tools && m.tools.length > 0 && <ToolTraceCards tools={m.tools} />}
+                  </div>
+                ) : undefined;
+              const assistantFooter =
+                (hasContent || m.model || usageLabel || m.error_text) ? (
+                  <div className="chat-bubble-footer" style={{ flexWrap: 'wrap' }}>
+                    {hasContent && <CopyButton text={m.content} onToast={onToast} />}
+                    {m.error_text && !streaming && (
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<ReloadOutlined />}
+                        onClick={() => retryLastTurn(m.id)}
+                        style={{ color: 'var(--ai)' }}
+                      >
+                        重试
+                      </Button>
+                    )}
+                    {m.model && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>{m.model}</span>}
+                    {usageLabel && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>· {usageLabel}</span>}
+                  </div>
+                ) : undefined;
               return (
                 <div key={m.id} className="chat-assistant-group">
-                  <Bubble
-                    placement="start"
-                    shape="corner"
-                    variant="outlined"
-                    classNames={{ content: 'chat-bubble-assistant' }}
-                    header={
-                      (m.thinking || (m.tools && m.tools.length > 0)) ? (
-                        <div>
-                          {m.thinking && <ThinkingBlock text={m.thinking} />}
-                          {m.tools && m.tools.length > 0 && <ToolTraceCards tools={m.tools} />}
+                  {hasContent ? (
+                    <Bubble
+                      placement="start"
+                      shape="corner"
+                      variant="outlined"
+                      classNames={{ content: 'chat-bubble-assistant' }}
+                      header={assistantHeader}
+                      content={m.content}
+                      contentRender={(text) => (
+                        <div className="md-body">
+                          <XMarkdown content={String(text)} />
                         </div>
-                      ) : undefined
-                    }
-                    content={m.content}
-                    contentRender={(text) => (
-                      <div className="md-body">
-                        <XMarkdown content={String(text)} />
-                      </div>
-                    )}
-                    footer={
-                      (m.content || m.model || usageLabel || m.error_text) ? (
-                        <div className="chat-bubble-footer" style={{ flexWrap: 'wrap' }}>
-                          {m.content && <CopyButton text={m.content} onToast={onToast} />}
-                          {m.error_text && !streaming && (
-                            <Button
-                              type="text"
-                              size="small"
-                              icon={<ReloadOutlined />}
-                              onClick={() => retryLastTurn(m.id)}
-                              style={{ color: 'var(--ai)' }}
-                            >
-                              重试
-                            </Button>
-                          )}
-                          {m.model && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>{m.model}</span>}
-                          {usageLabel && <span className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>· {usageLabel}</span>}
-                        </div>
-                      ) : undefined
-                    }
-                  />
+                      )}
+                      footer={assistantFooter}
+                    />
+                  ) : (
+                    <>
+                      {assistantHeader}
+                      {assistantFooter}
+                    </>
+                  )}
                   {hasProposals && (
                     <div className="chat-proposals-stack">
                       {(m.proposal_ids || []).map((pid) => {
@@ -1498,66 +1517,73 @@ export function ChatSurface({
               );
             })}
 
-            {streaming && (
-              <div className="chat-assistant-group">
-                <Bubble
-                  placement="start"
-                  shape="corner"
-                  variant="outlined"
-                  classNames={{ content: 'chat-bubble-assistant' }}
-                  streaming
-                  loading={!streamText && !streamThinking && streamTools.length === 0}
-                  loadingRender={() => (
-                    <div style={{ fontSize: 13, color: 'var(--ai)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="ai-pulse">●</span> {activeHarness.label} 正在思考…
+            {streaming && (() => {
+              const hasStreamHeader = Boolean(streamThinking || streamTools.length > 0);
+              const hasStreamContent = Boolean(streamText && streamText.trim());
+              const streamHeaderNode = hasStreamHeader ? (
+                <div>
+                  {streamThinking && (
+                    <ThinkingBlock text={streamThinking} streaming hasMainText={hasStreamContent} />
+                  )}
+                  {streamTools.length > 0 && <ToolTraceCards tools={streamTools} streaming />}
+                </div>
+              ) : undefined;
+              return (
+                <div className="chat-assistant-group">
+                  {!hasStreamHeader || hasStreamContent ? (
+                    <Bubble
+                      placement="start"
+                      shape="corner"
+                      variant="outlined"
+                      classNames={{ content: 'chat-bubble-assistant' }}
+                      streaming
+                      loading={!hasStreamContent && !hasStreamHeader}
+                      loadingRender={() => (
+                        <div style={{ fontSize: 13, color: 'var(--ai)', display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span className="ai-pulse">●</span> {activeHarness.label} 正在思考…
+                        </div>
+                      )}
+                      header={streamHeaderNode}
+                      content={streamText}
+                      contentRender={(text) => (
+                        text ? (
+                          <div className="md-body">
+                            <XMarkdown content={String(text)} streaming={{ hasNextChunk: true }} />
+                          </div>
+                        ) : null
+                      )}
+                    />
+                  ) : (
+                    streamHeaderNode
+                  )}
+                  {streamProposals.length > 0 && (
+                    <div className="chat-proposals-stack">
+                      {streamProposals.map((pid) => {
+                        const p = proposals[pid];
+                        if (!p) return null;
+                        return (
+                          <ProposalCard
+                            key={pid}
+                            proposal={p}
+                            onCommitted={(res) => {
+                              loadMessages();
+                              onDataChanged();
+                              onProposalCommitted?.(res, p);
+                            }}
+                            onDiscarded={() => {
+                              loadMessages();
+                              onDataChanged();
+                            }}
+                            onOpenRequest={onOpenRequest}
+                            onToast={onToast}
+                          />
+                        );
+                      })}
                     </div>
                   )}
-                  header={
-                    (streamThinking || streamTools.length > 0) ? (
-                      <div>
-                        {streamThinking && (
-                          <ThinkingBlock text={streamThinking} streaming hasMainText={Boolean(streamText)} />
-                        )}
-                        {streamTools.length > 0 && <ToolTraceCards tools={streamTools} streaming />}
-                      </div>
-                    ) : undefined
-                  }
-                  content={streamText}
-                  contentRender={(text) => (
-                    text ? (
-                      <div className="md-body">
-                        <XMarkdown content={String(text)} streaming={{ hasNextChunk: true }} />
-                      </div>
-                    ) : null
-                  )}
-                />
-                {streamProposals.length > 0 && (
-                  <div className="chat-proposals-stack">
-                    {streamProposals.map((pid) => {
-                      const p = proposals[pid];
-                      if (!p) return null;
-                      return (
-                        <ProposalCard
-                          key={pid}
-                          proposal={p}
-                          onCommitted={(res) => {
-                            loadMessages();
-                            onDataChanged();
-                            onProposalCommitted?.(res, p);
-                          }}
-                          onDiscarded={() => {
-                            loadMessages();
-                            onDataChanged();
-                          }}
-                          onOpenRequest={onOpenRequest}
-                          onToast={onToast}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
+                </div>
+              );
+            })()}
 
             {streamError && !streaming && (
               <div className="chat-error-banner" role="alert">

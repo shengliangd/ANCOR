@@ -394,7 +394,7 @@ export function RequestsView({
   onToast,
 }: Props) {
   const isAdv = uiMode === 'advanced';
-  const [filter, setFilter] = useState<'open' | 'attention' | 'paused' | 'all'>(() =>
+  const [filter, setFilter] = useState<'open' | 'paused' | 'all'>(() =>
     requests.some(
       (r) => !['accepted', 'cancelled', 'invalidated', 'paused'].includes(r.status)
     )
@@ -491,31 +491,18 @@ export function RequestsView({
     return specVersions.find((v) => v.generation === viewingGen) || null;
   }, [req, viewingGen, specVersions]);
 
+  const openCount = useMemo(
+    () => requests.filter((r) => !['accepted', 'cancelled', 'invalidated', 'paused'].includes(r.status)).length,
+    [requests]
+  );
   const pausedCount = useMemo(() => requests.filter((r) => r.status === 'paused').length, [requests]);
-
-  const totalResourceSummary = useMemo(() => {
-    const totals: Record<string, number> = {};
-    let reqCount = 0;
-    for (const r of requests) {
-      const entries = Object.entries(r.resource_usage || {}).filter(([, v]) => typeof v === 'number' && v > 0);
-      if (entries.length) {
-        reqCount += 1;
-        for (const [k, v] of entries) {
-          totals[k] = (totals[k] || 0) + v;
-        }
-      }
-    }
-    return { badges: formatResourceBadges(totals), reqCount };
-  }, [requests]);
 
   const filteredRequests = useMemo(() => {
     const q = query.trim().toLowerCase();
     return requests.filter((r) => {
       const isTerm = r.status === 'accepted' || r.status === 'cancelled' || r.status === 'invalidated';
       const isPaused = r.status === 'paused';
-      const needsAttn = !isTerm && !isPaused && (r.open_questions_count > 0 || r.status === 'awaiting_acceptance');
       if (filter === 'open' && (isTerm || isPaused)) return false;
-      if (filter === 'attention' && !needsAttn) return false;
       if (filter === 'paused' && !isPaused) return false;
       if (q && !`${r.title} ${isAdv ? r.id : ''}`.toLowerCase().includes(q)) return false;
       return true;
@@ -889,8 +876,7 @@ export function RequestsView({
             />
             <div className="seg">
               {([
-                ['open', '进行中'],
-                ['attention', '待处理'],
+                ['open', openCount > 0 ? `进行中 (${openCount})` : '进行中'],
                 ['paused', pausedCount > 0 ? `已暂停 (${pausedCount})` : '已暂停'],
                 ['all', '全部'],
               ] as const).map(([k, lbl]) => (
@@ -899,33 +885,6 @@ export function RequestsView({
                 </button>
               ))}
             </div>
-            {totalResourceSummary.badges.length > 0 && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  flexWrap: 'wrap',
-                  padding: '6px 9px',
-                  borderRadius: 9,
-                  background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-subtle)',
-                  fontSize: 11.5,
-                }}
-              >
-                <span style={{ color: 'var(--fg-muted)', fontWeight: 600 }}>
-                  集群占用（{totalResourceSummary.reqCount} 个需求）
-                </span>
-                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                  {totalResourceSummary.badges.map((b) => (
-                    <span key={b.key} className="badge badge-ai mono" style={{ fontSize: 11, padding: '1px 6px' }}>
-                      {b.label}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           <div

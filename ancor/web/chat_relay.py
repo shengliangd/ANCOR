@@ -233,6 +233,62 @@ def _load_codex_models(backend: CodexBackend) -> dict[str, Any]:
     }
 
 
+def _infer_effort_from_model_id(model_id: str | None) -> str | None:
+    if not model_id:
+        return None
+    lower = model_id.strip().lower()
+    for eff in ('xhigh', 'medium', 'high', 'low', 'max'):
+        if lower.endswith(f'-{eff}') or lower.endswith(f'({eff})') or lower.endswith(f' {eff}'):
+            return eff
+    return None
+
+
+def _extract_args_model_effort(args: list[str]) -> tuple[str | None, str | None]:
+    model: str | None = None
+    effort: str | None = None
+    idx = 0
+    while idx < len(args):
+        tok = str(args[idx]).strip()
+        if tok in {'--model', '-m'} and idx + 1 < len(args):
+            val = str(args[idx + 1]).strip()
+            if val:
+                model = val
+            idx += 2
+            continue
+        if tok.startswith('--model='):
+            val = tok.split('=', 1)[1].strip()
+            if val:
+                model = val
+        elif tok.startswith('-m='):
+            val = tok.split('=', 1)[1].strip()
+            if val:
+                model = val
+        elif tok == '--effort' and idx + 1 < len(args):
+            val = str(args[idx + 1]).strip()
+            if val:
+                effort = val
+            idx += 2
+            continue
+        elif tok.startswith('--effort='):
+            val = tok.split('=', 1)[1].strip()
+            if val:
+                effort = val
+        elif tok == '-c' and idx + 1 < len(args):
+            kv = str(args[idx + 1]).strip()
+            if '=' in kv:
+                k, v = kv.split('=', 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == 'model' and v:
+                    model = v
+                elif k == 'model_reasoning_effort' and v:
+                    effort = v
+            idx += 2
+            continue
+        idx += 1
+    return model, effort
+
+
 def _load_agy_models(backend: AgyBackend) -> dict[str, Any]:
     models: list[dict[str, Any]] = []
     try:
@@ -261,13 +317,44 @@ def _load_agy_models(backend: AgyBackend) -> dict[str, Any]:
                         'id': mid,
                         'label': label,
                         'efforts': list(_DEFAULT_AGY_EFFORTS),
-                        'default_effort': None,
+                        'default_effort': _infer_effort_from_model_id(mid) or _infer_effort_from_model_id(label),
                     })
     except (OSError, subprocess.SubprocessError) as exc:
         log.debug('Failed to fetch agy models via %s: %s', backend.command, exc)
+
+    raw_default_model: str | None = None
+    default_effort: str | None = None
+    settings_path = (Path.home() / '.gemini' / 'antigravity-cli' / 'settings.json').expanduser()
+    if settings_path.is_file():
+        try:
+            data = json.loads(settings_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                if isinstance(data.get('model'), str) and data['model'].strip():
+                    raw_default_model = data['model'].strip()
+                if isinstance(data.get('effort'), str) and data['effort'].strip():
+                    default_effort = data['effort'].strip()
+        except (OSError, ValueError):
+            pass
+
+    default_model: str | None = None
+    if raw_default_model:
+        low = raw_default_model.lower()
+        matched = next(
+            (m for m in models if m['id'].lower() == low or m['label'].lower() == low),
+            None,
+        )
+        if matched:
+            default_model = matched['id']
+            if not default_effort:
+                default_effort = matched.get('default_effort')
+        else:
+            default_model = raw_default_model
+            if not default_effort:
+                default_effort = _infer_effort_from_model_id(raw_default_model)
+
     return {
-        'default_model': None,
-        'default_effort': None,
+        'default_model': default_model,
+        'default_effort': default_effort,
         'models': models,
     }
 
@@ -280,7 +367,7 @@ def list_backend_models(
     refresh: bool = False,
 ) -> dict[str, Any]:
     option, backend = resolve_harness(config, preset_id, registry)
-    cache_key = f'{option.backend}::{backend.command}'
+    cache_key = f'{option.backend}::{backend.command}::{" ".join(option.args)}'
     now = time.monotonic()
     if not refresh and cache_key in _MODEL_CACHE:
         cached_at, cached_val = _MODEL_CACHE[cache_key]
@@ -294,12 +381,28 @@ def list_backend_models(
     else:
         info = {'default_model': None, 'default_effort': None, 'models': []}
 
+    arg_model, arg_effort = _extract_args_model_effort(list(option.args))
+    eff_default_model = arg_model or info.get('default_model')
+    models = info.get('models') or []
+    matched_default = next(
+        (m for m in models if eff_default_model and m['id'].lower() == eff_default_model.lower()),
+        None,
+    )
+    if matched_default:
+        eff_default_model = matched_default['id']
+    eff_default_effort = (
+        arg_effort
+        or info.get('default_effort')
+        or (matched_default.get('default_effort') if matched_default else None)
+        or _infer_effort_from_model_id(eff_default_model)
+    )
+
     payload = {
         'backend': option.backend,
         'adapter': option.adapter,
-        'default_model': info.get('default_model'),
-        'default_effort': info.get('default_effort'),
-        'models': info.get('models') or [],
+        'default_model': eff_default_model,
+        'default_effort': eff_default_effort,
+        'models': models,
     }
     _MODEL_CACHE[cache_key] = (now, payload)
     return {**payload, 'preset_id': option.id}
