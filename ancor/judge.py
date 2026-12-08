@@ -43,11 +43,6 @@ class JudgeGate:
             raise ValueError(f'request {request_id} is not stably active')
         content = self.store.content(request_id)
         grants = self.store.active_grants(request_id)
-        goals = self.goal_store.list_goals(request_id=request_id, include_terminal=True)
-        goal_results = [
-            g['result'] for g in goals
-            if g.get('result') is not None
-        ]
         return {
             'request': {
                 'id': req['id'],
@@ -70,7 +65,6 @@ class JudgeGate:
                 'summary': summary,
                 'artifacts': artifacts,
                 'eval_evidence': eval_evidence,
-                'goal_results': goal_results,
             },
         }
 

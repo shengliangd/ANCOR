@@ -143,3 +143,37 @@ def test_delivery_receipt_is_atomic_and_idempotent(tmp_path, decision, monkeypat
     assert first == second
     assert len(gate.list_verdicts(req['id'])) == 1
     assert not any(e['id'] == eid for e in store.pending_events())
+
+
+def test_build_judge_packet_omits_goal_results(tmp_path):
+    store = Store(tmp_path / 'requests.db')
+    req = _make_request(store)
+    goals = GoalStore(store)
+    goals.spawn_goal({
+        'goal_id': 'goal-large-1',
+        'request_ref': {'id': req['id'], 'generation': req['generation']},
+        'objective': 'Run intermediate batch job',
+        'done_criteria': 'Batch job done',
+        'scope': {'readable_requests': [req['id']], 'can_ask_human': False},
+        'budget': {},
+    })
+    goals.report_result('goal-large-1', {
+        'goal_id': 'goal-large-1',
+        'request_generation': req['generation'],
+        'status': 'completed',
+        'summary': 'Huge intermediate payload ' + ('x' * 10000),
+    })
+
+    judge = JudgeGate(store, goals, max_rejects=3)
+    packet = judge.build_judge_packet(
+        req['id'],
+        summary='Final deliverable ready',
+        artifacts=[{'path': '/tmp/clean/report.md', 'desc': 'quality report'}],
+        eval_evidence='All checks passed',
+    )
+    assert 'goal_results' not in packet['delivery']
+    assert packet['delivery'] == {
+        'summary': 'Final deliverable ready',
+        'artifacts': [{'path': '/tmp/clean/report.md', 'desc': 'quality report'}],
+        'eval_evidence': 'All checks passed',
+    }
