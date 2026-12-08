@@ -1700,20 +1700,26 @@ class GoalStore:
         """Global active resource utilization view summed across non-terminal goals."""
         totals: dict[str, float] = {}
         by_goal: dict[str, dict[str, float]] = {}
+        active_statuses = tuple(sorted(ACTIVE_GOAL_STATUSES))
+        placeholders = ','.join('?' for _ in active_statuses)
         with self.store._readonly() as db:
-            rows = db.execute('SELECT * FROM active_goals').fetchall()
+            rows = db.execute(
+                f'SELECT goal_id, resource_usage FROM active_goals WHERE status IN ({placeholders})',
+                active_statuses,
+            ).fetchall()
             for row in rows:
-                goal = _decode_goal(row)
-                if goal['status'] not in ACTIVE_GOAL_STATUSES:
+                raw_usage = row['resource_usage']
+                if not raw_usage or raw_usage == '{}':
                     continue
+                usage_map = json.loads(raw_usage) if isinstance(raw_usage, str) else raw_usage
                 g_usage: dict[str, float] = {}
-                for key, amt in (goal.get('resource_usage') or {}).items():
+                for key, amt in (usage_map or {}).items():
                     val = float(amt)
                     if val > 0:
                         totals[key] = totals.get(key, 0.0) + val
                         g_usage[key] = g_usage.get(key, 0.0) + val
                 if g_usage:
-                    by_goal[goal['goal_id']] = g_usage
+                    by_goal[row['goal_id']] = g_usage
         return {
             'active_usage': totals,
             'global_limits': self.global_limits,

@@ -546,19 +546,20 @@ def create_web_router(
 
     @router.get('/requests')
     def list_requests(include_closed: bool = Query(default=True)):
-        rows = ancor_core.store.list_requests_raw()
-        all_goals = ancor_core.goal_store.list_goals(include_terminal=True)
-        goals_by_req: dict[str, list[dict[str, Any]]] = {}
-        for g in all_goals:
-            goals_by_req.setdefault(g['request_id'], []).append(g)
-        all_qs = ancor_core.store.questions()
-        qs_by_req: dict[str, list[dict[str, Any]]] = {}
-        for q in all_qs:
-            if q['state'] == 'open':
-                qs_by_req.setdefault(q['request_id'], []).append(q)
-        verdicts_by_req = ancor_core.judge_gate.list_all_verdicts_by_request()
-        cluster = ancor_core.cluster_status()
-        by_goal = cluster.get('by_goal') or {}
+        with ancor_core.store.readonly_session():
+            rows = ancor_core.store.list_requests_raw()
+            all_goals = ancor_core.goal_store.list_goals(include_terminal=True)
+            goals_by_req: dict[str, list[dict[str, Any]]] = {}
+            for g in all_goals:
+                goals_by_req.setdefault(g['request_id'], []).append(g)
+            all_qs = ancor_core.store.questions()
+            qs_by_req: dict[str, list[dict[str, Any]]] = {}
+            for q in all_qs:
+                if q['state'] == 'open':
+                    qs_by_req.setdefault(q['request_id'], []).append(q)
+            verdicts_by_req = ancor_core.judge_gate.list_all_verdicts_by_request()
+            cluster = ancor_core.cluster_status()
+            by_goal = cluster.get('by_goal') or {}
 
         items = []
         for r in reversed(rows):
@@ -581,37 +582,42 @@ def create_web_router(
 
     @router.get('/requests/{request_id}')
     def get_request(request_id: str):
-        try:
-            req = ancor_core.store.get_request(request_id)
-        except KeyError as exc:
-            raise _http_error(exc)
-        content = ancor_core.store.content(request_id)
-        grants = ancor_core.store.active_grants(request_id)
-        goals = ancor_core.goal_store.list_goals(request_id=request_id, include_terminal=True)
-        waits = _load_waits_by_goal(ancor_core)
-        shifts_by_goal = _load_shifts_by_goal(ancor_core, [g['goal_id'] for g in goals])
-        cluster = ancor_core.cluster_status()
-        by_goal = cluster.get('by_goal') or {}
-        req_usage, _ = _sum_goal_resources(goals, by_goal)
-        safe_goals = []
-        for g in goals:
-            item = dict(g)
-            item.pop('session_id', None)
-            item['wait'] = waits.get(g['goal_id'])
-            item['shifts'] = shifts_by_goal.get(g['goal_id'], [])
-            item['resource_usage'] = {
-                k: float(v) for k, v in (by_goal.get(g['goal_id']) or {}).items()
-                if isinstance(v, (int, float)) and float(v) > 0
+        with ancor_core.store.readonly_session():
+            try:
+                req = ancor_core.store.get_request(request_id)
+            except KeyError as exc:
+                raise _http_error(exc)
+            content = ancor_core.store.content(request_id)
+            grants = ancor_core.store.active_grants(request_id)
+            goals = ancor_core.goal_store.list_goals(request_id=request_id, include_terminal=True)
+            waits = _load_waits_by_goal(ancor_core)
+            shifts_by_goal = _load_shifts_by_goal(ancor_core, [g['goal_id'] for g in goals])
+            by_goal = {
+                g['goal_id']: (g.get('resource_usage') or {})
+                for g in goals
+                if g.get('status') in {'pending', 'running', 'waiting_external', 'paused'}
             }
-            safe_goals.append(item)
+            req_usage, _ = _sum_goal_resources(goals, by_goal)
+            safe_goals = []
+            for g in goals:
+                item = dict(g)
+                item.pop('session_id', None)
+                item['wait'] = waits.get(g['goal_id'])
+                item['shifts'] = shifts_by_goal.get(g['goal_id'], [])
+                item['resource_usage'] = {
+                    k: float(v) for k, v in (by_goal.get(g['goal_id']) or {}).items()
+                    if isinstance(v, (int, float)) and float(v) > 0
+                }
+                safe_goals.append(item)
 
-        verdicts = list(reversed(ancor_core.judge_gate.list_verdicts(request_id)))
-        for v in verdicts:
-            v['shared_models'] = judge_shares_model(v, safe_goals)
-        questions = ancor_core.store.questions(request_id)
-        open_qs = [q for q in questions if q['state'] == 'open']
-        notes = ancor_core.note_list(request_id, limit=50)['items']
-        changes = ancor_core.change_history(request_id, limit=50, include_notes=False)['items']
+            verdicts = list(reversed(ancor_core.judge_gate.list_verdicts(request_id)))
+            for v in verdicts:
+                v['shared_models'] = judge_shares_model(v, safe_goals)
+            questions = ancor_core.store.questions(request_id)
+            open_qs = [q for q in questions if q['state'] == 'open']
+            notes = ancor_core.note_list(request_id, limit=50)['items']
+            changes = ancor_core.change_history(request_id, limit=50, include_notes=False)['items']
+            artifacts = _request_artifacts(req, safe_goals, verdicts, store=ancor_core.store)
         # Temporarily hide uncommitted proposals from request detail until proposal cleanup/expiry is implemented.
         pending_proposals: list[dict[str, Any]] = []
 
@@ -624,7 +630,7 @@ def create_web_router(
             'goals': safe_goals,
             'resource_usage': req_usage,
             'judge_verdicts': verdicts,
-            'artifacts': _request_artifacts(req, safe_goals, verdicts, store=ancor_core.store),
+            'artifacts': artifacts,
             'questions': questions,
             'notes': notes,
             'changes': changes,

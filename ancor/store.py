@@ -6,6 +6,7 @@ of human consent. Returned dictionaries are detached copies, never live state.
 from contextlib import contextmanager
 import json
 import sqlite3
+import threading
 import time
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ NOTE_MAX_CHARS = 16000
 class Store(Changes):
     def __init__(self, path):
         self.path = str(path)
+        self._ro_local = threading.local()
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirements'").fetchone():
                 raise RuntimeError('Unsupported ANCOR schema; automatic migration is not supported')
@@ -74,6 +76,8 @@ class Store(Changes):
                     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
                     payload TEXT NOT NULL, source_key TEXT UNIQUE,
                     acknowledged INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS events_kind_id
+                    ON events(kind, id DESC);
                 CREATE TABLE IF NOT EXISTS inbox_dimmed (
                     item_key TEXT PRIMARY KEY,
                     dimmed_at REAL NOT NULL);
@@ -103,12 +107,36 @@ class Store(Changes):
 
     @contextmanager
     def _readonly(self):
+        existing = getattr(self._ro_local, 'db', None)
+        if existing is not None:
+            yield existing
+            return
         db = sqlite3.connect(f'file:{self.path}?mode=ro', uri=True, timeout=30)
         db.row_factory = sqlite3.Row
         try:
             yield db
         finally:
             db.close()
+
+    @contextmanager
+    def readonly_session(self):
+        """Reuse one read-only SQLite connection and snapshot across nested _readonly() calls."""
+        existing = getattr(self._ro_local, 'db', None)
+        if existing is not None:
+            yield existing
+            return
+        db = sqlite3.connect(f'file:{self.path}?mode=ro', uri=True, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        self._ro_local.db = db
+        try:
+            yield db
+        finally:
+            self._ro_local.db = None
+            try:
+                db.rollback()
+            finally:
+                db.close()
 
     @staticmethod
     def _text(value):

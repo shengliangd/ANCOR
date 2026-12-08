@@ -44,21 +44,29 @@ class Changes:
                 UNIQUE(point_id, revision));
             CREATE UNIQUE INDEX IF NOT EXISTS point_current
                 ON point_versions(point_id) WHERE invalidated_at IS NULL;
+            CREATE INDEX IF NOT EXISTS point_versions_request
+                ON point_versions(request_id, invalidated_at);
             CREATE TABLE IF NOT EXISTS questions (
                 id TEXT PRIMARY KEY, request_id TEXT NOT NULL, task_id TEXT,
                 body TEXT NOT NULL, reason TEXT NOT NULL, point_ids TEXT NOT NULL,
                 state TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL, created_by TEXT NOT NULL,
                 resolved_change_id TEXT, closed_reason TEXT);
+            CREATE INDEX IF NOT EXISTS questions_request
+                ON questions(request_id, created_at, id);
             CREATE TABLE IF NOT EXISTS question_replies (
                 id TEXT PRIMARY KEY, question_id TEXT NOT NULL, change_id TEXT NOT NULL,
                 body TEXT NOT NULL, created_at REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS question_replies_question
+                ON question_replies(question_id, created_at, id);
             CREATE TABLE IF NOT EXISTS question_delivery (
                 question_id TEXT PRIMARY KEY, forwarded INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS grants (
                 id TEXT PRIMARY KEY, request_id TEXT NOT NULL, action TEXT NOT NULL,
                 target TEXT NOT NULL, scope TEXT NOT NULL, change_id TEXT NOT NULL,
                 created_at REAL NOT NULL, revoked_change_id TEXT);
+            CREATE INDEX IF NOT EXISTS grants_request
+                ON grants(request_id);
             CREATE TABLE IF NOT EXISTS command_bindings (
                 command_id TEXT PRIMARY KEY, generation INTEGER NOT NULL,
                 verification_id INTEGER NOT NULL);
@@ -462,8 +470,12 @@ class Changes:
 
     def questions(self, rid=None):
         with self._readonly() as db:
-            rows = [dict(r) for r in db.execute('SELECT * FROM questions WHERE (? IS NULL OR request_id=?) '
-                                              'ORDER BY created_at,id', (rid, rid))]
+            if rid is None:
+                rows = [dict(r) for r in db.execute(
+                    'SELECT * FROM questions ORDER BY created_at,id')]
+            else:
+                rows = [dict(r) for r in db.execute(
+                    'SELECT * FROM questions WHERE request_id=? ORDER BY created_at,id', (rid,))]
             if not rows:
                 return rows
             if rid is None:
