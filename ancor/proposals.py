@@ -188,7 +188,16 @@ def write_proposal_file(
         'hash': digest,
         'title': title or '',
         'summary': summary,
-        'display': '向用户展示 summary 与 path 的可点击链接，并请求确认 reference；不要读回、粘贴或转述正文。',
+        'display': (
+            f'Show the user `summary` and a clickable Markdown link using `file_url` '
+            f'([{reference}.md]({path.as_uri()}))'
+            + (f' (and `web_url`: {web_url})' if web_url else '')
+            + f', without reading back, pasting, or paraphrasing the proposal body. '
+            f'If your harness exposes a native interactive choice/question UI '
+            f'(e.g. `ask_question`, `request_user_input_async`), you MUST invoke it to confirm `{reference}` '
+            f'(options: Confirm `{reference}` / Request changes / Cancel) — frozen proposal approval is '
+            f'not a trivial yes/no question. Ensure the clickable link is visible before or alongside the choice UI.'
+        ),
         'fallback': f'cat {path}',
     }
     if web_url:

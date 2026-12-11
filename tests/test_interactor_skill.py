@@ -88,6 +88,9 @@ def test_signal_guidance_requires_brief_factual_non_prescriptive_messages():
         assert 'superseded drafts' in text.lower()
     for text in (skill, native_prompt):
         assert 'do not cite or quote `skill.md`' in text.lower()
+        assert 'not a trivial yes/no question' in text.lower()
+        assert 'file://` scheme' in text.lower()
+        assert 'repeat steps 3–4' in text.lower()
 
 
 def test_all_packaged_prompts_and_skills_are_english_only():

@@ -69,16 +69,21 @@ and never mention unconfirmed proposal references or superseded drafts.
    `confirmation.path`, `confirmation.file_url`, and optionally
    `confirmation.web_url`; it does not contain the proposal body.
 3. Show the user `confirmation.summary` together with a clickable Markdown link
-   to `confirmation.path` (using `confirmation.file_url`, and
-   `confirmation.web_url` when present). If the default path is outside what the
-   current harness can open, pass `--proposal-dir <readable-dir>` when proposing
-   or regenerate with `ancor core --proposal-dir <dir> change file <reference>`.
-   Do not read the proposal file back into chat, do not paste the file body into
-   chat, and do not paraphrase it as the authoritative proposal.
-4. Ask the user to confirm that exact `confirmation.reference` concisely (using the
-   harness's native choice UI when available, e.g. confirm `<reference>` /
-   request changes / cancel). Do not cite or quote `SKILL.md` or protocol rules
-   to justify why confirmation is required.
+   using `confirmation.file_url` (always with the `file://` scheme, e.g.
+   `[<reference>.md](<file_url>)`), and `confirmation.web_url` when present,
+   ensuring the link is visible in chat before or alongside the confirmation UI.
+   If the default path is outside what the current harness can open, pass
+   `--proposal-dir <readable-dir>` when proposing or regenerate with
+   `ancor core --proposal-dir <dir> change file <reference>`. Do not read the
+   proposal file back into chat, do not paste the file body into chat, and do
+   not paraphrase it as the authoritative proposal.
+4. Ask the user to confirm that exact `confirmation.reference` concisely. When
+   the harness provides a native interactive choice/question UI (such as
+   `ask_question` or `request_user_input_async`), you **must** invoke it with
+   concrete options (e.g. confirm `<reference>` / request changes / cancel)
+   rather than asking in plain text; frozen proposal approval is a formal gate,
+   not a trivial yes/no question. Do not cite or quote `SKILL.md` or protocol
+   rules to justify why confirmation is required.
 5. After the user confirms, commit only the frozen proposal:
 
    ```bash
@@ -88,7 +93,9 @@ and never mention unconfirmed proposal references or superseded drafts.
    The commit command accepts no title, fields, operations, or other proposal
    content. It commits exactly the stored proposal. Do not create a second
    proposal and commit that instead.
-6. If the user wants changes, propose again and show the new link and
+6. If the user wants changes, propose again and repeat steps 3–4 for the new
+   proposal: show the new clickable `file_url` link (and `web_url` when
+   present) and invoke the native choice UI again for the new
    `confirmation.reference`. The old `confirmation.reference` does not authorize
    the new content.
 

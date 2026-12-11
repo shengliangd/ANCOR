@@ -220,6 +220,9 @@ def test_cli_signal_is_proposal_only_and_commits_frozen_reference(tmp_path, caps
     assert path.stat().st_mode & 0o777 == 0o444
     assert '发送信号' in confirmation['summary']
     assert f'/review/signals/{proposal["signal_id"]}' in confirmation.get('web_url', '')
+    assert f'[{ref}.md]({confirmation["file_url"]})' in confirmation['display']
+    assert 'MUST invoke it' in confirmation['display']
+    assert 'not a trivial yes/no question' in confirmation['display']
     rendered = path.read_text(encoding='utf-8')
     assert ref in rendered
     assert 'cluster A is under maintenance' in rendered
