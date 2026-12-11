@@ -51,6 +51,12 @@ Reads are always safe. Every formal mutation and coordinator signal (`ancor core
 is **proposal-only**: it writes a frozen confirmation file and returns a
 `confirmation.reference`; it does not commit until `ancor core change commit <reference>`.
 
+When proposing a coordinator signal (`ancor core signal`), keep it brief, factual,
+and self-contained: state only the issue, observed facts, evidence paths, or
+explicit user boundaries; do not prescribe fixes, implementation steps, or
+execution decisions for the coordinator unless the user explicitly specified them,
+and never mention unconfirmed proposal references or superseded drafts.
+
 ## Proposal and confirmation flow
 
 1. When clarifying ambiguous intent, presenting choices (such as answering open
@@ -69,9 +75,10 @@ is **proposal-only**: it writes a frozen confirmation file and returns a
    or regenerate with `ancor core --proposal-dir <dir> change file <reference>`.
    Do not read the proposal file back into chat, do not paste the file body into
    chat, and do not paraphrase it as the authoritative proposal.
-4. Ask the user to confirm that exact `confirmation.reference` (using the
+4. Ask the user to confirm that exact `confirmation.reference` concisely (using the
    harness's native choice UI when available, e.g. confirm `<reference>` /
-   request changes / cancel).
+   request changes / cancel). Do not cite or quote `SKILL.md` or protocol rules
+   to justify why confirmation is required.
 5. After the user confirms, commit only the frozen proposal:
 
    ```bash

@@ -125,6 +125,10 @@ Use `ancor_request_accept_propose` with the resolved request, follow the entry-p
 ## Other natural-language interactions
 
 - Use `ancor_signal_propose` for general information or reminders to the coordinator, preserving facts and uncertainty.
+  - Relay only what the user asked to communicate: the reported issue, observed facts, key evidence paths, or explicit user boundaries.
+  - Do not prescribe fixes, optimization recipes, implementation steps, acceptance gates, or execution decisions for the coordinator unless the user explicitly specified them.
+  - Keep signals brief (typically 1-3 sentences per issue); point to evidence files by path instead of pasting long chat diagnostics.
+  - Keep signal text self-contained: never mention unconfirmed proposal references, confirmation workflow steps, or superseded drafts.
 - Use confirmed pause, resume, cancel, and request-changes proposals when explicitly requested (failure to meet existing intent after delivery is a request for changes and need not alter points).
 - Use `ancor_overview` and `ancor_request_get` for progress, active goals, questions, and Judge verdicts. Only `awaiting_acceptance` means the user must decide on delivery; Goal completion and Judge verification are earlier stages.
 - When relaying a question, show the actual needed decision without adding a questionnaire. A nonblocking gap can remain explicitly unresolved without asking permission merely to continue.

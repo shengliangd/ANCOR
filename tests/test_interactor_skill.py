@@ -78,6 +78,18 @@ def test_confirmation_delivery_is_entry_point_specific():
     assert 'ancor_task_' not in native_prompt
 
 
+def test_signal_guidance_requires_brief_factual_non_prescriptive_messages():
+    skill = (ROOT / 'ancor/assets/skills/ancor/SKILL.md').read_text(encoding='utf-8')
+    web_prompt = load_interactor_prompt('web')
+    native_prompt = load_interactor_prompt('native')
+
+    for text in (skill, web_prompt, native_prompt):
+        assert 'do not prescribe fixes' in text.lower()
+        assert 'superseded drafts' in text.lower()
+    for text in (skill, native_prompt):
+        assert 'do not cite or quote `skill.md`' in text.lower()
+
+
 def test_all_packaged_prompts_and_skills_are_english_only():
     files = [
         *(ROOT / 'ancor/prompts').rglob('*.md'),
