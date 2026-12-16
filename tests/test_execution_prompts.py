@@ -11,6 +11,8 @@ from ancor.watcher import build_goal_prompt
 def test_launches_receive_only_their_role_instructions(role):
     prompt = load_execution_prompt(role)
     assert 'ANCOR Execution Conventions' in prompt
+    assert 'override global defaults' in prompt
+    assert 'separately for each phase' in prompt
     for candidate in ('root', 'goal', 'judge'):
         assert (f'Your assigned ANCOR role is `{candidate}`.' in prompt) == (candidate == role)
 
