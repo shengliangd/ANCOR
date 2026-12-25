@@ -8,7 +8,7 @@ A slash command declares the operation the user wants; it is not authorization, 
 
 - `/ancor create <request intent>` starts formal request intake.
 - `/ancor revise <request> <change request>` changes an existing request.
-- `/ancor` lists only the items that need the user's action, highest priority first.
+- `/ancor` lists only the items that need the user's action, most valuable to the user first.
 - `/ancor list` lists every open request in a compact action table.
 - `/ancor show <request>` explains one request's current state.
 - `/ancor answer <question> <reply>` answers an open coordinator question.
@@ -64,11 +64,15 @@ After an interrupted submission, check the known proposal and existing requests 
 
 Read `ancor_overview` and use it as an action inbox, not a project inventory. Show only items whose next step belongs to the user. Do not show requests that are running normally, waiting on a timer, or stalled only because the coordinator must act.
 
-Use the same four-column shape as `/ancor list`, ordered by priority (oldest first within the same priority), omitting non-actionable requests:
+Rank all action types together by the value of the user's attention now. Use the user's stated goals and recent context. Weigh what could change a decision, unblock important work, or prevent a costly delay or mistake. Use request priority and then age (oldest first) to break ties. Leave scheduling priorities unchanged.
+
+When previews are generic or incomplete, read the relevant result or question before ranking. Never infer value from a title or Judge approval alone. For "what's next?" follow-ups, move past items already covered in this conversation unless something material changed.
+
+Lead with the single most worthwhile action and a concrete reason. List remaining actions compactly in the same order of value. For each, state the key finding or consequence and the decision needed. Flag weak evidence when it affects acceptance. Use these markers and actions:
 
 1. `⏳` Open question or decision blocking active work: show `/ancor answer <question ID> <reply>`.
 2. `🟠` Request blocked because the user must supply input, access, capability or explicit authorization: state the exact missing prerequisite and the natural-language action needed.
-3. `🔵` Delivery awaiting final acceptance: show `/ancor accept <short ID>`.
+3. `🔵` Delivery awaiting final acceptance: recommend acceptance or explain what to send back. Show `/ancor accept <short ID>` when recommending acceptance.
 4. `📝` Unconfirmed request draft: say that the user can confirm, revise or discard it in natural language.
 
 If nothing needs the user, reply concisely that nothing currently requires their action. `/ancor list` remains the exhaustive view; a bare `/ancor` must not fall back to that inventory.

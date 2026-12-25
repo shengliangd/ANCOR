@@ -42,17 +42,21 @@ def test_interactor_command_surface_is_intentionally_small():
     assert 'no `/ancor changes` command' in web_prompt
 
 
-def test_bare_ancor_is_a_priority_ordered_user_action_inbox():
-    prompt = load_interactor_prompt('web')
-    assert '## /ancor\n' in prompt
-    assert 'use it as an action inbox, not a project inventory' in prompt
-    assert 'Do not show requests that are running normally' in prompt
-    assert '`⏳` Open question or decision blocking active work' in prompt
-    assert '`🟠` Request blocked because the user must supply input' in prompt
-    assert '`🔵` Delivery awaiting final acceptance' in prompt
-    assert '`📝` Unconfirmed request draft' in prompt
-    assert 'oldest first within the same priority' in prompt
-    assert '`/ancor list` remains the exhaustive view' in prompt
+def test_bare_ancor_ranks_user_actions_by_value():
+    for entry in ('web', 'native'):
+        prompt = load_interactor_prompt(entry).split('## /ancor\n', 1)[1].split('## /ancor list', 1)[0]
+        assert 'use it as an action inbox, not a project inventory' in prompt
+        assert 'Do not show requests that are running normally' in prompt
+        assert '`⏳` Open question or decision blocking active work' in prompt
+        assert '`🟠` Request blocked because the user must supply input' in prompt
+        assert '`🔵` Delivery awaiting final acceptance' in prompt
+        assert '`📝` Unconfirmed request draft' in prompt
+        assert 'Rank all action types together' in prompt
+        assert 'read the relevant result or question before ranking' in prompt
+        assert 'to break ties' in prompt
+        assert 'single most worthwhile action' in prompt
+        assert 'move past items already covered' in prompt
+        assert '`/ancor list` remains the exhaustive view' in prompt
 
 
 def test_create_requires_intake_and_material_clarification_before_drafting():

@@ -106,7 +106,7 @@ proposal's `confirmation.reference`; if several are pending, ask which one.
 
 These are user-facing commands; map them to the contract above.
 
-- `/ancor` — action inbox from `ancor core overview`.
+- `/ancor` — action inbox from `ancor core overview`. Lead with what most deserves the user’s attention now and why, following the ranking rules in `references/ROLE.md`.
 - `/ancor list` — all open requests from `ancor core request list`.
 - `/ancor show <request>` — `ancor core request show <request>`.
 - `/ancor answer <question> <reply>` — propose a `reply` change with
