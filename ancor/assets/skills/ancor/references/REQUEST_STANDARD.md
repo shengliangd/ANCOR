@@ -43,9 +43,9 @@ Write only durable, non-negotiable rules that constrain the result or execution 
 
 Each constraint must be necessary, current, and meaningfully different from the outcomes. Keep the list short enough to review. A large constraint list is usually a sign that project history, execution planning, or discovered operational detail has leaked into the commitment layer.
 
-Before proposing creation or revision, trace each new obligation to the user's intent, an applicable standing rule, or a condition necessary for a valid result. Ask: would removing this clause change what the user can accept, what is authorized, or what must be protected? If not, remove it rather than moving it to another field. Keep this check internal. Preserve existing commitments unless the user changes them.
+Apply Occam’s razor: if the request is equally valid and complete without a new constraint, leave it out.
 
-State the required property, not one way to prove it. For a like-for-like evaluation, identify the reference and preserve comparable settings. Protect existing artifacts; do not require visibility into every unrelated job as proof of safe writing. Leave routine checks, locking, retries and monitoring to execution unless explicitly required.
+Do not turn ordinary good practice into constraints. Do not duplicate a requirement across outcome and constraint merely to emphasize it.
 
 ### Advice
 

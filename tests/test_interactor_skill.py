@@ -31,14 +31,6 @@ def test_ancor_is_the_only_interactor_role_skill_and_uses_single_source_of_truth
     assert 'Request content must be self-contained' in standard
 
 
-def test_drafting_keeps_implementation_gates_out_of_requests():
-    for entry in ('web', 'native'):
-        prompt = load_interactor_prompt(entry)
-        assert 'Before proposing creation or revision' in prompt
-        assert 'remove it rather than moving it to another field' in prompt
-        assert 'visibility into every unrelated job' in prompt
-
-
 def test_interactor_command_surface_is_intentionally_small():
     skill = (ROOT / 'ancor/assets/skills/ancor/SKILL.md').read_text(encoding='utf-8')
     web_prompt = load_interactor_prompt('web')
