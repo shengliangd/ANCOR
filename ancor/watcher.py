@@ -69,7 +69,7 @@ class GoalWatcher:
             wait_cleared = False
             orphan_recovery = False
             if goal['status'] != 'paused':
-                with self.goal_store.store._transaction() as db:
+                with self.goal_store.store.readonly_session() as db:
                     wait_row = db.execute(
                         'SELECT wake_at, watch_path, reason FROM goal_waits WHERE goal_id=?',
                         (gid,)).fetchone()

@@ -13,6 +13,7 @@ from uuid import uuid4
 from .views import TITLE_MAX_CHARS
 from .changes import Changes
 from .schema import require_columns
+from .sqlite_utils import readonly_snapshot
 
 
 STABLE_STATUSES = frozenset({'active', 'paused'})
@@ -125,18 +126,12 @@ class Store(Changes):
         if existing is not None:
             yield existing
             return
-        db = sqlite3.connect(f'file:{self.path}?mode=ro', uri=True, timeout=30)
-        db.row_factory = sqlite3.Row
-        db.execute('BEGIN')
-        self._ro_local.db = db
-        try:
-            yield db
-        finally:
-            self._ro_local.db = None
+        with readonly_snapshot(self.path) as db:
+            self._ro_local.db = db
             try:
-                db.rollback()
+                yield db
             finally:
-                db.close()
+                self._ro_local.db = None
 
     @staticmethod
     def _text(value):
@@ -213,7 +208,7 @@ class Store(Changes):
             return self._get(db, 'drafts', identifier)
 
     def get_draft(self, draft_id):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return self._get(db, 'drafts', draft_id)
 
     @staticmethod
@@ -239,7 +234,7 @@ class Store(Changes):
             return self._cancellation(self._get(db, 'cancellations', identifier))
 
     def get_cancellation(self, cancellation_id):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return self._cancellation(self._get(db, 'cancellations', cancellation_id))
 
     def create_request_command(self, action, request_id, reason, summary=None):
@@ -267,7 +262,7 @@ class Store(Changes):
                                    (identifier,)).fetchone())
 
     def get_request_command(self, command_id):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return self._get(db, 'request_commands', command_id)
 
     def confirm_request_command(self, command_id, confirmation_reference):
@@ -331,7 +326,7 @@ class Store(Changes):
                                    (identifier,)).fetchone())
 
     def latest_verification(self, request_id):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return self._latest_verification(db, request_id)
 
     def confirm_human_decision(self, command_id, confirmation_reference):
@@ -573,7 +568,7 @@ class Store(Changes):
             return self._add_event(db, kind, payload, source_key)
 
     def pending_events(self):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return [self._event(row) for row in db.execute(
                 'SELECT * FROM events WHERE acknowledged = 0 ORDER BY id')]
 
@@ -583,7 +578,7 @@ class Store(Changes):
         if not identifiers:
             return []
         placeholders = ','.join('?' for _ in identifiers)
-        with self._transaction() as db:
+        with self._readonly() as db:
             rows = db.execute(
                 f'SELECT * FROM events WHERE id IN ({placeholders}) ORDER BY id',
                 identifiers).fetchall()

@@ -163,7 +163,7 @@ class JudgeGate:
             raise RuntimeError(
                 f"verdict generation {generation} does not match current request generation {req['generation']}")
 
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             prior_rejects = self._consecutive_rejects(db, request_id, generation)
 
         effective_decision = decision

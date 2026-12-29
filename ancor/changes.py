@@ -522,7 +522,7 @@ class Changes:
         db.execute('UPDATE requests SET notes_version=notes_version+1 WHERE id=?', (note['request_id'],))
 
     def note_history(self, rid, nid):
-        with self._transaction() as db:
+        with self.readonly_session() as db:
             self._get_note(db, rid, nid)
             return envelope([dict(r) for r in db.execute('SELECT * FROM note_versions WHERE id=? ORDER BY revision', (nid,))])
 
@@ -551,7 +551,7 @@ class Changes:
         Transport writes are outside the business transaction. Repeating enqueue
         with the same ID is safe after a crash before marking an intent forwarded.
         """
-        with self._transaction() as db:
+        with self._readonly() as db:
             pending = [dict(row) for row in db.execute('SELECT q.* FROM questions q JOIN question_delivery d '
                        'ON q.id=d.question_id WHERE d.forwarded=0')]
         for question in pending:
@@ -591,7 +591,7 @@ class Changes:
                                                'AND revoked_change_id IS NULL ORDER BY created_at,id', (rid,))]
 
     def pending_coordination(self):
-        with self._transaction() as db:
+        with self._readonly() as db:
             return [dict(r) for r in db.execute(
                 "SELECT id,generation,observed_generation FROM requests r "
                 "WHERE content_mode='points' AND status='active' AND target_status IS NULL "

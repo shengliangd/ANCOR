@@ -377,24 +377,21 @@ def test_orphan_recovery_rechecks_new_wait_before_waking(tmp_path, monkeypatch):
     _store, goals, _g = _create_goal(tmp_path, now)
     goals.mark_waiting_external('g_watch')
     stale = goals.list_goals(include_terminal=False)
-    original_transaction = goals.store._transaction
-    calls = [0]
+    original_snapshot = goals.store.readonly_session
 
     from contextlib import contextmanager
 
     @contextmanager
-    def interleaved_transaction():
-        calls[0] += 1
-        if calls[0] == 2:
-            # Another API registers a durable wait after the initial orphan read.
-            with original_transaction() as db:
-                db.execute('INSERT INTO goal_waits(goal_id, wake_at, reason, created_at) VALUES(?,?,?,?)',
-                           ('g_watch', 5000.0, 'new external job', now[0]))
-        with original_transaction() as db:
+    def interleaved_snapshot():
+        with original_snapshot() as db:
             yield db
+        # Another API registers a durable wait after the initial orphan read.
+        with goals.store._transaction() as db:
+            db.execute('INSERT INTO goal_waits(goal_id, wake_at, reason, created_at) VALUES(?,?,?,?)',
+                       ('g_watch', 5000.0, 'new external job', now[0]))
 
     monkeypatch.setattr(goals, 'list_goals', lambda **kwargs: stale)
-    monkeypatch.setattr(goals.store, '_transaction', interleaved_transaction)
+    monkeypatch.setattr(goals.store, 'readonly_session', interleaved_snapshot)
     result = GoalWatcher(goals, clock=lambda: now[0]).poll()
     assert result['woken_goals'] == []
     assert result['transitions'] == []

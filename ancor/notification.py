@@ -7,6 +7,8 @@ import logging
 import sqlite3
 import time
 
+from .sqlite_utils import readonly_snapshot
+
 COMPLETION_MAX_CHARS = 400
 
 log = logging.getLogger(__name__)
@@ -107,11 +109,11 @@ class NotificationOutbox:
         return result
 
     def get(self, identifier):
-        with self._db() as db:
+        with readonly_snapshot(self.path) as db:
             return self._row(db, identifier)
 
     def list(self):
-        with self._db() as db:
+        with readonly_snapshot(self.path) as db:
             return [self._row(db, row[0])
                     for row in db.execute('SELECT id FROM human_notifications ORDER BY rowid')]
 
@@ -319,7 +321,7 @@ class NotificationOutbox:
             return self._proposal(db, proposal_id)
 
     def get_response_proposal(self, proposal_id):
-        with self._db() as db:
+        with readonly_snapshot(self.path) as db:
             proposal = self._proposal(db, proposal_id)
             if proposal['superseded']:
                 raise ValueError('response proposal superseded by a newer reply')

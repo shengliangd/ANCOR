@@ -224,7 +224,7 @@ def _enrich_proposal(core: AncorCore, change_row: dict[str, Any]) -> dict[str, A
 
 
 def _list_uncommitted_proposals(core: AncorCore, request_id: str | None = None) -> list[dict[str, Any]]:
-    with core.store._transaction() as db:
+    with core.store.readonly_session() as db:
         if request_id:
             rows = db.execute(
                 'SELECT id FROM changes WHERE request_id=? AND committed_at IS NULL ORDER BY created_at DESC',

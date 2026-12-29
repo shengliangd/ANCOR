@@ -19,6 +19,7 @@ import logging
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -26,6 +27,7 @@ import time
 
 from .backends import BackendRegistry, BackendRouter, LaunchSpec, ensure_readonly_workspace
 from .config import AncorConfig, load_config
+from .sqlite_utils import is_lock_contention
 from .goals import GoalStore, is_pid_alive, default_process_killer
 from .host import STALLED_COOLDOWN_SECONDS, find_stalled_active_requests, goal_summary
 from .judge import JudgeGate
@@ -119,7 +121,6 @@ class AncorDaemon:
         self.last_stalled: list[str] = []
         self.last_config_error: str | None = None
         self._config_mtime_ns: int | None = self._stat_config_mtime()
-        self._notifiers_signature: tuple = tuple(self.config.notifiers)
         self._running = False
 
         self.coordinator = Coordinator(
@@ -151,11 +152,11 @@ class AncorDaemon:
         mtime = self._stat_config_mtime()
         if mtime is None or mtime == self._config_mtime_ns:
             return False
-        self._config_mtime_ns = mtime
         try:
             new_cfg = load_config(p)
             new_registry = BackendRegistry.from_config(new_cfg)
         except Exception as exc:
+            self._config_mtime_ns = mtime
             self.last_config_error = str(exc)
             log.error('ANCOR daemon config reload failed (%s); keeping previous config: %s', p, exc)
             self._write_status()
@@ -173,18 +174,20 @@ class AncorDaemon:
         new_router = BackendRouter(new_cfg, new_registry)
         new_router._cooldowns.update(old_cooldowns)
 
+        if new_cfg.global_limits:
+            from .goals import _parse_budget
+            limits = _parse_budget({'limits': new_cfg.global_limits})['limits']
+            with self.store._transaction() as db:
+                db.execute(
+                    'INSERT OR REPLACE INTO goal_runtime_settings(name, value) VALUES (?, ?)',
+                    ('global_limits', json.dumps(limits)),
+                )
+            self.goals.global_limits = limits
+        self._config_mtime_ns = mtime
         self.config = new_cfg
         self.registry = new_registry
         self.router = new_router
         self.goals.category_router = new_router
-        if new_cfg.global_limits:
-            from .goals import _parse_budget
-            self.goals.global_limits = _parse_budget({'limits': new_cfg.global_limits})['limits']
-            with self.store._transaction() as db:
-                db.execute(
-                    'INSERT OR REPLACE INTO goal_runtime_settings(name, value) VALUES (?, ?)',
-                    ('global_limits', json.dumps(self.goals.global_limits)),
-                )
         self.memory = MemoryStore(new_cfg.effective_memory_dir(), stale_days=new_cfg.memory_stale_days)
         self.runner.backend_router = new_router
         self.runner.category_router = new_router
@@ -668,20 +671,33 @@ class AncorDaemon:
             )
             return asyncio.create_task(dispatcher.run(lambda: self._running), name='ancor:notifiers')
 
-        delivery_task = _start_notifiers_task()
-
+        notifier_signature = None
+        retry_delay = 1.0
         control_tasks: dict[str, asyncio.Task] = {}
         try:
             while self._running:
-                reloaded = await asyncio.to_thread(self.reload_config_if_changed)
-                if reloaded and tuple(self.config.notifiers) != self._notifiers_signature:
-                    self._notifiers_signature = tuple(self.config.notifiers)
-                    if delivery_task is not None:
-                        delivery_task.cancel()
-                        await asyncio.gather(delivery_task, return_exceptions=True)
-                    delivery_task = _start_notifiers_task()
-                await asyncio.to_thread(self.scan)
-                await self.runner.dispatch_ready()
+                try:
+                    await asyncio.to_thread(self.reload_config_if_changed)
+                    if tuple(self.config.notifiers) != notifier_signature:
+                        if delivery_task is not None:
+                            delivery_task.cancel()
+                            await asyncio.gather(delivery_task, return_exceptions=True)
+                        delivery_task = _start_notifiers_task()
+                        notifier_signature = tuple(self.config.notifiers)
+                    await asyncio.to_thread(self.scan)
+                    await self.runner.dispatch_ready()
+                except sqlite3.OperationalError as exc:
+                    if not is_lock_contention(exc):
+                        raise
+                    # Reconcile persisted state before dispatching any more work.
+                    log.warning('ANCOR daemon SQLite contention (%s), rescanning in %gs',
+                                exc, retry_delay, exc_info=True)
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=retry_delay)
+                    except asyncio.TimeoutError:
+                        retry_delay = min(30.0, retry_delay * 2)
+                    continue
+                retry_delay = 1.0
                 for name, op in (('judges', self.dispatch_judges), ('root', self.coordinator.tick)):
                     task = control_tasks.get(name)
                     if task is not None and task.done():

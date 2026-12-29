@@ -846,7 +846,7 @@ class GoalStore:
 
     def read_request_for_goal(self, goal_id: str, request_id: str) -> dict:
         """Direct authoritative DB read for a non-root goal, enforcing scope.readable_requests."""
-        with self.store._transaction() as db:
+        with self.store.readonly_session() as db:
             goal = self._get(db, goal_id)
             if request_id not in goal['scope']['readable_requests']:
                 raise PermissionError(
@@ -1123,7 +1123,7 @@ class GoalStore:
             }
 
     def list_shifts(self, goal_id: str) -> list[dict]:
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             rows = db.execute(
                 'SELECT * FROM goal_shifts WHERE goal_id=? ORDER BY shift_seq, id', (goal_id,)
             ).fetchall()
@@ -1465,7 +1465,7 @@ class GoalStore:
                 'outcome': 'completed' if status['stop_confirmed'] else 'queued', **status}
 
     def execution_stop_status(self, goal_id: str) -> dict:
-        with self.store._transaction() as db:
+        with self.store.readonly_session() as db:
             ids = {goal_id, *(node['goal_id'] for node in self._descendants(db, goal_id))}
             pending = [row['goal_id'] for row in db.execute(
                 'SELECT goal_id FROM goal_stop_intents ORDER BY goal_id') if row['goal_id'] in ids]
@@ -1474,7 +1474,7 @@ class GoalStore:
     def settle_stops(self, *, goal_ids=None, process_killer=default_process_killer,
                      session_stopper=None, execution_pending=None):
         """Daemon-only: retry persisted stop intents until local processes/sessions are stopped."""
-        with self.store._transaction() as db:
+        with self.store._readonly() as db:
             intents = [dict(r) for r in db.execute('SELECT * FROM goal_stop_intents')]
         killed, pending = [], []
         for intent in intents:
@@ -1544,7 +1544,7 @@ class GoalStore:
 
     def subtree_active_usage(self, goal_id: str) -> dict[str, float]:
         """Compute active resource usage map across goal_id and its entire subtree."""
-        with self.store._transaction() as db:
+        with self.store.readonly_session() as db:
             return self._subtree_active_usage_db(db, goal_id)
 
     def mark_waiting_external(self, goal_id: str) -> dict:

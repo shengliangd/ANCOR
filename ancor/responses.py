@@ -8,7 +8,7 @@ def record_response_event(store, row):
     except (TypeError, ValueError):
         reference = {}
     meta = reference if isinstance(reference, dict) else {}
-    with store._transaction() as db:
+    with store._readonly() as db:
         business_reply = db.execute(
             'SELECT 1 FROM question_replies r JOIN changes c ON c.id=r.change_id '
             'WHERE r.question_id=? AND r.body=? AND c.committed_at IS NOT NULL '

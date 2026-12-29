@@ -13,6 +13,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from ..sqlite_utils import readonly_snapshot
+
 
 class ChatStore:
     def __init__(self, path: str | Path):
@@ -114,7 +116,7 @@ class ChatStore:
             conn.close()
 
     def find_client_message(self, thread_id: str, client_message_id: str) -> dict[str, Any] | None:
-        with self._tx() as db:
+        with readonly_snapshot(self.path, timeout=20) as db:
             row = db.execute(
                 'SELECT * FROM chat_messages WHERE thread_id=? AND client_message_id=?',
                 (thread_id, client_message_id),
@@ -210,7 +212,7 @@ class ChatStore:
     ) -> dict[str, Any]:
         skey = scope_key.strip()
         if not force_new:
-            with self._tx() as db:
+            with readonly_snapshot(self.path, timeout=20) as db:
                 row = db.execute(
                     'SELECT * FROM chat_threads WHERE scope_key=? ORDER BY updated_at DESC LIMIT 1',
                     (skey,),
@@ -232,14 +234,14 @@ class ChatStore:
         )
 
     def get_thread(self, thread_id: str) -> dict[str, Any]:
-        with self._tx() as db:
+        with readonly_snapshot(self.path, timeout=20) as db:
             row = db.execute('SELECT * FROM chat_threads WHERE id=?', (thread_id,)).fetchone()
             if row is None:
                 raise KeyError(thread_id)
             return dict(row)
 
     def list_threads(self, *, scope_key: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        with self._tx() as db:
+        with readonly_snapshot(self.path, timeout=20) as db:
             if scope_key:
                 rows = db.execute(
                     'SELECT * FROM chat_threads WHERE scope_key=? ORDER BY updated_at DESC LIMIT ?',
@@ -433,7 +435,7 @@ class ChatStore:
                     )
 
     def list_messages(self, thread_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
-        with self._tx() as db:
+        with readonly_snapshot(self.path, timeout=20) as db:
             rows = db.execute(
                 'SELECT * FROM chat_messages WHERE thread_id=? ORDER BY id ASC LIMIT ?',
                 (thread_id, limit),
@@ -441,7 +443,7 @@ class ChatStore:
             return [self._decode_message(r) for r in rows]
 
     def get_backend_session(self, thread_id: str, harness_key: str) -> dict[str, Any] | None:
-        with self._tx() as db:
+        with readonly_snapshot(self.path, timeout=20) as db:
             row = db.execute(
                 'SELECT * FROM chat_backend_sessions WHERE thread_id=? AND harness_key=?',
                 (thread_id, harness_key),
@@ -449,7 +451,7 @@ class ChatStore:
             return dict(row) if row else None
 
     def list_backend_sessions(self, thread_id: str) -> list[dict[str, Any]]:
-        with self._tx() as db:
+        with readonly_snapshot(self.path, timeout=20) as db:
             rows = db.execute(
                 'SELECT * FROM chat_backend_sessions WHERE thread_id=?',
                 (thread_id,),
