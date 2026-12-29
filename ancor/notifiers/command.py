@@ -10,6 +10,9 @@ from typing import Any
 from .base import NotificationPayload, NotificationSink, SinkError, SinkUnavailable
 
 
+FEISHU_UNREGISTERED = 'hermes send: Unknown or unregistered plugin platform: feishu'
+
+
 class CommandNotifier(NotificationSink):
     def __init__(
         self,
@@ -27,6 +30,13 @@ class CommandNotifier(NotificationSink):
         self.args = list(args or [])
         self.input_mode = input_mode
         self.env = dict(env or {})
+
+    def is_feishu_send(self) -> bool:
+        return (os.path.basename(self.command) == 'hermes'
+                and self.args[:2] == ['send', '--to'] and len(self.args) >= 3
+                and self.args.count('--to') == 1
+                and self.args[2].partition(':')[0] == 'feishu'
+                and ',' not in self.args[2])
 
     def _render_args(self, payload: NotificationPayload) -> list[str]:
         if self.input_mode != 'template_args':
@@ -76,5 +86,10 @@ class CommandNotifier(NotificationSink):
 
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or '').strip()[:300]
+            # Hermes rejected the platform before resolving the recipient.
+            # Do not retry timeouts, partial sends or ambiguous transport errors.
+            if (self.is_feishu_send() and proc.returncode == 1
+                    and detail.startswith(FEISHU_UNREGISTERED) and not (proc.stdout or '').strip()):
+                raise SinkUnavailable('feishu_plugin_unregistered')
             raise SinkError(f'notifier {self.name!r} exited {proc.returncode}: {detail}')
         return {'ok': True, 'notifier': self.name, 'returncode': proc.returncode}

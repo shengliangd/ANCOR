@@ -5,7 +5,10 @@ import { useDraft } from '../useDraft';
 import { ConfirmDialog } from './ConfirmDialog';
 import { DraftStatus } from './DraftStatus';
 
+import { HealthDetails, type Health } from './Health';
+
 interface Props {
+  health?: Health | null;
   harnesses: HarnessOption[];
   selectedHarnessId: string;
   onSelectHarness: (id: string) => void;
@@ -81,7 +84,7 @@ function chainsToPayload(chains: CategoryChain[]) {
   return out;
 }
 
-export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onToast }: Props) {
+export function RuntimeView({ health, harnesses, selectedHarnessId, onSelectHarness, onToast }: Props) {
   const [sys, setSys] = useState<Record<string, any> | null>(null);
   const [chains, setChains] = useState<CategoryChain[]>([]);
   const [savedSnapshot, setSavedSnapshot] = useState<string>('[]');
@@ -234,7 +237,6 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
     }
   }
 
-  const daemonRunning = Boolean(sys?.daemon?.running);
 
   return (
     <div className="page-pad scroll-area">
@@ -249,9 +251,7 @@ export function RuntimeView({ harnesses, selectedHarnessId, onSelectHarness, onT
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
           <div className="card" style={{ padding: 16 }}>
             <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-muted)', marginBottom: 6 }}>Daemon 调度器</div>
-            <div style={{ fontWeight: 700, color: daemonRunning ? 'var(--ok)' : 'var(--warn)' }}>
-              {daemonRunning ? `● 运行中 (PID ${sys?.daemon?.pid})` : '○ 未运行'}
-            </div>
+            <HealthDetails health={health} />
           </div>
           <div className="card" style={{ padding: 16 }}>
             <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-muted)', marginBottom: 6 }}>配置文件</div>

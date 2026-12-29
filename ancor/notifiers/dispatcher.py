@@ -12,7 +12,8 @@ from ..config import NotifierConfig
 from ..notification import NotificationOutbox
 from ..views import completion_id
 from .base import NotificationPayload, NotificationSink, SinkError, SinkUnavailable
-from .command import CommandNotifier
+from .command import CommandNotifier, FEISHU_UNREGISTERED
+from ..sqlite_utils import readonly_snapshot, is_lock_contention
 from .webhook import WebhookNotifier
 
 log = logging.getLogger(__name__)
@@ -121,6 +122,24 @@ class MultiNotificationDispatcher:
                 "SELECT id, kind FROM human_notifications "
                 "WHERE closed_at IS NULL AND answer IS NULL AND state IN ('pending', 'sent')"
             ).fetchall()
+            # Recover only known pre-send failures from older versions. Keep
+            # each channel spaced out, and re-check request validity at send time.
+            for sink in self.sinks:
+                if not isinstance(sink, CommandNotifier) or not sink.is_feishu_send():
+                    continue
+                prefix = f"notifier {sink.name!r} exited 1: {FEISHU_UNREGISTERED}"
+                missed = db.execute(
+                    "SELECT d.notification_id, n.kind FROM notification_deliveries d "
+                    "JOIN human_notifications n ON n.id=d.notification_id "
+                    "WHERE d.notifier_name=? AND d.state='uncertain' AND instr(d.error,?)=1 "
+                    "AND n.closed_at IS NULL AND n.answer IS NULL AND n.queued_at>=? "
+                    "ORDER BY n.queued_at DESC", (sink.name, prefix, now - 86400)).fetchall()
+                eligible = (row for row in missed if sink.accepts(row['kind']))
+                for i, missed_row in enumerate(eligible):
+                    db.execute(
+                        "UPDATE notification_deliveries SET state='pending', next_attempt_at=?, "
+                        "error='feishu_plugin_unregistered' WHERE notification_id=? AND notifier_name=?",
+                        (now + i * 300, missed_row[0], sink.name))
             for row in rows:
                 nid, kind = row['id'], row['kind']
                 for sink in self.sinks:
@@ -200,7 +219,13 @@ class MultiNotificationDispatcher:
                 self._update_delivery, notif['id'], sink_name, state='closed', error='sink_removed')
             return True
 
-        action, reason = self._gate(notif)
+        try:
+            action, reason = await asyncio.to_thread(self._gate, notif)
+        except sqlite3.OperationalError as exc:
+            if not is_lock_contention(exc):
+                raise
+            # No send was attempted. Release the claim for a fresh validity check.
+            action, reason = 'defer', 'store_busy'
         if action == 'close':
             await asyncio.to_thread(
                 self.outbox.close_delivery, notif['id'], closed_by='host', reason=reason or 'closed')
@@ -227,7 +252,11 @@ class MultiNotificationDispatcher:
                 timeout=sink.timeout_seconds + 5.0,
             )
         except SinkUnavailable as exc:
-            retry_at = float(self.clock()) + self.retry_seconds
+            delay = self.retry_seconds
+            if str(exc) == 'feishu_plugin_unregistered':
+                delay = max(delay, 300)
+                log.warning('ANCOR notifier %s: Feishu plugin unavailable, retry in %gs', sink_name, delay)
+            retry_at = float(self.clock()) + delay
             await asyncio.to_thread(
                 self._update_delivery, notif['id'], sink_name, state='pending',
                 error=str(exc), next_attempt_at=retry_at)
@@ -242,7 +271,7 @@ class MultiNotificationDispatcher:
         return True
 
     def delivery_records(self, notification_id: str | None = None) -> list[dict]:
-        with self.outbox._db() as db:
+        with readonly_snapshot(self.outbox.path) as db:
             if notification_id:
                 rows = db.execute(
                     'SELECT * FROM notification_deliveries WHERE notification_id=? ORDER BY notifier_name',
@@ -263,3 +292,31 @@ class MultiNotificationDispatcher:
                 progressed = False
             if not progressed:
                 await asyncio.sleep(self.retry_seconds)
+
+
+def delivery_health(config) -> dict:
+    """Expose counts for open deliveries, never addresses, messages or errors."""
+    channels = {sink.name: dict(pending=0, sent=0, retrying=0, uncertain=0, sending=0)
+                for sink in config.notifiers}
+    try:
+        if channels and config.notifications_path.exists():
+            with readonly_snapshot(config.notifications_path, timeout=0.2) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='notification_deliveries'").fetchone():
+                    rows = db.execute(
+                        "SELECT d.notifier_name, d.state, coalesce(d.error NOT IN ('request_paused', 'request_transition_pending'), 0) AS failed, d.updated_at "
+                        "FROM notification_deliveries d JOIN human_notifications n ON d.notification_id=n.id "
+                        "WHERE n.closed_at IS NULL AND n.answer IS NULL AND d.state!='closed'")
+                    for row in rows:
+                        counts = channels.get(row['notifier_name'])
+                        if counts is None:
+                            continue
+                        state = row['state']
+                        if state == 'pending' and row['failed']:
+                            state = 'retrying'
+                        if state == 'sending' and time.time() - row['updated_at'] > 600:
+                            state = 'uncertain'
+                        if state in counts:
+                            counts[state] += 1
+    except (OSError, sqlite3.Error):
+        return {'available': False, 'channels': {}}
+    return {'available': True, 'channels': channels}

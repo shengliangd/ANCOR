@@ -4,6 +4,7 @@ import { ChatSurface } from './components/ChatSurface';
 import { BrandMark, Icons } from './components/Icons';
 import { InboxView } from './components/InboxView';
 import { RequestsView } from './components/RequestsView';
+import { HealthNotice, useHealth } from './components/Health';
 import { RuntimeView } from './components/RuntimeView';
 import { useDraft } from './useDraft';
 import type {
@@ -42,6 +43,7 @@ type DrawerTab = 'requests' | 'inbox';
 
 export function App() {
   const isMobile = useIsMobile();
+  const health = useHealth();
 
   const [theme, setTheme] = useState<ThemeMode>(() =>
     document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
@@ -479,6 +481,8 @@ export function App() {
   };
 
   return (
+    <>
+    <HealthNotice health={health} />
     <div className="app-shell">
       {/* PC Left Navigation Rail */}
       <nav className="nav-rail" aria-label="主导航">
@@ -646,6 +650,7 @@ export function App() {
       {nav === 'runtime' && isAdv && (
         <main className="main-col">
           <RuntimeView
+            health={health}
             harnesses={harnesses}
             selectedHarnessId={selectedHarnessId}
             onSelectHarness={handleSelectHarness}
@@ -738,5 +743,6 @@ export function App() {
 
       {toast && <div className="toast">{toast}</div>}
     </div>
+    </>
   );
 }

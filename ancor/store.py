@@ -5,7 +5,6 @@ of human consent. Returned dictionaries are detached copies, never live state.
 """
 from contextlib import contextmanager
 import json
-import sqlite3
 import threading
 import time
 from uuid import uuid4
@@ -13,7 +12,7 @@ from uuid import uuid4
 from .views import TITLE_MAX_CHARS
 from .changes import Changes
 from .schema import require_columns
-from .sqlite_utils import readonly_snapshot
+from .sqlite_utils import connection, readonly_snapshot
 
 
 STABLE_STATUSES = frozenset({'active', 'paused'})
@@ -92,19 +91,8 @@ class Store(Changes):
             init_goal_tables(db)
 
 
-    @contextmanager
     def _transaction(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute('BEGIN IMMEDIATE')
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        return connection(self.path, mode='write')
 
     @contextmanager
     def _readonly(self):
@@ -112,12 +100,8 @@ class Store(Changes):
         if existing is not None:
             yield existing
             return
-        db = sqlite3.connect(f'file:{self.path}?mode=ro', uri=True, timeout=30)
-        db.row_factory = sqlite3.Row
-        try:
+        with connection(self.path, mode='read') as db:
             yield db
-        finally:
-            db.close()
 
     @contextmanager
     def readonly_session(self):

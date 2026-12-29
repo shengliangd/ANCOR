@@ -28,6 +28,7 @@ import time
 from .backends import BackendRegistry, BackendRouter, LaunchSpec, ensure_readonly_workspace
 from .config import AncorConfig, load_config
 from .sqlite_utils import is_lock_contention
+from .supervisor import daemon_command, stale_after, supervisor_pid
 from .goals import GoalStore, is_pid_alive, default_process_killer
 from .host import STALLED_COOLDOWN_SECONDS, find_stalled_active_requests, goal_summary
 from .judge import JudgeGate
@@ -750,28 +751,39 @@ def daemon_status(config: AncorConfig) -> dict:
             state = json.loads(state_path.read_text(encoding='utf-8'))
         except (ValueError, OSError):
             state = {}
+    if not isinstance(state, dict) or state.get('pid') != pid:
+        state = {}
+    guard = supervisor_pid(config)
+    last = state.get('last_scan_at')
+    age = max(0, int(time.time() - last)) if isinstance(last, (int, float)) else None
+    threshold = stale_after(config)
+    if not running:
+        health = 'restarting' if guard else 'stopped'
+    elif age is None:
+        try:
+            health = 'stale' if time.time() - pid_path.stat().st_mtime > threshold else 'starting'
+        except OSError:
+            health = 'unknown'
+    else:
+        health = 'stale' if age > threshold else 'healthy'
     return {
-        'running': running,
+        **state,
+        'running': running, 'health': health, 'scan_age_seconds': age,
+        'stale_after_seconds': threshold, 'supervisor_pid': guard,
         'pid': pid if running else None,
         'pid_path': str(pid_path),
         'store_path': str(config.store_path),
         'config_path': str(config.config_path) if config.config_path else None,
-        **({k: v for k, v in state.items() if k not in {'pid', 'store_path', 'config_path'}}),
     }
 
 
-def start_daemon_background(config: AncorConfig, *, startup_wait: float = 2.0) -> dict:
+def start_daemon_background(config: AncorConfig, *, startup_wait: float = 5.0) -> dict:
     st = daemon_status(config)
-    if st['running']:
+    if st['running'] or st['supervisor_pid']:
         return {'started': False, 'already_running': True, **st}
     log_path = config.runtime_dir / 'ancor-daemon.log'
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, '-m', 'ancor.cli.main']
-    if config.config_path is not None:
-        cmd.extend(['--config', str(config.config_path)])
-    else:
-        cmd.extend(['--db', str(config.store_path)])
-    cmd.extend(['daemon', 'run'])
+    cmd = daemon_command(config)
     with log_path.open('a', encoding='utf-8') as log_file:
         proc = subprocess.Popen(
             cmd,
@@ -780,7 +792,6 @@ def start_daemon_background(config: AncorConfig, *, startup_wait: float = 2.0) -
             stderr=log_file,
             start_new_session=True,
         )
-    pid_path = config.effective_daemon_pid_path()
     deadline = time.monotonic() + max(0.2, float(startup_wait))
     while time.monotonic() < deadline:
         rc = proc.poll()
@@ -799,31 +810,19 @@ def start_daemon_background(config: AncorConfig, *, startup_wait: float = 2.0) -
                 'log_path': str(log_path),
                 'store_path': str(config.store_path),
             }
-        if pid_path.exists():
-            try:
-                if int(pid_path.read_text(encoding='utf-8').strip()) == proc.pid:
-                    return {
-                        'started': True,
-                        'pid': proc.pid,
-                        'log_path': str(log_path),
-                        'store_path': str(config.store_path),
-                    }
-            except (ValueError, OSError):
-                pass
+        st = daemon_status(config)
+        if st['running'] and st['supervisor_pid'] == proc.pid:
+            return {'started': True, 'log_path': str(log_path), **st}
         time.sleep(0.05)
-    return {
-        'started': proc.poll() is None,
-        'pid': proc.pid,
-        'log_path': str(log_path),
-        'store_path': str(config.store_path),
-    }
+    return {'started': False, 'error': 'daemon startup not confirmed',
+            'log_path': str(log_path), **daemon_status(config)}
 
 
 def stop_daemon_background(config: AncorConfig, *, timeout: float = 10.0) -> dict:
     st = daemon_status(config)
-    if not st['running'] or not st['pid']:
+    pid = st['supervisor_pid'] or st['pid']
+    if not pid:
         return {'stopped': False, 'was_running': False}
-    pid = st['pid']
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -833,6 +832,8 @@ def stop_daemon_background(config: AncorConfig, *, timeout: float = 10.0) -> dic
         if not is_pid_alive(pid):
             return {'stopped': True, 'was_running': True, 'pid': pid}
         time.sleep(0.1)
+    if st['supervisor_pid']:
+        return {'stopped': False, 'was_running': True, 'pid': pid, 'error': 'supervisor still stopping'}
     try:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:

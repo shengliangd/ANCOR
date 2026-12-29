@@ -37,7 +37,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # daemon
     dm = sub.add_parser('daemon', help='Manage the standalone ANCOR scheduling daemon')
     dm_sub = dm.add_subparsers(dest='daemon_action', required=True)
-    dm_sub.add_parser('run', help='Run scheduling loop in foreground')
+    run = dm_sub.add_parser('run', help='Supervise scheduling loop in foreground')
+    run.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     dm_sub.add_parser('start', help='Start scheduling daemon in background')
     dm_sub.add_parser('stop', help='Stop background scheduling daemon')
     dm_sub.add_parser('restart', help='Restart background scheduling daemon')
@@ -82,6 +83,9 @@ def _handle_daemon(args: argparse.Namespace) -> int:
     cfg = load_config(args.config, store_path_override=args.db)
     act = args.daemon_action
     if act == 'run':
+        if not args.worker:
+            from ..supervisor import supervise
+            return supervise(cfg)
         daemon = AncorDaemon(cfg)
         asyncio.run(daemon.run_forever())
         return 0
@@ -90,10 +94,14 @@ def _handle_daemon(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if (res.get('started') or res.get('already_running')) else 1
     if act == 'stop':
-        print(json.dumps(stop_daemon_background(cfg), ensure_ascii=False, indent=2))
-        return 0
+        result = stop_daemon_background(cfg)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(bool(result.get('error')))
     if act == 'restart':
-        stop_daemon_background(cfg)
+        result = stop_daemon_background(cfg)
+        if result.get('error'):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 1
         res = start_daemon_background(cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get('started') else 1

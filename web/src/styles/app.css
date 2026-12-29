@@ -1557,3 +1557,18 @@
   }
   .toast { bottom: 72px; }
 }
+
+#root { display: flex; flex-direction: column; }
+.app-shell { flex: 1; min-height: 0; }
+.health-notice {
+  flex: none;
+  max-height: 18vh;
+  overflow: auto;
+  padding: 7px 14px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
+}

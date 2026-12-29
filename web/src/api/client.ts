@@ -29,6 +29,8 @@ async function reqJSON<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  health: (signal: AbortSignal) =>
+    reqJSON<import('../components/Health').Health>('/health', { signal, cache: 'no-store' }),
   bootstrap: () =>
     reqJSON<{
       inbox_count: number;

@@ -1,5 +1,4 @@
 """Durable human notification outbox and transport-neutral delivery lifecycle."""
-from contextlib import contextmanager
 import asyncio
 import hashlib
 import json
@@ -7,7 +6,7 @@ import logging
 import sqlite3
 import time
 
-from .sqlite_utils import readonly_snapshot
+from .sqlite_utils import connection, readonly_snapshot
 
 COMPLETION_MAX_CHARS = 400
 
@@ -66,19 +65,8 @@ class NotificationOutbox:
                 confirmed INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL)''')
 
-    @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute('BEGIN IMMEDIATE')
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        return connection(self.path, mode='write')
 
     def _coordinator(self, actor):
         if actor != self.coordinator_profile:

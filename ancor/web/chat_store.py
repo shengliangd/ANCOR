@@ -5,7 +5,6 @@ native session IDs so users can switch CLI harnesses mid-conversation cleanly.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -13,7 +12,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from ..sqlite_utils import readonly_snapshot
+from ..sqlite_utils import connection, readonly_snapshot
 
 
 class ChatStore:
@@ -101,19 +100,8 @@ class ChatStore:
             if col not in present:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}')
 
-    @contextmanager
     def _tx(self):
-        conn = sqlite3.connect(str(self.path), timeout=20)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            yield conn
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        return connection(self.path, mode='write', timeout=20)
 
     def find_client_message(self, thread_id: str, client_message_id: str) -> dict[str, Any] | None:
         with readonly_snapshot(self.path, timeout=20) as db:

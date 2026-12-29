@@ -19,6 +19,7 @@ from ..backends import BackendRegistry
 from ..config import AncorConfig, _parse_categories, save_categories, save_web_active_preset
 from ..core_api import AncorCore
 from ..daemon import daemon_status
+from ..notifiers.dispatcher import delivery_health
 from ..request_contract import DEFAULT_PRIORITY, FIELDS, LABELS, PRIORITIES, PRIORITY_LABELS, normalize_priority
 from ..views import actionable_notifications, notification_detail, request_detail
 from ..visualizer import judge_shares_model
@@ -433,6 +434,14 @@ def create_web_router(
         }
 
     # --- Bootstrap & Live Sync ---
+
+    @router.get('/health')
+    def runtime_health():
+        # Independent of requests.db, including during an exclusive lock.
+        status = daemon_status(config)
+        return {'daemon': {key: status.get(key) for key in (
+            'health', 'pid', 'supervisor_pid', 'last_scan_at', 'scan_age_seconds', 'stale_after_seconds',
+        )}, 'notifications': delivery_health(config)}
 
     @router.get('/bootstrap')
     def bootstrap():

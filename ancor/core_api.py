@@ -628,7 +628,10 @@ class AncorCore:
             try:
                 committed_ops = (self.store.get_change(cid).get('operations') or [])
                 if any(op.get('op') in {'reply', 'resolve_question'} for op in committed_ops):
-                    self.store.sync_questions(self.outbox())
+                    # Only the delivery owner may choose a target for a new question.
+                    box = NotificationOutbox(self.config.notifications_path,
+                                             coordinator_profile='root', clock=self.clock)
+                    self.store.sync_questions(box)
             except Exception:
                 pass
         req_id = res.get('request_id')
