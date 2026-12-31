@@ -395,6 +395,27 @@ def test_codex_isolated_codex_home_syncs_auth_and_config_and_respects_overrides(
     assert not explicit_dir.exists()
 
 
+def test_codex_root_large_snapshot_via_stdin(tmp_path):
+    from ancor.daemon import AncorDaemon
+
+    probe = tmp_path / 'probe'
+    probe.write_text(f'#!{sys.executable}\nimport sys\n'
+                     'assert sys.argv[-1] == "-"\n'
+                     'sys.stdout.buffer.write(sys.stdin.buffer.read())\n')
+    probe.chmod(0o700)
+    daemon = AncorDaemon(load_config(_write_config(tmp_path)))
+    daemon.router.resolve(role='root').backend.command = str(probe)
+    runner = daemon.coordinator
+    runner.scan = lambda: None
+    runner.pending = lambda n: [{'id': 1, 'kind': 'test.input', 'payload': {}}]
+    snapshot = {'text': '评测🚀' * 30000 + '\nEND'}
+    runner.snapshot = lambda: snapshot
+    runner.output_path = tmp_path / 'received'
+    assert asyncio.run(runner.tick()) == 'ran', runner.last_error
+    packet = json.loads(runner.output_path.read_text().split('\n', 1)[1])
+    assert packet['snapshot'] == snapshot
+
+
 def test_daemon_root_launch_executes_with_clean_role_environment(tmp_path, monkeypatch):
     import subprocess
     from types import SimpleNamespace

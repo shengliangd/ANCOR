@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from .backends import BackendRegistry, BackendRouter, LaunchSpec, ensure_readonly_workspace
+from .backends import BackendRegistry, BackendRouter, CodexBackend, LaunchSpec, ensure_readonly_workspace
 from .config import AncorConfig, load_config
 from .sqlite_utils import is_lock_contention
 from .supervisor import daemon_command, stale_after, supervisor_pid
@@ -213,10 +213,13 @@ class AncorDaemon:
 
     def _root_command(self, prompt: str) -> ProcessLaunch:
         route = self.router.resolve(role='root')
+        # Root snapshots can exceed Linux's per-argument limit. Codex exec
+        # reads the entire prompt from stdin when its positional argument is '-'.
+        via_stdin = isinstance(route.backend, CodexBackend)
         spec = LaunchSpec(
             role='root',
             entry_point='runtime',
-            prompt=prompt,
+            prompt='-' if via_stdin else prompt,
             system_prompt=self._role_system_prompt('root'),
             extra_args=route.args,
             mcp_command=_default_mcp_command(self.config, 'root'),
@@ -225,7 +228,8 @@ class AncorDaemon:
             mcp_auto_approve=True,
         )
         cmd, env, files = route.backend.build_command(spec)
-        return ProcessLaunch(cmd, env, files, backend_name=route.backend.name)
+        return ProcessLaunch(cmd, env, files, backend_name=route.backend.name,
+                             stdin_data=prompt.encode('utf-8') if via_stdin else None)
 
     def _on_root_failure(self, launch: ProcessLaunch, returncode: int) -> None:
         if launch.backend_name:

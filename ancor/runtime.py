@@ -18,6 +18,7 @@ class ProcessLaunch:
     env: dict[str, str]
     temp_files: list[Path] = field(default_factory=list)
     backend_name: str | None = None
+    stdin_data: bytes | None = field(default=None, repr=False)
 
 
 class Coordinator:
@@ -88,7 +89,9 @@ class Coordinator:
             output = (outputs.enter_context(self.output_path.open('ab'))
                       if self.output_path is not None else asyncio.subprocess.DEVNULL)
             launch = self.command(prompt)
+            stdin_data = None
             if isinstance(launch, ProcessLaunch):
+                stdin_data = launch.stdin_data
                 from .backends.base import cleanup_launch_files
                 outputs.callback(cleanup_launch_files, launch.temp_files)
                 command, env = launch.command, launch.env
@@ -96,12 +99,16 @@ class Coordinator:
                 command, env = launch, None
             spawn = asyncio.create_task(asyncio.create_subprocess_exec(
                 *command, env=env, cwd=(env or {}).get('ANCOR_LAUNCH_CWD'),
-                stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output,
+                stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
+                stdout=output, stderr=output,
                 close_fds=True, pass_fds=(lock.fileno(),), start_new_session=True,
             ))
             try:
                 proc = await asyncio.shield(spawn)
-                await proc.wait()
+                if stdin_data is None:
+                    await proc.wait()
+                else:
+                    await proc.communicate(input=stdin_data)
             except asyncio.CancelledError:
                 # Also cover cancellation while subprocess creation is in flight.
                 # Keep the lock until reaping finishes, even on repeated cancels.
