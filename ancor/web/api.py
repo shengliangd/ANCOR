@@ -557,7 +557,7 @@ def create_web_router(
     def list_requests(include_closed: bool = Query(default=True)):
         with ancor_core.store.readonly_session():
             rows = ancor_core.store.list_requests_raw()
-            all_goals = ancor_core.goal_store.list_goals(include_terminal=True)
+            all_goals = ancor_core.goal_store.dashboard_goals()
             goals_by_req: dict[str, list[dict[str, Any]]] = {}
             for g in all_goals:
                 goals_by_req.setdefault(g['request_id'], []).append(g)
@@ -793,7 +793,7 @@ def create_web_router(
         cluster = ancor_core.cluster_status()
         by_goal = cluster.get('by_goal') or {}
         rows = ancor_core.store.list_requests_raw()
-        all_goals = ancor_core.goal_store.list_goals(include_terminal=True)
+        all_goals = ancor_core.goal_store.dashboard_goals()
         goals_by_req: dict[str, list[dict[str, Any]]] = {}
         for g in all_goals:
             goals_by_req.setdefault(g['request_id'], []).append(g)

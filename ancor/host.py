@@ -11,22 +11,14 @@ def find_stalled_active_requests(store, goal_store, snapshot=None) -> list[dict]
     - Requests with open question(s) where the latest goal updated *after* the latest open question
       was created (early/non-blocking question whose parallel goal later stopped; checked once).
     """
-    snapshot = snapshot or store.snapshot()
+    snapshot = snapshot or {'requests': store.list_requests_raw()}
     active_reqs = [
         r for r in snapshot['requests']
         if r['status'] == 'active' and r.get('target_status') is None
     ]
     if not active_reqs:
         return []
-    active_goal_reqs = {
-        g['request_id'] for g in goal_store.list_goals(include_terminal=False)
-    }
-    latest_goal_updated: dict[str, float] = {}
-    for g in goal_store.list_goals(include_terminal=True):
-        rid = g['request_id']
-        ts = float(g.get('updated_at') or g.get('created_at') or 0.0)
-        if ts > latest_goal_updated.get(rid, 0.0):
-            latest_goal_updated[rid] = ts
+    activity = goal_store.request_activity(r['id'] for r in active_reqs)
 
     latest_open_q_created: dict[str, float] = {}
     for q in store.questions():
@@ -45,10 +37,11 @@ def find_stalled_active_requests(store, goal_store, snapshot=None) -> list[dict]
     stalled = []
     for req in active_reqs:
         rid = req['id']
-        if rid in active_goal_reqs or rid in pending_event_reqs:
+        active, latest = activity[rid]
+        if active or rid in pending_event_reqs:
             continue
         has_open_q = rid in latest_open_q_created
-        g_ts = latest_goal_updated.get(rid, 0.0)
+        g_ts = float(latest or 0.0)
         if has_open_q and g_ts <= latest_open_q_created[rid]:
             continue
         stalled.append({

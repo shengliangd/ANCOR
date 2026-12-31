@@ -1,6 +1,7 @@
 """SQLite helpers shared by the daemon and local stores."""
 from contextlib import contextmanager
 from pathlib import Path
+import asyncio
 import logging
 import os
 import sqlite3
@@ -10,6 +11,26 @@ import time
 
 log = logging.getLogger(__name__)
 SLOW_SECONDS = 1.0
+
+
+async def store_call(func, /, *args, **kwargs):
+    """Do blocking work outside the loop, but never abandon an in-flight write.
+
+    Cancelling to_thread alone does not stop its thread. Join before releasing
+    ownership so a delayed registration/renewal cannot race the exit receipt.
+    """
+    task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # A busy error during shutdown must not restart a cancelled renewal.
+        joined = asyncio.gather(task, return_exceptions=True)
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 def is_lock_contention(exc: sqlite3.OperationalError) -> bool:

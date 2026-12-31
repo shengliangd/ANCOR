@@ -78,6 +78,7 @@ class Store(Changes):
                     acknowledged INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS events_kind_id
                     ON events(kind, id DESC);
+                CREATE INDEX IF NOT EXISTS events_pending ON events(id) WHERE acknowledged=0;
                 CREATE TABLE IF NOT EXISTS inbox_dimmed (
                     item_key TEXT PRIMARY KEY,
                     dimmed_at REAL NOT NULL);

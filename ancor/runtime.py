@@ -72,7 +72,8 @@ class Coordinator:
             # Native board/SQLite adapters are synchronous. Keep them off the
             # Gateway/plugin event loop; the coordinator subprocess is already
             # awaited separately below.
-            await asyncio.to_thread(self.scan)
+            if self.scan is not None:
+                await asyncio.to_thread(self.scan)
             events = list(await asyncio.to_thread(self.pending, self.batch_size))[:self.batch_size]
             if not events:
                 return 'idle'

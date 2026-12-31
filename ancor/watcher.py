@@ -18,11 +18,13 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 from pathlib import Path
 import subprocess
 import time
 
 from .goals import GoalStore, is_pid_alive
+from .sqlite_utils import is_lock_contention, store_call
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +176,7 @@ class GoalReconciler:
         waiting_external: list[str] = []
         recovered_running: list[str] = []
         still_alive: list[str] = []
+        self.goal_store.recover_terminal_shifts(managed_goal_ids, self.pid_alive, now)
 
         goals = self.goal_store.list_goals(include_terminal=False)
         for goal in goals:
@@ -367,12 +370,12 @@ class GoalRunner:
                 if ev is None:
                     continue
                 if ev.kind == 'session' and ev.session_id:
-                    self.goal_store.bind_session(goal_id, ev.session_id)
+                    await store_call(self.goal_store.bind_session, goal_id, ev.session_id)
                 elif ev.kind == 'compaction':
-                    self.goal_store.record_compaction(goal_id)
+                    await store_call(self.goal_store.record_compaction, goal_id)
                 elif ev.kind == 'model' and ev.model:
                     try:
-                        self.goal_store.record_observed_model(goal_id, ev.model, ev.provider)
+                        await store_call(self.goal_store.record_observed_model, goal_id, ev.model, ev.provider)
                     except Exception:
                         pass
                 continue
@@ -390,9 +393,9 @@ class GoalRunner:
                 if isinstance(event, dict) and event.get('type') in {'system', 'result'}:
                     session_id = event.get('session_id')
             if isinstance(session_id, str) and session_id.strip():
-                self.goal_store.bind_session(goal_id, session_id)
+                await store_call(self.goal_store.bind_session, goal_id, session_id)
 
-    def _build_backend_launch(self, goal: dict, signals: list[dict]):
+    def _build_backend_launch(self, goal: dict, signals: list[dict], start_shift):
         from .backends.base import LaunchSpec, resolve_goal_workspace
         router = self.backend_router
         policy = self.rotation_policy or SessionRotationPolicy()
@@ -430,7 +433,7 @@ class GoalRunner:
         if not bound_backend or route.backend.name != bound_backend or not reused_session:
             self.goal_store.bind_backend(goal['goal_id'], route.backend.name, route.args)
 
-        shift = self.goal_store.start_shift(
+        shift = start_shift(
             goal['goal_id'],
             backend=route.backend.name,
             backend_args=route.args,
@@ -466,15 +469,15 @@ class GoalRunner:
         return route.backend, cmd, env, temp_files, shift
 
     async def run_goal(self, goal_id: str) -> int:
-        goal = self.goal_store.get_goal(goal_id)
+        goal = await asyncio.to_thread(self.goal_store.get_goal, goal_id)
         if goal['status'] != 'running':
             return 0
         if self.rotation_policy is not None:
-            blocked = self.goal_store.enforce_shift_limit(
-                goal_id, max_shifts_per_goal=self.rotation_policy.max_shifts_per_goal)
+            blocked = await store_call(
+                self.goal_store.enforce_shift_limit, goal_id, max_shifts_per_goal=self.rotation_policy.max_shifts_per_goal)
             if blocked is not None:
                 return 0
-        signals = self.goal_store.consume_signals(goal_id)
+        signals = []
         proc = None
         spawn = None
         error = None
@@ -484,14 +487,22 @@ class GoalRunner:
         temp_files: list[Path] = []
         active_shift: dict | None = None
         rc: int | None = None
-        try:
+
+        def start_shift(*args, **kwargs):
+            nonlocal active_shift
+            active_shift = self.goal_store.start_shift(*args, **kwargs)
+            return active_shift
+
+        def prepare():
+            nonlocal signals, active_backend, active_shift, temp_files
+            signals = self.goal_store.consume_signals(goal_id)
             if self.backend_router is not None:
-                active_backend, cmd, env, temp_files, active_shift = self._build_backend_launch(goal, signals)
+                active_backend, cmd, env, temp_files, active_shift = self._build_backend_launch(goal, signals, start_shift)
                 launch_sid = active_shift['session_id']
             else:
                 if self.rotation_policy is not None:
                     reused_session, rotation_reason = decide_session_reuse(goal, self.rotation_policy)
-                    active_shift = self.goal_store.start_shift(
+                    active_shift = start_shift(
                         goal_id,
                         backend=None,
                         backend_args=[],
@@ -507,7 +518,7 @@ class GoalRunner:
                     )
                 else:
                     if goal.get('handoff_requested'):
-                        active_shift = self.goal_store.start_shift(
+                        active_shift = start_shift(
                             goal_id, backend=None, backend_args=[], session_id='',
                             reused_session=False, rotation_reason='agent_handoff',
                         )
@@ -519,13 +530,17 @@ class GoalRunner:
                         launch_sid = goal['session_id']
                         cmd = self._launch(goal, signals, resume=resume)
                 env = self._child_env(goal)
+            return cmd, env, launch_sid
+
+        try:
+            cmd, env, launch_sid = await store_call(prepare)
             spawn = asyncio.create_task(asyncio.create_subprocess_exec(
                 *cmd, env=env, cwd=env.get('ANCOR_LAUNCH_CWD'), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 limit=8 * 1024 * 1024,
                 start_new_session=True))
             proc = await asyncio.shield(spawn)
-            registered = self.goal_store.set_process(goal_id, proc.pid, launch_sid)
+            registered = await store_call(self.goal_store.set_process, goal_id, proc.pid, launch_sid)
             readers = [
                 asyncio.create_task(self._read_session_output(goal_id, proc.stdout, backend=active_backend)),
                 asyncio.create_task(self._read_session_output(goal_id, proc.stderr, stderr=True, backend=active_backend)),
@@ -537,60 +552,54 @@ class GoalRunner:
             if rc:
                 error = f'process exited with code {rc}'
             return rc
-        except asyncio.CancelledError:
-            interrupted = True
-            if proc is None and spawn is not None:
+        except (asyncio.CancelledError, Exception) as exc:
+            interrupted = isinstance(exc, asyncio.CancelledError)
+            if not interrupted:
+                error = f'{type(exc).__name__}: {exc}'
+            if proc is None and spawn is not None and interrupted:
                 proc = await asyncio.shield(spawn)
-                self.goal_store.set_process(goal_id, proc.pid, goal['session_id'])
-            if proc is not None:
+            # A failed PID registration must not leave an untracked worker.
+            if proc is not None and proc.returncode is None:
                 if active_backend is not None:
                     await active_backend.stop_session(proc.pid, goal.get('session_id'))
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3)
-                    except asyncio.TimeoutError:
-                        pass
                 else:
                     try:
                         os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3 if active_backend else 5)
+                except asyncio.TimeoutError:
                     try:
-                        await asyncio.wait_for(proc.wait(), timeout=5)
-                    except asyncio.TimeoutError:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        await proc.wait()
-            raise
-        except Exception as exc:
-            error = f'{type(exc).__name__}: {exc}'
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
             raise
         finally:
             cleanup_launch_files(temp_files)
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
             if proc is None or proc.returncode is not None:
-                final_goal = self.goal_store.finish_run(goal_id, signals, error=error, interrupted=interrupted)
-                if active_shift is not None:
-                    outcome = (
-                        'interrupted' if interrupted else
-                        'error' if error else
-                        'handoff' if final_goal.get('handoff_requested') else
-                        final_goal['status']
-                    )
-                    self.goal_store.finish_shift(
-                        active_shift['id'],
-                        goal_id=goal_id,
-                        exit_code=(proc.returncode if proc is not None else rc),
-                        outcome=outcome,
-                    )
+                # Retry only the rolled-back receipt, never the external process.
+                attempt = 0
+                while True:
+                    try:
+                        final_goal = await store_call(
+                            self.goal_store.finish_run, goal_id, signals, error=error,
+                            interrupted=interrupted, shift_id=active_shift['id'] if active_shift else None,
+                            exit_code=proc.returncode if proc is not None else rc)
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if attempt == 2 or not is_lock_contention(exc):
+                            raise
+                        await asyncio.sleep(0.1 * 2 ** attempt)
+                        attempt += 1
                 if active_backend is not None and error and not interrupted and self.backend_router is not None:
                     self.backend_router.mark_backend_cooldown(active_backend.name)
                 elif self.category_router is not None and hasattr(self.category_router, 'mark_provider_cooldown'):
                     try:
-                        refreshed = self.goal_store.get_goal(goal_id)
-                        obs = refreshed.get('observed_models') or []
+                        obs = final_goal.get('observed_models') or []
                         if len(obs) >= 2:
                             first_p = (obs[0].get('provider') or '').strip().lower()
                             last_p = (obs[-1].get('provider') or '').strip().lower()
@@ -607,7 +616,7 @@ class GoalRunner:
                 del self.tasks[gid]
                 if not task.cancelled() and task.exception() is not None:
                     log.error('ANCOR Goal %s failed: %s', gid, task.exception())
-        ready = self.goal_store.goals_needing_wake()
+        ready = await asyncio.to_thread(self.goal_store.goals_needing_wake)
         launched = []
         for goal in ready:
             gid = goal['goal_id']

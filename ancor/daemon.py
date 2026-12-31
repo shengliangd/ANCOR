@@ -27,7 +27,7 @@ import time
 
 from .backends import BackendRegistry, BackendRouter, CodexBackend, LaunchSpec, ensure_readonly_workspace
 from .config import AncorConfig, load_config
-from .sqlite_utils import is_lock_contention
+from .sqlite_utils import is_lock_contention, store_call
 from .supervisor import daemon_command, stale_after, supervisor_pid
 from .goals import GoalStore, is_pid_alive, default_process_killer
 from .host import STALLED_COOLDOWN_SECONDS, find_stalled_active_requests, goal_summary
@@ -128,7 +128,8 @@ class AncorDaemon:
             self.config.store_path.parent / 'ancor-root.lock',
             pending=self.pending,
             snapshot=self.wake_packet,
-            scan=self.scan,
+            # run_once/run_forever already reconcile before scheduling Root.
+            scan=None,
             batch_size=self.config.event_batch_size,
             retry_base=15,
             command=self._root_command,
@@ -294,7 +295,7 @@ class AncorDaemon:
     def _scan(self) -> None:
         self.last_reconcile = self.reconciler.reconcile(managed_goal_ids=tuple(self.runner.tasks))
         self.last_transitions = []
-        for request in self.store.snapshot()['requests']:
+        for request in self.store.list_requests_raw():
             if request.get('target_status'):
                 self.last_transitions.append(advance_request(
                     self.store, self.goals, request['id'], process_killer=self.process_killer,
@@ -303,7 +304,7 @@ class AncorDaemon:
         self.goals.settle_stops(process_killer=self.process_killer,
                                 execution_pending=self._execution_pending)
         self.last_watch = self.watcher.poll()
-        snapshot = self.store.snapshot()
+        snapshot = {'requests': self.store.list_requests_raw()}
         self.close_stale_notifications(snapshot)
         for notification in NotificationOutbox.read_existing(self.config.notifications_path):
             if notification.get('answer') is not None:
@@ -499,7 +500,7 @@ class AncorDaemon:
         return events
 
     def wake_packet(self) -> dict:
-        data = self.store.snapshot()
+        data = {'requests': self.store.list_requests_raw()}
         notifications = NotificationOutbox.read_existing(self.config.notifications_path)
         delivered = {n['id'] for n in notifications if n['state'] == 'sent' and n['kind'] == 'completion'}
         pending_completion = {
@@ -532,42 +533,85 @@ class AncorDaemon:
             'expand': 'Call ancor_request_get for request detail, or ancor_goal_get for one goal.',
         }
 
-    async def _renew_judge_claim(self, event_id: int) -> None:
-        while True:
-            await asyncio.sleep(20)
-            with self.store._transaction() as db:
-                db.execute(
-                    'UPDATE judge_deliveries SET retry_at=? WHERE event_id=? AND result_json IS NULL',
-                    (float(self.clock()) + 60, event_id),
-                )
+    def _extend_judge_claim(self, event_id: int, attempt: int) -> bool:
+        with self.store._transaction() as db:
+            return bool(db.execute(
+                'UPDATE judge_deliveries SET retry_at=? WHERE event_id=? '
+                'AND attempts=? AND result_json IS NULL',
+                (float(self.clock()) + 60, event_id, attempt),
+            ).rowcount)
 
-    async def dispatch_judges(self) -> list[int]:
-        events = [e for e in self.store.pending_events() if e['kind'] == 'delivery.submitted']
-        launched: list[int] = []
-        for event in events:
-            eid = event['id']
+    async def _renew_judge_claim(self, event_id: int, attempt: int = 1) -> None:
+        delay = 20
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                if not await store_call(self._extend_judge_claim, event_id, attempt):
+                    return
+                delay = 20
+            except sqlite3.OperationalError as exc:
+                if not is_lock_contention(exc):
+                    raise
+                log.warning('Judge claim %s busy, retrying renewal', event_id)
+                delay = 1
+
+    def _claim_judge(self, event: dict) -> int | None:
+        eid = event['id']
+        with self.store._transaction() as db:
             now = float(self.clock())
-            with self.store._transaction() as db:
-                db.execute('INSERT OR IGNORE INTO judge_deliveries(event_id) VALUES (?)', (eid,))
-                state = db.execute('SELECT * FROM judge_deliveries WHERE event_id=?', (eid,)).fetchone()
-                if not state['result_json'] and state['attempts'] >= 3 and state['retry_at'] <= now:
+            db.execute('INSERT OR IGNORE INTO judge_deliveries(event_id) VALUES (?)', (eid,))
+            state = db.execute('SELECT * FROM judge_deliveries WHERE event_id=?', (eid,)).fetchone()
+            if not state['result_json'] and state['attempts'] >= 3 and state['retry_at'] <= now:
+                self.store._add_event(
+                    db, 'judge.failed',
+                    {
+                        'delivery_event_id': eid,
+                        'request_id': event['payload'].get('request_id'),
+                        'reason': state['error'] or 'Judge claim expired without verdict',
+                        'attempts': state['attempts'],
+                    },
+                    source_key=f'judge.failed:{eid}',
+                )
+            if state['result_json'] or state['attempts'] >= 3 or state['retry_at'] > now:
+                return None
+            db.execute(
+                'UPDATE judge_deliveries SET attempts=attempts+1, retry_at=? WHERE event_id=?',
+                (now + 60, eid),
+            )
+            return state['attempts'] + 1
+
+    def _finish_judge(self, event: dict, attempt: int, error: str) -> None:
+        eid = event['id']
+        with self.store._transaction() as db:
+            state = db.execute('SELECT * FROM judge_deliveries WHERE event_id=?', (eid,)).fetchone()
+            if state['attempts'] == attempt and not state['result_json']:
+                db.execute(
+                    'UPDATE judge_deliveries SET retry_at=?, error=? WHERE event_id=?',
+                    (float(self.clock()) + 5 * 2 ** state['attempts'], error, eid),
+                )
+                if state['attempts'] >= 3:
                     self.store._add_event(
                         db, 'judge.failed',
                         {
                             'delivery_event_id': eid,
                             'request_id': event['payload'].get('request_id'),
-                            'reason': state['error'] or 'Judge claim expired without verdict',
+                            'reason': error,
                             'attempts': state['attempts'],
                         },
                         source_key=f'judge.failed:{eid}',
                     )
-                if state['result_json'] or state['attempts'] >= 3 or state['retry_at'] > now:
-                    continue
-                db.execute(
-                    'UPDATE judge_deliveries SET attempts=attempts+1, retry_at=? WHERE event_id=?',
-                    (now + 60, eid),
-                )
-            renewal = asyncio.create_task(self._renew_judge_claim(eid))
+
+    async def dispatch_judges(self) -> list[int]:
+        events = await asyncio.to_thread(self.store.pending_events)
+        launched: list[int] = []
+        for event in events:
+            if event['kind'] != 'delivery.submitted':
+                continue
+            eid = event['id']
+            attempt = await store_call(self._claim_judge, event)
+            if attempt is None:
+                continue
+            renewal = asyncio.create_task(self._renew_judge_claim(eid, attempt))
             error = 'Judge exited without recording a verdict'
             try:
                 packet = (event.get('payload') or {}).get('judge_packet')
@@ -586,24 +630,7 @@ class AncorDaemon:
             finally:
                 renewal.cancel()
                 await asyncio.gather(renewal, return_exceptions=True)
-                with self.store._transaction() as db:
-                    state = db.execute('SELECT * FROM judge_deliveries WHERE event_id=?', (eid,)).fetchone()
-                    if not state['result_json']:
-                        db.execute(
-                            'UPDATE judge_deliveries SET retry_at=?, error=? WHERE event_id=?',
-                            (float(self.clock()) + 5 * 2 ** state['attempts'], error, eid),
-                        )
-                        if state['attempts'] >= 3:
-                            self.store._add_event(
-                                db, 'judge.failed',
-                                {
-                                    'delivery_event_id': eid,
-                                    'request_id': event['payload'].get('request_id'),
-                                    'reason': error,
-                                    'attempts': state['attempts'],
-                                },
-                                source_key=f'judge.failed:{eid}',
-                            )
+                await store_call(self._finish_judge, event, attempt, error)
         return launched
 
     def _write_status(self) -> None:

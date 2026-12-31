@@ -99,6 +99,8 @@ def init_goal_tables(db) -> None:
         );
         CREATE INDEX IF NOT EXISTS active_goals_parent ON active_goals(parent_goal_id);
         CREATE INDEX IF NOT EXISTS active_goals_request ON active_goals(request_id, status);
+        CREATE INDEX IF NOT EXISTS goals_activity_cover
+            ON active_goals(request_id, updated_at, goal_id, status, created_at);
         CREATE INDEX IF NOT EXISTS active_goals_status ON active_goals(status, needs_wake);
 
         CREATE TABLE IF NOT EXISTS goal_shifts (
@@ -117,6 +119,7 @@ def init_goal_tables(db) -> None:
             handoff_snapshot TEXT,
             observed_models TEXT NOT NULL DEFAULT '[]'
         );
+        CREATE INDEX IF NOT EXISTS shifts_open ON goal_shifts(goal_id) WHERE finished_at IS NULL;
         CREATE INDEX IF NOT EXISTS goal_shifts_goal ON goal_shifts(goal_id, shift_seq);
 
         CREATE TABLE IF NOT EXISTS judge_verdicts (
@@ -741,6 +744,26 @@ class GoalStore:
                 params).fetchall()
             return [_decode_goal(r) for r in rows]
 
+    def dashboard_goals(self) -> list[dict]:
+        """Only fetch objective text for statuses displayed by the progress summary."""
+        with self.store._readonly() as db:
+            return [dict(row) for row in db.execute(
+                'SELECT g.goal_id, g.request_id, g.status, '
+                "CASE WHEN g.status IN ('running', 'waiting_external') THEN "
+                '(SELECT objective FROM active_goals WHERE goal_id=g.goal_id) END AS objective '
+                'FROM active_goals g ORDER BY g.created_at, g.goal_id')]
+
+    def request_activity(self, request_ids):
+        """One indexed latest timestamp and active-status probe per live request."""
+        statuses = sorted(ACTIVE_GOAL_STATUSES)
+        marks = ','.join('?' for _ in statuses)
+        with self.store.readonly_session() as db:
+            return {rid: db.execute(
+                f'SELECT EXISTS(SELECT 1 FROM active_goals WHERE request_id=? '
+                f'AND status IN ({marks})), '
+                '(SELECT MAX(updated_at) FROM active_goals WHERE request_id=?)',
+                (rid, *statuses, rid)).fetchone() for rid in request_ids}
+
     def subtree(self, goal_id: str) -> list[dict]:
         with self.store._readonly() as db:
             root = self._get(db, goal_id)
@@ -1212,6 +1235,28 @@ class GoalStore:
             row = db.execute('SELECT * FROM goal_shifts WHERE id=?', (cur.lastrowid,)).fetchone()
             return _decode_shift(row)
 
+    def recover_terminal_shifts(self, managed_goal_ids, pid_alive, now):
+        """Close orphan receipts at observation time, never infer a process exit code."""
+        with self.store._readonly() as db:
+            rows = db.execute(
+                'SELECT s.id, s.goal_id, g.pid, g.status FROM goal_shifts s '
+                'JOIN active_goals g ON g.goal_id=s.goal_id WHERE s.finished_at IS NULL'
+            ).fetchall()
+        for shift_id, gid, pid, status in rows:
+            if gid in managed_goal_ids or status not in TERMINAL_GOAL_STATUSES:
+                continue
+            if pid and pid_alive(pid):
+                continue
+            with self.store._transaction() as db:
+                # A concurrent unblock/relaunch or a late receipt wins.
+                changed = db.execute(
+                    "UPDATE goal_shifts SET finished_at=?, outcome='recovered_unknown' "
+                    'WHERE id=? AND finished_at IS NULL AND EXISTS ('
+                    'SELECT 1 FROM active_goals WHERE goal_id=? AND status=? AND pid IS ?)',
+                    (now, shift_id, gid, status, pid))
+                if changed.rowcount and pid:
+                    db.execute('UPDATE active_goals SET pid=NULL WHERE goal_id=?', (gid,))
+
     def finish_shift(
         self,
         shift_id: int,
@@ -1222,24 +1267,29 @@ class GoalStore:
     ) -> None:
         now = float(self.clock())
         with self.store._transaction() as db:
-            goal = self._get(db, goal_id)
-            if outcome == 'running' and exit_code == 0:
-                shift = db.execute('SELECT outcome FROM goal_shifts WHERE id=?', (shift_id,)).fetchone()
-                if shift is not None and shift['outcome'] == 'waiting_external':
-                    outcome = 'waiting_external'
-            db.execute(
-                'UPDATE goal_shifts SET finished_at=?, exit_code=?, outcome=?, session_id=?, '
-                'handoff_snapshot=?, observed_models=? WHERE id=?',
-                (
-                    now,
-                    exit_code,
-                    outcome,
-                    goal['session_id'],
-                    json.dumps(goal['handoff'], ensure_ascii=False) if goal.get('handoff') else None,
-                    json.dumps(goal.get('observed_models') or [], ensure_ascii=False),
-                    shift_id,
-                ),
-            )
+            self._finish_shift_db(db, shift_id, self._get(db, goal_id), exit_code, outcome, now)
+
+    @staticmethod
+    def _finish_shift_db(db, shift_id, goal, exit_code, outcome, now):
+        if outcome == 'running' and exit_code == 0:
+            shift = db.execute('SELECT outcome FROM goal_shifts WHERE id=?', (shift_id,)).fetchone()
+            if shift is not None and shift['outcome'] == 'waiting_external':
+                outcome = 'waiting_external'
+        updated = db.execute(
+            'UPDATE goal_shifts SET finished_at=?, exit_code=?, outcome=?, session_id=?, '
+            'handoff_snapshot=?, observed_models=? WHERE id=? AND goal_id=? AND finished_at IS NULL',
+            (
+                now,
+                exit_code,
+                outcome,
+                goal['session_id'],
+                json.dumps(goal['handoff'], ensure_ascii=False) if goal.get('handoff') else None,
+                json.dumps(goal.get('observed_models') or [], ensure_ascii=False),
+                shift_id, goal['goal_id'],
+            ),
+        )
+        if not updated.rowcount:
+            raise ValueError('shift is not open for this goal')
 
     def update_goal_budget(self, goal_id: str, budget: dict, *, caller_goal_id: str = 'root',
                            reason: str | None = None) -> dict:
@@ -1615,53 +1665,69 @@ class GoalStore:
             return self._get(db, goal_id)
 
     def finish_run(self, goal_id: str, signals: list[dict], *, error: str | None = None,
-                   interrupted: bool = False) -> dict:
+                   interrupted: bool = False, shift_id: int | None = None,
+                   exit_code: int | None = None) -> dict:
         """Reconcile a reaped/failed launch, preserving work and bounding retries."""
         now = float(self.clock())
         with self.store._transaction() as db:
-            goal = self._get(db, goal_id)
-            db.execute('UPDATE active_goals SET pid=NULL WHERE goal_id=?', (goal_id,))
-            if goal['status'] != 'running':
-                if goal['status'] == 'waiting_external' and error is None and not interrupted:
-                    db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
-                if goal['status'] == 'paused' and signals:
-                    db.execute('UPDATE active_goals SET pending_signals=? WHERE goal_id=?',
-                               (json.dumps([*signals, *goal['pending_signals']], ensure_ascii=False), goal_id))
-                return self._get(db, goal_id)
-            if goal.get('handoff_requested') and error is None and not interrupted:
-                db.execute("UPDATE active_goals SET session_id='' WHERE goal_id=?", (goal_id,))
+            if shift_id is not None:
+                shift = db.execute('SELECT goal_id, finished_at FROM goal_shifts WHERE id=?',
+                                   (shift_id,)).fetchone()
+                if shift is None or shift['goal_id'] != goal_id:
+                    raise ValueError('shift does not belong to goal')
+                if shift['finished_at'] is not None:
+                    return self._get(db, goal_id)  # duplicate exit receipt
+            goal = self._finish_run_db(db, goal_id, signals, error, interrupted, now)
+            if shift_id is not None:
+                outcome = ('interrupted' if interrupted else 'error' if error else
+                           'handoff' if goal.get('handoff_requested') else goal['status'])
+                self._finish_shift_db(db, shift_id, goal, exit_code, outcome, now)
+            return goal
+
+    def _finish_run_db(self, db, goal_id, signals, error, interrupted, now):
+        goal = self._get(db, goal_id)
+        db.execute('UPDATE active_goals SET pid=NULL WHERE goal_id=?', (goal_id,))
+        if goal['status'] != 'running':
+            if goal['status'] == 'waiting_external' and error is None and not interrupted:
                 db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
-                return self._get(db, goal_id)
-            parked_shift = db.execute(
-                'SELECT outcome, finished_at FROM goal_shifts WHERE goal_id=? '
-                'ORDER BY id DESC LIMIT 1', (goal_id,)).fetchone()
-            if (error is None and not interrupted and parked_shift is not None
-                    and parked_shift['finished_at'] is None
-                    and parked_shift['outcome'] == 'waiting_external'):
-                # The previous turn parked successfully; preserve the next
-                # turn's wake/signals instead of charging it a failed attempt.
-                db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
-                return self._get(db, goal_id)
-            pending = goal['pending_signals']
-            restored = [*signals, *pending]
-            reason = error or ('host interrupted execution' if interrupted else
-                               'process exited without a result or active external work')
-            prior = db.execute('SELECT attempts FROM goal_run_failures WHERE goal_id=?', (goal_id,)).fetchone()
-            attempts = (prior['attempts'] if prior else 0) + (0 if interrupted else 1)
-            retry_at = now if interrupted else now + min(300, 5 * 2 ** min(attempts - 1, 6))
-            restored.append({'kind': 'recovery', 'payload': {'reason': reason, 'attempt': attempts}, 'at': now})
-            db.execute('UPDATE active_goals SET pending_signals=?, needs_wake=1, updated_at=? WHERE goal_id=?',
-                       (json.dumps(restored, ensure_ascii=False), now, goal_id))
-            db.execute('INSERT OR REPLACE INTO goal_run_failures VALUES (?, ?, ?, ?)',
-                       (goal_id, attempts, retry_at, reason))
-            if attempts >= 3:
-                result = validate_goal_result({
-                    'goal_id': goal_id, 'request_generation': goal['generation'],
-                    'status': 'blocked', 'summary': 'Execution failed after three attempts',
-                    'open_issues': [reason],
-                })
-                return self._report_result_db(db, goal, result, now)
+            if goal['status'] == 'paused' and signals:
+                db.execute('UPDATE active_goals SET pending_signals=? WHERE goal_id=?',
+                           (json.dumps([*signals, *goal['pending_signals']], ensure_ascii=False), goal_id))
             return self._get(db, goal_id)
+        if goal.get('handoff_requested') and error is None and not interrupted:
+            db.execute("UPDATE active_goals SET session_id='' WHERE goal_id=?", (goal_id,))
+            db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+            return self._get(db, goal_id)
+        parked_shift = db.execute(
+            'SELECT outcome, finished_at FROM goal_shifts WHERE goal_id=? '
+            'ORDER BY id DESC LIMIT 1', (goal_id,)).fetchone()
+        if (error is None and not interrupted and parked_shift is not None
+                and parked_shift['finished_at'] is None
+                and parked_shift['outcome'] == 'waiting_external'):
+            # The previous turn parked successfully; preserve the next
+            # turn's wake/signals instead of charging it a failed attempt.
+            db.execute('DELETE FROM goal_run_failures WHERE goal_id=?', (goal_id,))
+            return self._get(db, goal_id)
+        pending = goal['pending_signals']
+        restored = [*signals, *pending]
+        reason = error or ('host interrupted execution' if interrupted else
+                           'process exited without a result or active external work')
+        prior = db.execute('SELECT attempts FROM goal_run_failures WHERE goal_id=?', (goal_id,)).fetchone()
+        attempts = (prior['attempts'] if prior else 0) + (0 if interrupted else 1)
+        retry_at = now if interrupted else now + min(300, 5 * 2 ** min(attempts - 1, 6))
+        restored.append({'kind': 'recovery', 'payload': {'reason': reason, 'attempt': attempts}, 'at': now})
+        db.execute('UPDATE active_goals SET pending_signals=?, needs_wake=1, updated_at=? WHERE goal_id=?',
+                   (json.dumps(restored, ensure_ascii=False), now, goal_id))
+        db.execute('INSERT OR REPLACE INTO goal_run_failures VALUES (?, ?, ?, ?)',
+                   (goal_id, attempts, retry_at, reason))
+        if attempts >= 3:
+            result = validate_goal_result({
+                'goal_id': goal_id, 'request_generation': goal['generation'],
+                'status': 'blocked', 'summary': 'Execution failed after three attempts',
+                'open_issues': [reason],
+            })
+            return self._report_result_db(db, goal, result, now)
+        return self._get(db, goal_id)
 
     def consume_signals(self, goal_id: str) -> list[dict]:
         now = float(self.clock())
