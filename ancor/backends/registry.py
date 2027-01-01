@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import time
 
 from ..config import AncorConfig, BackendConfig, CategoryRouteTarget
-from ..model_routing import CategoryError, DEFAULT_PROVIDER_COOLDOWN_SECONDS, normalize_category
+from ..model_routing import BackendUnavailable, CategoryError, DEFAULT_PROVIDER_COOLDOWN_SECONDS, normalize_category
 from .agy import AgyBackend
 from .base import ExecutionBackend, RoleName
 from .codex import CodexBackend
@@ -150,7 +150,7 @@ class BackendRouter:
         else:
             chain = [CategoryRouteTarget(backend=self.config.default_backend, args=[])]
 
-        # Pick first non-cooldown candidate that satisfies role policy; if all in cooldown, use primary.
+        # Pick first non-cooldown candidate that satisfies role policy.
         candidates: list[tuple[int, ExecutionBackend, list[str]]] = []
         last_policy_err: PermissionError | None = None
         for idx, target in enumerate(chain):
@@ -171,5 +171,4 @@ class BackendRouter:
             if not self.is_backend_in_cooldown(be.name):
                 return ResolvedRoute(backend=be, args=args, category=eff_cat, fallback_used=(idx > 0))
 
-        idx, be, args = candidates[0]
-        return ResolvedRoute(backend=be, args=args, category=eff_cat, fallback_used=(idx > 0))
+        raise BackendUnavailable('all eligible backends are cooling down')

@@ -11,6 +11,7 @@ Runs:
 from __future__ import annotations
 
 from .backends.base import cleanup_launch_files
+from .model_routing import BackendUnavailable, backend_error
 
 import asyncio
 import fcntl
@@ -22,6 +23,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -135,6 +137,7 @@ class AncorDaemon:
             command=self._root_command,
             output_path=self.config.runtime_dir / 'ancor-root.log',
             on_failure=self._on_root_failure,
+            on_defer=self._refund_root_events,
         )
 
     def _stat_config_mtime(self) -> int | None:
@@ -236,14 +239,13 @@ class AncorDaemon:
         if launch.backend_name:
             self.router.mark_backend_cooldown(launch.backend_name)
 
-    async def _launch_judge_process(self, packet: dict) -> int:
+    async def _launch_judge_process(self, packet: dict, route) -> int:
         prompt = (
             'You are the independent ANCOR delivery Judge. Review this delivery packet against the '
             'authoritative requirement (read it with ancor_request_read), then call ancor_judge_verdict '
             'with the packet delivery_event_id and accept, reject (with structured feedback), or escalate.\n'
             + json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
         )
-        route = self.router.resolve(role='judge')
         spec = LaunchSpec(
             role='judge',
             entry_point='runtime',
@@ -256,23 +258,24 @@ class AncorDaemon:
             mcp_auto_approve=True,
         )
         cmd, env, temp_files = route.backend.build_command(spec)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=env,
-            cwd=env.get('ANCOR_LAUNCH_CWD'),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
-        )
         try:
-            rc = await proc.wait()
-            if rc:
-                self.router.mark_backend_cooldown(route.backend.name)
-            return rc
-        except asyncio.CancelledError:
-            await route.backend.stop_session(proc.pid)
-            raise
+            with tempfile.TemporaryFile() as output:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, env=env, cwd=env.get('ANCOR_LAUNCH_CWD'),
+                    stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output,
+                    start_new_session=True,
+                )
+                try:
+                    rc = await proc.wait()
+                except asyncio.CancelledError:
+                    await route.backend.stop_session(proc.pid)
+                    raise
+                if rc:
+                    output.seek(max(0, output.seek(0, os.SEEK_END) - 16384))
+                    if backend_error(output.read(16384).decode(errors='replace')):
+                        self.router.mark_backend_cooldown(route.backend.name)
+                        raise BackendUnavailable(f'{route.backend.name} unavailable')
+                return rc
         finally:
             cleanup_launch_files(temp_files)
 
@@ -457,7 +460,18 @@ class AncorDaemon:
                 box.close_completions(req['id'], closed_by='host', reason='completion_no_longer_pending')
         return box.list()
 
+    def _refund_root_events(self, events):
+        with self._scan_lock:
+            state = self._load_state()
+            retries = state.get('event_retries', {})
+            for event in events:
+                retry = retries.get(str(event['id']))
+                if retry and retry['attempts']:
+                    retry['attempts'] -= 1
+            self._save_state(state)
+
     def pending(self, limit: int) -> list[dict]:
+        self.router.resolve(role='root')  # Do not reserve event attempts while cooling down.
         if self.startup:
             self.startup = False
         pending = self.store.pending_events()
@@ -477,6 +491,10 @@ class AncorDaemon:
                     with self.store._transaction() as db:
                         db.execute('UPDATE events SET acknowledged=0 WHERE id=?', (event['id'],))
         pending = [e for e in self.store.pending_events() if e['kind'] != 'delivery.submitted']
+        with self._scan_lock:
+            return self._reserve_root_events(pending, limit)
+
+    def _reserve_root_events(self, pending, limit):
         state = self._load_state()
         now = float(self.clock())
         retries = state.setdefault('event_retries', {})
@@ -580,11 +598,15 @@ class AncorDaemon:
             )
             return state['attempts'] + 1
 
-    def _finish_judge(self, event: dict, attempt: int, error: str) -> None:
+    def _finish_judge(self, event: dict, attempt: int, error: str, unavailable=False) -> None:
         eid = event['id']
         with self.store._transaction() as db:
             state = db.execute('SELECT * FROM judge_deliveries WHERE event_id=?', (eid,)).fetchone()
             if state['attempts'] == attempt and not state['result_json']:
+                if unavailable:
+                    db.execute('UPDATE judge_deliveries SET attempts=attempts-1, retry_at=0, error=? '
+                               'WHERE event_id=?', (error, eid))
+                    return
                 db.execute(
                     'UPDATE judge_deliveries SET retry_at=?, error=? WHERE event_id=?',
                     (float(self.clock()) + 5 * 2 ** state['attempts'], error, eid),
@@ -608,19 +630,32 @@ class AncorDaemon:
             if event['kind'] != 'delivery.submitted':
                 continue
             eid = event['id']
+            try:
+                route = self.router.resolve(role='judge')
+            except BackendUnavailable:
+                break  # Same chain for all deliveries; no claims while cooling down.
+            except Exception as exc:
+                attempt = await store_call(self._claim_judge, event)
+                if attempt is not None:
+                    error = f'{type(exc).__name__}: {exc}'
+                    await store_call(self._finish_judge, event, attempt, error)
+                continue
             attempt = await store_call(self._claim_judge, event)
             if attempt is None:
                 continue
             renewal = asyncio.create_task(self._renew_judge_claim(eid, attempt))
+            unavailable = False
             error = 'Judge exited without recording a verdict'
             try:
                 packet = (event.get('payload') or {}).get('judge_packet')
                 if not packet:
                     raise ValueError('delivery has no judge_packet')
                 launched.append(eid)
-                rc = await self._launch_judge_process({**packet, 'delivery_event_id': eid})
+                rc = await self._launch_judge_process({**packet, 'delivery_event_id': eid}, route)
                 if rc:
                     error = f'Judge exited with code {rc} without recording a verdict'
+            except BackendUnavailable as exc:
+                unavailable, error = True, str(exc)
             except asyncio.CancelledError:
                 error = 'Daemon interrupted Judge execution'
                 raise
@@ -630,7 +665,7 @@ class AncorDaemon:
             finally:
                 renewal.cancel()
                 await asyncio.gather(renewal, return_exceptions=True)
-                await store_call(self._finish_judge, event, attempt, error)
+                await store_call(self._finish_judge, event, attempt, error, unavailable)
         return launched
 
     def _write_status(self) -> None:

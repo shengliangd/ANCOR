@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from dataclasses import dataclass, field
 
+from .model_routing import BackendUnavailable, backend_error
 from .views import event_summaries
 
 
@@ -24,9 +25,10 @@ class ProcessLaunch:
 class Coordinator:
     def __init__(self, lock_path, *, pending, snapshot, scan, batch_size=32,
                  command=None, clock=time.monotonic, retry_base=5, retry_max=300,
-                 started=lambda: None, output_path=None, on_failure=None):
+                 started=lambda: None, output_path=None, on_failure=None, on_defer=None):
         self.started = started
         self.on_failure = on_failure
+        self.on_defer = on_defer
         if retry_base <= 0 or retry_max < retry_base:
             raise ValueError('invalid retry bounds')
         self.clock, self.retry_base, self.retry_max = clock, retry_base, retry_max
@@ -51,6 +53,8 @@ class Coordinator:
             return 'backoff'
         try:
             result = await self._tick()
+        except BackendUnavailable:
+            return 'backoff'
         except Exception as exc:
             self.failures += 1
             self.last_error = str(exc)
@@ -87,9 +91,15 @@ class Coordinator:
                                    separators=(',', ':'), ensure_ascii=False))
             # flock follows the shared open-file description: a surviving coordinator
             # must retain ownership after a host crash. Close, never LOCK_UN, here.
-            output = (outputs.enter_context(self.output_path.open('ab'))
+            output = (outputs.enter_context(self.output_path.open('a+b'))
                       if self.output_path is not None else asyncio.subprocess.DEVNULL)
-            launch = self.command(prompt)
+            start = output.tell() if self.output_path is not None else 0
+            try:
+                launch = self.command(prompt)
+            except BackendUnavailable:
+                if self.on_defer:
+                    await asyncio.to_thread(self.on_defer, events)
+                raise
             stdin_data = None
             if isinstance(launch, ProcessLaunch):
                 stdin_data = launch.stdin_data
@@ -131,8 +141,13 @@ class Coordinator:
                 cleanup.result()
                 raise
             if proc.returncode:
-                if self.on_failure is not None:
-                    self.on_failure(launch, proc.returncode)
+                if self.on_failure is not None and self.output_path is not None:
+                    output.seek(max(start, output.seek(0, os.SEEK_END) - 16384))
+                    if backend_error(output.read(16384).decode(errors='replace')):
+                        self.on_failure(launch, proc.returncode)
+                        if self.on_defer:
+                            await asyncio.to_thread(self.on_defer, events)
+                        return 'backoff'
                 raise RuntimeError(f'coordinator exited {proc.returncode}')
             # A successful command is the generic runtime's readiness fallback.
             # Production records readiness from the child's first business tool,

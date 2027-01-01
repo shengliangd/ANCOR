@@ -11,6 +11,7 @@ Replaces the legacy ``wake.due`` LLM polling loop and backend-specific
 from __future__ import annotations
 
 from .backends.base import cleanup_launch_files
+from .model_routing import BackendUnavailable, backend_error
 
 import asyncio
 from dataclasses import dataclass
@@ -363,9 +364,11 @@ class GoalRunner:
         return asyncio.run(self.run_goal(goal_id))
 
     async def _read_session_output(self, goal_id, stream, *, stderr=False, backend=None):
+        tail = b''
         while line := await stream.readline():
             text = line.decode('utf-8', errors='replace').strip()
             if backend is not None:
+                tail = (tail + line[-16384:])[-16384:]
                 ev = backend.parse_output_line(text, is_stderr=stderr)
                 if ev is None:
                     continue
@@ -395,22 +398,29 @@ class GoalRunner:
             if isinstance(session_id, str) and session_id.strip():
                 await store_call(self.goal_store.bind_session, goal_id, session_id)
 
-    def _build_backend_launch(self, goal: dict, signals: list[dict], start_shift):
-        from .backends.base import LaunchSpec, resolve_goal_workspace
+        return backend_error(tail.decode(errors='replace'))
+
+    def _goal_route(self, goal):
         router = self.backend_router
         policy = self.rotation_policy or SessionRotationPolicy()
-        now = float(self.goal_store.clock())
         bound_backend = goal.get('backend')
         bound_args = goal.get('backend_args') or []
 
         # First peek if we're rotating for non-backend reasons; if so, resolve fresh route!
         pre_reuse, _pre_reason = decide_session_reuse(goal, policy)
-        route = router.resolve(
+        return router.resolve(
             role='goal',
             category=goal.get('category'),
             bound_backend=(bound_backend if pre_reuse else None),
             bound_args=(bound_args if pre_reuse else None),
         )
+
+    def _build_backend_launch(self, goal, signals, start_shift, route):
+        from .backends.base import LaunchSpec, resolve_goal_workspace
+        router = self.backend_router
+        policy = self.rotation_policy or SessionRotationPolicy()
+        now = float(self.goal_store.clock())
+        bound_backend = goal.get('backend')
         reused_session, rotation_reason = decide_session_reuse(
             goal, policy, selected_backend=route.backend.name,
         )
@@ -477,6 +487,8 @@ class GoalRunner:
                 self.goal_store.enforce_shift_limit, goal_id, max_shifts_per_goal=self.rotation_policy.max_shifts_per_goal)
             if blocked is not None:
                 return 0
+        unavailable = False
+        waiting = False
         signals = []
         proc = None
         spawn = None
@@ -497,7 +509,8 @@ class GoalRunner:
             nonlocal signals, active_backend, active_shift, temp_files
             signals = self.goal_store.consume_signals(goal_id)
             if self.backend_router is not None:
-                active_backend, cmd, env, temp_files, active_shift = self._build_backend_launch(goal, signals, start_shift)
+                active_backend, cmd, env, temp_files, active_shift = self._build_backend_launch(
+                    goal, signals, start_shift, route)
                 launch_sid = active_shift['session_id']
             else:
                 if self.rotation_policy is not None:
@@ -533,6 +546,11 @@ class GoalRunner:
             return cmd, env, launch_sid
 
         try:
+            try:
+                route = self._goal_route(goal) if self.backend_router is not None else None
+            except BackendUnavailable:
+                waiting = True
+                return 0  # Do not consume signals, open a shift or record an exit.
             cmd, env, launch_sid = await store_call(prepare)
             spawn = asyncio.create_task(asyncio.create_subprocess_exec(
                 *cmd, env=env, cwd=env.get('ANCOR_LAUNCH_CWD'), stdin=asyncio.subprocess.DEVNULL,
@@ -548,9 +566,13 @@ class GoalRunner:
             if registered['status'] != 'running':
                 raise asyncio.CancelledError
             rc = await proc.wait()
-            await asyncio.gather(*readers)
+            diagnostics = await asyncio.gather(*readers)
             if rc:
                 error = f'process exited with code {rc}'
+                if active_backend is not None and any(diagnostics):
+                    unavailable = True
+                    self.backend_router.mark_backend_cooldown(active_backend.name)
+                    error = f'{active_backend.name} unavailable'
             return rc
         except (asyncio.CancelledError, Exception) as exc:
             interrupted = isinstance(exc, asyncio.CancelledError)
@@ -580,14 +602,15 @@ class GoalRunner:
             cleanup_launch_files(temp_files)
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
-            if proc is None or proc.returncode is not None:
+            if not waiting and (proc is None or proc.returncode is not None):
                 # Retry only the rolled-back receipt, never the external process.
                 attempt = 0
                 while True:
                     try:
                         final_goal = await store_call(
                             self.goal_store.finish_run, goal_id, signals, error=error,
-                            interrupted=interrupted, shift_id=active_shift['id'] if active_shift else None,
+                            interrupted=interrupted, unavailable=unavailable,
+                            shift_id=active_shift['id'] if active_shift else None,
                             exit_code=proc.returncode if proc is not None else rc)
                         break
                     except sqlite3.OperationalError as exc:
@@ -595,9 +618,8 @@ class GoalRunner:
                             raise
                         await asyncio.sleep(0.1 * 2 ** attempt)
                         attempt += 1
-                if active_backend is not None and error and not interrupted and self.backend_router is not None:
-                    self.backend_router.mark_backend_cooldown(active_backend.name)
-                elif self.category_router is not None and hasattr(self.category_router, 'mark_provider_cooldown'):
+                if (self.backend_router is None and self.category_router is not None
+                        and hasattr(self.category_router, 'mark_provider_cooldown')):
                     try:
                         obs = final_goal.get('observed_models') or []
                         if len(obs) >= 2:
@@ -621,6 +643,13 @@ class GoalRunner:
         for goal in ready:
             gid = goal['goal_id']
             if gid not in self.tasks:
+                if self.backend_router is not None:
+                    try:
+                        self._goal_route(goal)
+                    except BackendUnavailable:
+                        continue
+                    except (ValueError, PermissionError, KeyError):
+                        pass  # Let run_goal record configuration failures as usual.
                 self.tasks[gid] = asyncio.create_task(self.run_goal(gid), name=f'ancor:goal:{gid}')
                 launched.append(gid)
         return launched

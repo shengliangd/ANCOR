@@ -1058,7 +1058,8 @@ class GoalStore:
             effective_usage = validated_usage if validated_usage is not None else goal['resource_usage']
 
             # Anti-loop check 1: max shifts reached
-            if shift_seq >= max_shifts_per_goal:
+            count = self._charged_shifts(db, goal_id)
+            if count >= max_shifts_per_goal:
                 db.execute(
                     'UPDATE active_goals SET handoff_json=?, checklist_json=?, updated_at=? WHERE goal_id=?',
                     (
@@ -1073,7 +1074,7 @@ class GoalStore:
                     'request_generation': goal['generation'],
                     'status': 'blocked',
                     'summary': f'Reached max_shifts_per_goal ({max_shifts_per_goal}) during handoff; escalating to parent.',
-                    'open_issues': [f'shift_limit_exceeded: {shift_seq} >= {max_shifts_per_goal}'],
+                    'open_issues': [f'shift_limit_exceeded: {count} >= {max_shifts_per_goal}'],
                 })
                 return {**self._report_result_db(db, goal, result, now), 'blocked_by_guard': 'max_shifts_per_goal'}
 
@@ -1152,6 +1153,13 @@ class GoalStore:
             ).fetchall()
             return [_decode_shift(r) for r in rows]
 
+    @staticmethod
+    def _charged_shifts(db, goal_id):
+        return db.execute(
+            "SELECT COUNT(*) FROM goal_shifts WHERE goal_id=? AND outcome IS NOT 'backend_unavailable'",
+            (goal_id,),
+        ).fetchone()[0]
+
     def enforce_shift_limit(self, goal_id: str, *, max_shifts_per_goal: int) -> dict | None:
         """If goal has already reached max_shifts_per_goal, deterministically block it and return result."""
         now = float(self.clock())
@@ -1159,9 +1167,7 @@ class GoalStore:
             goal = self._get(db, goal_id)
             if goal['status'] != 'running':
                 return None
-            count = int(db.execute(
-                'SELECT COUNT(*) FROM goal_shifts WHERE goal_id=?', (goal_id,)
-            ).fetchone()[0])
+            count = self._charged_shifts(db, goal_id)
             if count < max_shifts_per_goal:
                 return None
             result = validate_goal_result({
@@ -1666,7 +1672,7 @@ class GoalStore:
 
     def finish_run(self, goal_id: str, signals: list[dict], *, error: str | None = None,
                    interrupted: bool = False, shift_id: int | None = None,
-                   exit_code: int | None = None) -> dict:
+                   exit_code: int | None = None, unavailable: bool = False) -> dict:
         """Reconcile a reaped/failed launch, preserving work and bounding retries."""
         now = float(self.clock())
         with self.store._transaction() as db:
@@ -1677,9 +1683,9 @@ class GoalStore:
                     raise ValueError('shift does not belong to goal')
                 if shift['finished_at'] is not None:
                     return self._get(db, goal_id)  # duplicate exit receipt
-            goal = self._finish_run_db(db, goal_id, signals, error, interrupted, now)
+            goal = self._finish_run_db(db, goal_id, signals, error, interrupted or unavailable, now)
             if shift_id is not None:
-                outcome = ('interrupted' if interrupted else 'error' if error else
+                outcome = ('backend_unavailable' if unavailable else 'interrupted' if interrupted else 'error' if error else
                            'handoff' if goal.get('handoff_requested') else goal['status'])
                 self._finish_shift_db(db, shift_id, goal, exit_code, outcome, now)
             return goal
