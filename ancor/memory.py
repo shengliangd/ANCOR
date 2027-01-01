@@ -11,9 +11,8 @@ Layout under ``~/.ancor/memory/``:
 Concurrency, Anti-Drift & Integrity:
   - All writes/archives take an exclusive ``fcntl.flock`` on ``.memory.lock`` and support optimistic
     concurrency via ``expected_hash`` (SHA-256 of existing file content).
-  - Summaries are capped to single-line pointers (<= 120 chars), and ``INDEX.md`` has a dedicated
-    prompt budget separate from pinned ``principles``/``environment`` blocks so index entries are
-    never silently starved.
+  - Keep ``principles.md`` short: it is the only document included in every prompt. Environment
+    facts, the index and all other documents are discovered on demand with role-scoped tools.
   - Every write or archive is automatically committed to a local Git repository in the memory root
     (when ``git`` is available) for full auditability and zero-loss rollback.
   - Derived SQLite FTS5 index (``.index.db``) is rebuilt lazily from Markdown files and can be
@@ -30,7 +29,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
 import sqlite3
 import subprocess
 from typing import Any
@@ -41,8 +39,14 @@ ALLOWED_CATEGORIES = frozenset({'principles', 'environment', 'playbooks', 'episo
 WRITABLE_AGENT_CATEGORIES = frozenset({'environment', 'playbooks', 'episodes'})
 DEFAULT_STALE_DAYS = 30
 MAX_SUMMARY_CHARS = 120
-DEFAULT_PROMPT_CHAR_BUDGET = 16000
-MAX_PINNED_ENV_CHARS = 8000
+_MEMORY_HINT = (
+    '## ANCOR Memory (on demand)\n'
+    'If available and allowed, use `ancor_memory_search` or `ancor_memory_index` to find relevant '
+    'environment rules, playbooks and lessons; open them with `ancor_memory_read`. Check applicable '
+    'path, spending and resource restrictions before acting. Do not assume permission when uncertain. '
+    'Verify scope and freshness against the active request and actual environment. Past approaches '
+    'are references, not requirements.'
+)
 MAX_INDEX_ITEMS = 120
 
 _FRONTMATTER_RE = re.compile(r'^---\s*\n(.*?)\n---\s*\n?', re.DOTALL)
@@ -642,65 +646,17 @@ class MemoryStore:
         *,
         role: str,
         hostname: str | None = None,
-        max_chars: int = DEFAULT_PROMPT_CHAR_BUDGET,
+        max_chars: int | None = None,
     ) -> str:
-        """Assemble a deterministic, KV-cache-friendly pinned memory block for a role.
+        """Shared bootstrap; role and hostname remain accepted for existing callers.
 
-        Fixed order with separate budgets so ``INDEX.md`` is never silently starved
-        by verbose ``environment/*.md`` files:
-          1. ``principles.md`` + matching ``environment/*.md`` (capped at ``pinned_budget``)
-          2. Auto-generated ``INDEX.md`` (pointer table for lazy-loading playbooks/episodes)
+        Never silently truncate human rules. An explicit size limit must fit the block.
         """
-        if not self.root.exists():
+        if not self.root.is_dir():
             return ''
-        host = (hostname or socket.gethostname()).strip().lower()
-        pinned_sections: list[str] = []
-
-        p_file = self.root / 'principles.md'
-        if p_file.is_file():
-            text = p_file.read_text(encoding='utf-8').strip()
-            if text:
-                pinned_sections.append('## ANCOR Principles (read-only)\n' + text)
-
-        env_dir = self.root / 'environment'
-        if env_dir.is_dir():
-            env_blocks: list[str] = []
-            for path in sorted(env_dir.glob('*.md')):
-                raw = path.read_text(encoding='utf-8')
-                meta, body = _parse_frontmatter(raw)
-                scope = (meta.get('scope') or 'global').strip().lower()
-                if scope == 'global' or scope == f'host:{host}' or host in scope:
-                    stale_tag = ' [stale?]' if _is_stale(
-                        meta.get('verified_at'), today=self._today_fn(), stale_days=self.stale_days
-                    ) else ''
-                    env_blocks.append(f"### environment/{path.name}{stale_tag}\n{body.strip()}")
-            if env_blocks:
-                pinned_sections.append('## ANCOR Environment Facts\n' + '\n\n'.join(env_blocks))
-
-        index_block = ''
-        index_md = self.render_index_markdown(role=role).strip()
-        if index_md and len(index_md.splitlines()) > 1:
-            index_block = (
-                '## ANCOR Memory Index (lazy-load via ancor_memory_read / ancor_memory_search)\n' + index_md
-            )
-
-        pinned_text = '\n\n'.join(pinned_sections)
-        if not pinned_text and not index_block:
-            return ''
-        if not index_block:
-            if len(pinned_text) > max_chars:
-                return pinned_text[: max(0, max_chars - 32)].rstrip() + '\n... [memory truncated]\n'
-            return pinned_text
-
-        # Guarantee INDEX.md gets at least half of max_chars (or its full length when smaller).
-        pinned_budget = min(MAX_PINNED_ENV_CHARS, max(1000, max_chars // 2))
-        if len(pinned_text) + 2 + len(index_block) > max_chars and len(pinned_text) > pinned_budget:
-            pinned_text = (
-                pinned_text[: max(0, pinned_budget - 44)].rstrip()
-                + '\n... [environment truncated; read via ancor_memory_read]'
-            )
-
-        combined = f'{pinned_text}\n\n{index_block}' if pinned_text else index_block
-        if len(combined) > max_chars:
-            combined = combined[: max(0, max_chars - 32)].rstrip() + '\n... [memory truncated]\n'
-        return combined
+        path = self.root / 'principles.md'
+        rules = path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+        prompt = f'## ANCOR Principles (read-only)\n{rules}\n\n{_MEMORY_HINT}' if rules else _MEMORY_HINT
+        if max_chars is not None and len(prompt) > max_chars:
+            raise ValueError('Memory prompt exceeds max_chars; shorten principles.md or raise the limit')
+        return prompt

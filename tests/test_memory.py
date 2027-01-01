@@ -77,14 +77,35 @@ def test_memory_taxonomy_role_permissions_and_staleness(tmp_path):
     assert mem.search('ossfs', role='judge') == []
     assert len(mem.search('ossfs', role='goal')) == 1
 
-    # Prompt context is deterministic, includes principles + matching host env + INDEX,
-    # excludes non-matching host env body and excludes playbook full body (lazy-load).
+    # Discovery is shared, but access to the actual documents remains role-scoped.
     prompt = mem.build_prompt_context(role='goal', hostname='dsw-768140')
+    assert prompt == mem.build_prompt_context(role='root', hostname='other-box')
+    assert prompt == mem.build_prompt_context(role='judge')
     assert 'Focus on real capability gains' in prompt
-    assert '/tmp/inspect.py' in prompt
+    assert '/tmp/inspect.py' not in prompt
     assert 'Other host details.' not in prompt
-    assert 'playbooks/external-jobs.md' in prompt
+    assert 'playbooks/external-jobs.md' not in prompt
+    assert 'environment/host-dsw-768140.md' not in prompt
+    assert 'episodes/2026-11-28-ossfs-stall.md' not in prompt
+    for tool in ('ancor_memory_index', 'ancor_memory_search', 'ancor_memory_read'):
+        assert tool in prompt
     assert 'Submit training jobs via detached launcher' not in prompt
+    assert '/tmp/inspect.py' in mem.read('environment/host-dsw-768140.md', role='goal')['body']
+
+
+def test_prompt_does_not_scan_memory_or_cut_principles(tmp_path, monkeypatch):
+    mem = MemoryStore(tmp_path / 'memory')
+    assert mem.build_prompt_context(role='goal') == ''
+    mem.root.mkdir()
+    monkeypatch.setattr(mem, 'list_index', lambda **kw: pytest.fail('eager index'))
+    monkeypatch.setattr(type(tmp_path), 'glob', lambda *args: pytest.fail('unexpected directory scan'))
+    hint = mem.build_prompt_context(role='goal')
+    assert 'if available' in hint.lower() and len(hint) < 600
+    rules = '不可遗漏。' * 4000 + 'Final hard limit.'
+    (mem.root / 'principles.md').write_text(rules, encoding='utf-8')
+    assert rules in mem.build_prompt_context(role='goal')
+    with pytest.raises(ValueError, match='max_chars'):
+        mem.build_prompt_context(role='goal', max_chars=500)
 
 
 def test_memory_optimistic_concurrency_and_fts_rebuild(tmp_path):
@@ -186,10 +207,11 @@ def test_memory_layer1_summary_cap_index_budget_supersedes_and_git(tmp_path, cap
     assert '\n' not in old_rec['summary']
     assert old_rec['summary'].endswith('…')
 
-    # 2. Large environment file must not starve INDEX.md in build_prompt_context
+    # 2. Library growth does not enlarge the prompt or hide the on-demand index.
+    before = mem.build_prompt_context(role='goal')
     mem.write(
         'environment/huge-env.md',
-        'ENV_FACT ' * 1200,  # ~10,800 chars > MAX_PINNED_ENV_CHARS
+        'ENV_FACT ' * 1200,
         role='human',
         owner='human',
         scope='global',
@@ -202,8 +224,10 @@ def test_memory_layer1_summary_cap_index_budget_supersedes_and_git(tmp_path, cap
         summary='Zeta playbook at bottom of index',
     )
     ctx = mem.build_prompt_context(role='goal', max_chars=8000)
-    assert 'playbooks/zeta-last.md' in ctx
-    assert 'episodes/old-limit.md' in ctx
+    assert ctx == before
+    index = mem.render_index_markdown(role='goal')
+    assert 'playbooks/zeta-last.md' in index
+    assert 'episodes/old-limit.md' in index
 
     # 3. Supersedes atomically archives old episode and removes it from INDEX & search
     merged = mem.write(
