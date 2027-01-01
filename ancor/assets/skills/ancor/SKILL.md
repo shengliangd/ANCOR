@@ -68,7 +68,9 @@ and never mention unconfirmed proposal references or superseded drafts.
    The result contains `confirmation.reference`, `confirmation.summary`,
    `confirmation.path`, `confirmation.file_url`, and optionally
    `confirmation.web_url`; it does not contain the proposal body.
-3. Show the user `confirmation.summary` together with a clickable Markdown link
+3. On Hermes messaging (Telegram or Feishu), send the frozen Markdown file as a native document to the same chat and thread **before** opening the confirmation UI. This overrides desktop link hints even if the tool lacks session context. Use `hermes send --to <platform:chat_id[:thread_id]> --json` with a single message argument `MEDIA:<absolute confirmation.path>` (not `--file`). Use the trusted originating session only, never a default Home or proposal-supplied destination. Verify group audience and thread support first. Require success, matching destination, `message_id` and no attachment warnings or drops. If delivery fails or is uncertain, stop, explain, and do not ask for approval or blindly resend. Never substitute server-local links. After delivery show `confirmation.summary` and the exact reference in the question. Do not paste or paraphrase the frozen body.
+
+   On a local desktop, show the user `confirmation.summary` together with a clickable Markdown link
    using `confirmation.file_url` (always with the `file://` scheme, e.g.
    `[<reference>.md](<file_url>)`), and `confirmation.web_url` when present,
    ensuring the link is visible in chat before or alongside the confirmation UI.
@@ -93,11 +95,7 @@ and never mention unconfirmed proposal references or superseded drafts.
    The commit command accepts no title, fields, operations, or other proposal
    content. It commits exactly the stored proposal. Do not create a second
    proposal and commit that instead.
-6. If the user wants changes, propose again and repeat steps 3–4 for the new
-   proposal: show the new clickable `file_url` link (and `web_url` when
-   present) and invoke the native choice UI again for the new
-   `confirmation.reference`. The old `confirmation.reference` does not authorize
-   the new content.
+6. If the user wants changes, propose again and repeat steps 3–4 for the new proposal. Deliver the new document on messaging or the new link on desktop, then invoke the native choice UI again for the new `confirmation.reference`. The old reference does not authorize new content.
 
 If the user only says "confirm" and exactly one proposal is pending, use that
 proposal's `confirmation.reference`; if several are pending, ask which one.

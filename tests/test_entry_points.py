@@ -80,6 +80,12 @@ def test_native_install_copies_skill_and_role_without_mcp(tmp_path, monkeypatch)
         assert (dest / 'SKILL.md').is_file()
         assert (dest / 'references' / 'ROLE.md').is_file()
         assert not (dest / 'references' / 'connection.json').exists()
+        if target == 'hermes':
+            for path in (dest / 'SKILL.md', dest / 'references' / 'ROLE.md'):
+                text = path.read_text()
+                for phrase in ('Telegram', 'Feishu', 'hermes send', 'MEDIA:', 'message_id', 'same chat and thread'):
+                    assert phrase in text
+                assert 'show the new clickable' not in text
 
 
 def test_native_entry_identity_is_not_a_backend_choice(tmp_path):

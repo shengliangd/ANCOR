@@ -200,6 +200,17 @@ def write_proposal_file(
         ),
         'fallback': f'cat {path}',
     }
+    # Presentation only: creating or inspecting a draft must never send it.
+    if os.getenv('HERMES_SESSION_PLATFORM', '').strip().lower() in {'telegram', 'feishu'}:
+        result['display'] = (
+            f'Send the frozen `{reference}.md` from `path` as a native document to the same chat and thread '
+            'before asking for approval. Use `hermes send --to <origin> --json` with `MEDIA:<absolute path>` '
+            'as the only message. Verify the trusted destination, success, message_id and no attachment drops. '
+            'If uncertain, stop and explain; do not ask for approval or resend blindly. '
+            f'After delivery, show `summary` and ask via the native choice UI: Confirm `{reference}` / '
+            'Request changes / Cancel. Repeat delivery for each revision.'
+        )
+        del result['fallback']
     if web_url:
         result['web_url'] = web_url
     return result

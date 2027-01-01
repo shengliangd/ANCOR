@@ -198,7 +198,24 @@ def test_default_proposal_dir_uses_home_not_cwd(tmp_path, monkeypatch):
     assert proposal_dir() == (fake_home / '.ancor' / 'proposals').resolve()
 
 
-def test_cli_signal_is_proposal_only_and_commits_frozen_reference(tmp_path, capsys):
+@pytest.mark.parametrize('platform', ['telegram', 'feishu'])
+def test_hermes_messaging_delivers_document_before_approval(tmp_path, capsys, monkeypatch, platform):
+    monkeypatch.setenv('HERMES_SESSION_PLATFORM', platform)
+    db = str(tmp_path / 'requests.db')
+    rc, result = _run_cli(db, tmp_path / 'proposals', capsys, 'signal', 'Review this')
+    assert rc == 0 and result['status'] == 'awaiting_confirmation'
+    c = result['confirmation']
+    assert Path(c['path']).name == c['reference'] + '.md'
+    assert c['reference'] in c['display']
+    for phrase in ('native document', 'same chat and thread', 'message_id', 'before asking', 'do not ask'):
+        assert phrase in c['display']
+    assert 'file://' not in c['display'] and '127.0.0.1' not in c['display']
+    assert 'fallback' not in c
+    assert _core(db).store.pending_events() == []
+
+
+def test_cli_signal_is_proposal_only_and_commits_frozen_reference(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv('HERMES_SESSION_PLATFORM', raising=False)
     db = str(tmp_path / 'requests.db')
     proposals = tmp_path / 'proposals'
     core = _core(db)
