@@ -1314,7 +1314,11 @@ class GoalStore:
                 raise RuntimeError(f"cannot update budget of terminal goal {goal_id} ({goal['status']})")
             if goal['parent_goal_id'] != 'root':
                 parent = self._get(db, goal['parent_goal_id'])
-                _check_attenuation(parent['budget'], normalized)
+                siblings = [g for g in self._children(db, goal['parent_goal_id'])
+                            if g['goal_id'] != goal_id and g['status'] in NON_TERMINAL_BUDGET_STATUSES]
+                # This replaces an allocation; do not count the old allocation as a sibling.
+                normalized = validate_and_inherit_attenuation(
+                    parent, dict(goal, budget=normalized), siblings, now=now)['budget']
             if self.global_limits:
                 for key, limit_val in normalized.get('limits', {}).items():
                     if key in self.global_limits and float(limit_val) > float(self.global_limits[key]):

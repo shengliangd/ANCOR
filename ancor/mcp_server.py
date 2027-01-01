@@ -28,12 +28,15 @@ def build_role_tools(
     *,
     role: str,
     goal_id: str | None = None,
+    delivery_id: int | None = None,
     patrol_token: str | None = None,
     entry_point: str | None = None,
 ) -> tuple[dict[str, tuple[str, dict, list[str]]], dict[str, Any]]:
     """Build (definitions, handlers) for a single frozen ANCOR role using tool_surface.py."""
     if role not in {'root', 'goal', 'judge', 'interactor', 'web_interactor'}:
         raise ValueError(f'unsupported ANCOR MCP role {role!r}')
+    if delivery_id is not None and (role != 'judge' or patrol_token is not None or entry_point):
+        raise ValueError('delivery requires a dedicated final Judge')
     if patrol_token is not None:
         if role != 'judge' or not patrol_token or entry_point:
             raise ValueError('patrol requires a scoped Judge process')
@@ -342,6 +345,50 @@ def build_role_tools(
 
     definitions, handlers = build_surface(role=surface_role, methods=methods, change_properties=change_properties)
 
+    if delivery_id is not None:
+        sections = ('summary', 'artifacts', 'eval_evidence')
+
+        def assigned_packet():
+            with core.store._readonly() as db:
+                row = db.execute("SELECT payload FROM events WHERE id=? AND kind='delivery.submitted' "
+                                 "AND acknowledged=0", (delivery_id,)).fetchone()
+                if not row:
+                    raise ValueError('delivery is closed or unknown')
+                packet = json.loads(row[0])['judge_packet']
+                ref = packet['request']
+                current = db.execute('SELECT generation FROM requests WHERE id=?', (ref['id'],)).fetchone()
+                if not current or current[0] != ref['generation']:
+                    raise ValueError('superseded delivery')
+                return packet
+
+        def read_requirement(args):
+            with core.store.readonly_session():
+                if args['request_id'] != assigned_packet()['request']['id']:
+                    raise PermissionError('outside assigned delivery')
+                return methods['judge_read_request'](args)
+
+        def read_delivery(args):
+            section, offset = args['section'], args.get('offset', 0)
+            if section not in sections or type(offset) is not int or offset < 0:
+                raise ValueError('invalid delivery section or character offset')
+            value = assigned_packet()['delivery'].get(section)
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            end = offset + 2000
+            return {'section': section, 'text': text[offset:end], 'total_chars': len(text),
+                    'next_offset': end if end < len(text) else None}
+
+        def submit_verdict(args):
+            if args['delivery_event_id'] != delivery_id:
+                raise PermissionError('outside assigned delivery')
+            return methods['judge_verdict'](args)
+
+        definitions['ancor_delivery_read'] = (
+            'Read selected evidence from this submission only, 2000 characters per page. '
+            'Artifacts are JSON text. Use next_offset only when more detail is necessary.',
+            {'section': {'type': 'string', 'enum': list(sections)},
+             'offset': {'type': 'integer', 'minimum': 0}}, ['section'])
+        handlers.update(request_read=read_requirement, delivery_read=read_delivery, judge_verdict=submit_verdict)
+
     # Cross-backend ANCOR Memory tools (role-scoped read/write; judge is read-only & cannot see episodes).
     definitions['ancor_memory_index'] = (
         'List the auto-generated ANCOR memory index (environment facts, playbooks, and episodes).',
@@ -471,6 +518,7 @@ def create_mcp_server(
     *,
     role: str,
     goal_id: str | None = None,
+    delivery_id: int | None = None,
     patrol_token: str | None = None,
     entry_point: str | None = None,
     config: AncorConfig | None = None,
@@ -481,7 +529,7 @@ def create_mcp_server(
 
     ancor_core = core or AncorCore(config or load_config())
     definitions, handlers = build_role_tools(
-        ancor_core, role=role, goal_id=goal_id, entry_point=entry_point, patrol_token=patrol_token)
+        ancor_core, role=role, goal_id=goal_id, entry_point=entry_point, patrol_token=patrol_token, delivery_id=delivery_id)
 
     def _build_tool_list() -> list[types.Tool]:
         tools = []
@@ -556,6 +604,7 @@ async def run_mcp_stdio(
     *,
     role: str,
     goal_id: str | None = None,
+    delivery_id: int | None = None,
     patrol_token: str | None = None,
     entry_point: str | None = None,
     config_path: str | Path | None = None,
@@ -565,7 +614,7 @@ async def run_mcp_stdio(
 
     cfg = load_config(config_path, store_path_override=store_path)
     server = create_mcp_server(role=role, goal_id=goal_id or os.environ.get('GOAL_ID'), config=cfg,
-                               entry_point=entry_point, patrol_token=patrol_token)
+                               entry_point=entry_point, patrol_token=patrol_token, delivery_id=delivery_id)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,

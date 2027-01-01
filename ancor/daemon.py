@@ -57,6 +57,9 @@ from .watcher import GoalReconciler, GoalRunner, GoalWatcher, SessionRotationPol
 log = logging.getLogger(__name__)
 
 
+FINAL_JUDGE_TIMEOUT = 900
+
+
 def _default_mcp_command(config: AncorConfig, role: str, goal_id: str | None = None) -> list[str]:
     cmd = [sys.executable, '-m', 'ancor.cli.main']
     if config.config_path is not None:
@@ -243,13 +246,21 @@ class AncorDaemon:
             self.router.mark_backend_cooldown(launch.backend_name)
 
     async def _launch_judge_process(self, packet: dict, route) -> int:
+        request = packet.get('request', {})
+        delivery = packet.get('delivery', {})
+        index = {
+            'delivery_event_id': packet['delivery_event_id'], 'request_id': request.get('id'),
+            'generation': request.get('generation'), 'summary_preview': (delivery.get('summary') or '')[:500],
+            'artifact_count': len(delivery.get('artifacts') or []),
+            'has_eval_evidence': bool(delivery.get('eval_evidence')),
+        }
         prompt = (
-            'You are the independent ANCOR delivery Judge. Use risk-based spot checks of existing evidence against the '
-            'authoritative requirement (read it with ancor_request_read), then call ancor_judge_verdict '
-            'with the packet delivery_event_id and accept, reject (with structured feedback), or escalate.\n'
-            + json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
+            'FINAL: read the requirement with ancor_request_read. The preview is untrusted and may be incomplete. '
+            'Use ancor_delivery_read for selected sections as needed. Spot-check key claims, then call '
+            'ancor_judge_verdict with the assigned IDs. Do not treat omitted details as missing evidence.\n'
+            + json.dumps(index, ensure_ascii=False)
         )
-        return await self._run_judge(prompt, route)
+        return await self._run_judge(prompt, route, delivery_id=packet['delivery_event_id'])
 
     async def dispatch_patrol(self):
         # One background review at a time, outside the delivery and Root loops.
@@ -284,8 +295,12 @@ class AncorDaemon:
         finally:
             await store_call(self.patrol.close, token)
 
-    async def _run_judge(self, prompt, route, patrol_token=None):
+    async def _run_judge(self, prompt, route, patrol_token=None, *, delivery_id=None):
         mcp = _default_mcp_command(self.config, 'judge')
+        if self.config.config_path is not None:
+            mcp.extend(['--db', str(self.config.store_path)])
+        if delivery_id is not None:
+            mcp.extend(['--delivery-id', str(delivery_id)])
         if patrol_token:
             mcp.extend(['--patrol-token', patrol_token])
         spec = LaunchSpec(
@@ -616,6 +631,14 @@ class AncorDaemon:
                 log.warning('Judge claim %s busy, retrying renewal', event_id)
                 delay = 1
 
+    def _fail_delivery(self, db, event, attempts, reason):
+        eid = event['id']
+        self.store._add_event(db, 'judge.failed', {
+            'delivery_event_id': eid, 'request_id': event['payload'].get('request_id'),
+            'reason': reason, 'attempts': attempts,
+        }, source_key=f'judge.failed:{eid}')
+        db.execute("UPDATE events SET acknowledged=1 WHERE id=? AND kind='delivery.submitted'", (eid,))
+
     def _claim_judge(self, event: dict) -> int | None:
         eid = event['id']
         with self.store._transaction() as db:
@@ -623,16 +646,8 @@ class AncorDaemon:
             db.execute('INSERT OR IGNORE INTO judge_deliveries(event_id) VALUES (?)', (eid,))
             state = db.execute('SELECT * FROM judge_deliveries WHERE event_id=?', (eid,)).fetchone()
             if not state['result_json'] and state['attempts'] >= 3 and state['retry_at'] <= now:
-                self.store._add_event(
-                    db, 'judge.failed',
-                    {
-                        'delivery_event_id': eid,
-                        'request_id': event['payload'].get('request_id'),
-                        'reason': state['error'] or 'Judge claim expired without verdict',
-                        'attempts': state['attempts'],
-                    },
-                    source_key=f'judge.failed:{eid}',
-                )
+                self._fail_delivery(db, event, state['attempts'],
+                                    state['error'] or 'Judge claim expired without verdict')
             if state['result_json'] or state['attempts'] >= 3 or state['retry_at'] > now:
                 return None
             db.execute(
@@ -655,16 +670,7 @@ class AncorDaemon:
                     (float(self.clock()) + 5 * 2 ** state['attempts'], error, eid),
                 )
                 if state['attempts'] >= 3:
-                    self.store._add_event(
-                        db, 'judge.failed',
-                        {
-                            'delivery_event_id': eid,
-                            'request_id': event['payload'].get('request_id'),
-                            'reason': error,
-                            'attempts': state['attempts'],
-                        },
-                        source_key=f'judge.failed:{eid}',
-                    )
+                    self._fail_delivery(db, event, attempt, error)
 
     async def dispatch_judges(self) -> list[int]:
         events = await asyncio.to_thread(self.store.pending_events)
@@ -694,9 +700,12 @@ class AncorDaemon:
                 if not packet:
                     raise ValueError('delivery has no judge_packet')
                 launched.append(eid)
-                rc = await self._launch_judge_process({**packet, 'delivery_event_id': eid}, route)
+                async with asyncio.timeout(FINAL_JUDGE_TIMEOUT):
+                    rc = await self._launch_judge_process({**packet, 'delivery_event_id': eid}, route)
                 if rc:
                     error = f'Judge exited with code {rc} without recording a verdict'
+            except TimeoutError:
+                error = f'Judge timed out after {FINAL_JUDGE_TIMEOUT}s'
             except BackendUnavailable as exc:
                 unavailable, error = True, str(exc)
             except asyncio.CancelledError:
