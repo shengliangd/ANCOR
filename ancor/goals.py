@@ -61,6 +61,11 @@ def init_goal_tables(db) -> None:
             reason TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS judge_patrols (
+            request_id TEXT PRIMARY KEY, generation INTEGER NOT NULL,
+            digest TEXT NOT NULL, started REAL NOT NULL, token TEXT UNIQUE,
+            complete INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS judge_deliveries (
             event_id INTEGER PRIMARY KEY,
             attempts INTEGER NOT NULL DEFAULT 0,

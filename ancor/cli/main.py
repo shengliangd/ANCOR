@@ -53,6 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mc = sub.add_parser('mcp', help='Run per-role MCP stdio server for execution backends')
     mc.add_argument('--role', required=True, choices=['root', 'goal', 'judge', 'interactor', 'web_interactor'])
     mc.add_argument('--goal-id', default=None)
+    mc.add_argument('--patrol-token', help=argparse.SUPPRESS)
     mc.add_argument('--entry-point', default=None, help='Native interaction entry identity, independent of the agent backend')
     mc.add_argument('--config', dest='sub_config', default=None, help=argparse.SUPPRESS)
     mc.add_argument('--db', dest='sub_db', default=None, help=argparse.SUPPRESS)
@@ -184,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(run_mcp_stdio(
             role=args.role,
             goal_id=args.goal_id,
+            patrol_token=args.patrol_token,
             entry_point=args.entry_point,
             config_path=getattr(args, 'sub_config', None) or args.config,
             store_path=getattr(args, 'sub_db', None) or args.db,

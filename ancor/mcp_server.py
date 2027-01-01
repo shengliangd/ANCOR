@@ -28,11 +28,29 @@ def build_role_tools(
     *,
     role: str,
     goal_id: str | None = None,
+    patrol_token: str | None = None,
     entry_point: str | None = None,
 ) -> tuple[dict[str, tuple[str, dict, list[str]]], dict[str, Any]]:
     """Build (definitions, handlers) for a single frozen ANCOR role using tool_surface.py."""
     if role not in {'root', 'goal', 'judge', 'interactor', 'web_interactor'}:
         raise ValueError(f'unsupported ANCOR MCP role {role!r}')
+    if patrol_token is not None:
+        if role != 'judge' or not patrol_token or entry_point:
+            raise ValueError('patrol requires a scoped Judge process')
+        from .patrol import Patrol
+        patrol = Patrol(core.store, core.clock)
+        text = {'type': 'string', 'minLength': 1, 'maxLength': 500}
+        return {
+            'ancor_request_read': ('Read the assigned requirement.', {'request_id': text}, ['request_id']),
+            'ancor_judge_patrol': (
+                'Finish quietly or send one material concern to Root. Advice requires issue (stable lowercase '
+                'slug), evidence, concern and impact on the user.',
+                {'decision': {'type': 'string', 'enum': ['quiet', 'advise']}, 'issue': text,
+                 'evidence': text, 'impact': text, 'concern': text}, ['decision']),
+        }, {
+            'request_read': lambda args: patrol.read(core, patrol_token, args['request_id']),
+            'judge_patrol': lambda args: patrol.report(patrol_token, **args),
+        }
     if role == 'goal' and not (goal_id and goal_id.strip()):
         raise ValueError('goal_id is required when role="goal"')
 
@@ -453,6 +471,7 @@ def create_mcp_server(
     *,
     role: str,
     goal_id: str | None = None,
+    patrol_token: str | None = None,
     entry_point: str | None = None,
     config: AncorConfig | None = None,
     core: AncorCore | None = None,
@@ -461,7 +480,8 @@ def create_mcp_server(
     from mcp import types
 
     ancor_core = core or AncorCore(config or load_config())
-    definitions, handlers = build_role_tools(ancor_core, role=role, goal_id=goal_id, entry_point=entry_point)
+    definitions, handlers = build_role_tools(
+        ancor_core, role=role, goal_id=goal_id, entry_point=entry_point, patrol_token=patrol_token)
 
     def _build_tool_list() -> list[types.Tool]:
         tools = []
@@ -536,6 +556,7 @@ async def run_mcp_stdio(
     *,
     role: str,
     goal_id: str | None = None,
+    patrol_token: str | None = None,
     entry_point: str | None = None,
     config_path: str | Path | None = None,
     store_path: str | Path | None = None,
@@ -543,7 +564,8 @@ async def run_mcp_stdio(
     from mcp.server.stdio import stdio_server
 
     cfg = load_config(config_path, store_path_override=store_path)
-    server = create_mcp_server(role=role, goal_id=goal_id or os.environ.get('GOAL_ID'), config=cfg, entry_point=entry_point)
+    server = create_mcp_server(role=role, goal_id=goal_id or os.environ.get('GOAL_ID'), config=cfg,
+                               entry_point=entry_point, patrol_token=patrol_token)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,

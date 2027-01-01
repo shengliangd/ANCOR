@@ -120,6 +120,7 @@ class AncorConfig:
     poll_interval: float = 15.0
     event_batch_size: int = 12
     max_judge_rejects: int = 3
+    judge_patrol_interval: int = 1800
     global_limits: dict[str, float | int] = field(default_factory=dict)
     default_backend: str = 'codex'
     backends: dict[str, BackendConfig] = field(default_factory=dict)
@@ -480,6 +481,7 @@ def load_config(path: str | Path | None = None, *, store_path_override: str | Pa
         poll_interval=poll_interval,
         event_batch_size=event_batch_size,
         max_judge_rejects=max_judge_rejects,
+        judge_patrol_interval=max(0, int(raw.get('judge_patrol_interval', 1800))),
         global_limits=dict(global_limits),
         default_backend=default_backend,
         backends=backends,
@@ -504,6 +506,7 @@ store_path: {sp}
 poll_interval: 15
 event_batch_size: 12
 max_judge_rejects: 3
+judge_patrol_interval: 1800  # seconds per request; 0 disables advisory reviews
 max_compactions_per_session: 2
 max_shifts_per_goal: 20
 

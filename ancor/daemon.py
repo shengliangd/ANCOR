@@ -39,6 +39,7 @@ from .notification import NotificationOutbox
 from .prompt_loader import load_execution_prompt
 from .notifiers import MultiNotificationDispatcher, build_notifiers
 from .runtime import Coordinator, ProcessLaunch
+from .patrol import Patrol, patrol_prompt, TIMEOUT as PATROL_TIMEOUT
 from .store import Store
 from .transitions import advance_request
 from .responses import record_response_event
@@ -114,6 +115,8 @@ class AncorDaemon:
             max_rejects=self.config.max_judge_rejects,
             clock=clock,
         )
+        self.patrol = Patrol(self.store, clock)
+        self._next_patrol_scan = 0.0
         self._scan_lock = threading.Lock()
         self.state_path = self.config.store_path.parent / (self.config.store_path.name + '.daemon.json')
         self.startup = True
@@ -241,18 +244,58 @@ class AncorDaemon:
 
     async def _launch_judge_process(self, packet: dict, route) -> int:
         prompt = (
-            'You are the independent ANCOR delivery Judge. Review this delivery packet against the '
+            'You are the independent ANCOR delivery Judge. Use risk-based spot checks of existing evidence against the '
             'authoritative requirement (read it with ancor_request_read), then call ancor_judge_verdict '
             'with the packet delivery_event_id and accept, reject (with structured feedback), or escalate.\n'
             + json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
         )
+        return await self._run_judge(prompt, route)
+
+    async def dispatch_patrol(self):
+        # One background review at a time, outside the delivery and Root loops.
+        interval = self.config.judge_patrol_interval
+        now = self.clock()
+        if not interval or now < self._next_patrol_scan:
+            return
+        self._next_patrol_scan = now + min(60, interval)
+        try:
+            route = self.router.resolve(role='judge')
+        except BackendUnavailable:
+            return
+        packet = await store_call(self.patrol.claim, interval)
+        if not packet:
+            return
+        token = packet.pop('token')
+        try:
+            prompt = patrol_prompt(packet)
+            # One fallback within the same lease and time budget, never a delivery attempt.
+            async with asyncio.timeout(PATROL_TIMEOUT):
+                try:
+                    rc = await self._run_judge(prompt, route, token)
+                except BackendUnavailable:
+                    route = self.router.resolve(role='judge')
+                    rc = await self._run_judge(prompt, route, token)
+            if rc:
+                log.warning('Judge patrol exited %s for %s', rc, packet['request_id'])
+        except BackendUnavailable:
+            return
+        except Exception:
+            log.warning('Judge patrol failed for %s', packet['request_id'], exc_info=True)
+        finally:
+            await store_call(self.patrol.close, token)
+
+    async def _run_judge(self, prompt, route, patrol_token=None):
+        mcp = _default_mcp_command(self.config, 'judge')
+        if patrol_token:
+            mcp.extend(['--patrol-token', patrol_token])
         spec = LaunchSpec(
             role='judge',
             entry_point='runtime',
             prompt=prompt,
             system_prompt=self._role_system_prompt('judge'),
             extra_args=route.args,
-            mcp_command=_default_mcp_command(self.config, 'judge'),
+            mcp_command=mcp,
+            read_only=True,
             env={'ANCOR_STORE_PATH': str(self.config.store_path)},
             cwd=ensure_readonly_workspace(self.config.runtime_dir),
             mcp_auto_approve=True,
@@ -765,7 +808,8 @@ class AncorDaemon:
                         retry_delay = min(30.0, retry_delay * 2)
                     continue
                 retry_delay = 1.0
-                for name, op in (('judges', self.dispatch_judges), ('root', self.coordinator.tick)):
+                for name, op in (('judges', self.dispatch_judges), ('root', self.coordinator.tick),
+                                 ('patrol', self.dispatch_patrol)):
                     task = control_tasks.get(name)
                     if task is not None and task.done():
                         try:
