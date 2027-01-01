@@ -149,6 +149,16 @@ class AncorConfig:
     def effective_daemon_pid_path(self) -> Path:
         return self.daemon_pid_path or (self.runtime_dir / 'ancor-daemon.pid')
 
+    def effective_drain_path(self) -> Path:
+        pid = self.effective_daemon_pid_path()
+        return pid.with_name(pid.name + '.drain')
+
+    def drain_stamp(self) -> int | None:
+        try:
+            return self.effective_drain_path().stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
     def effective_daemon_state_path(self) -> Path:
         return self.daemon_state_path or (self.runtime_dir / 'ancor-daemon.status.json')
 

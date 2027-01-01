@@ -42,6 +42,8 @@ def _build_parser() -> argparse.ArgumentParser:
     dm_sub.add_parser('start', help='Start scheduling daemon in background')
     dm_sub.add_parser('stop', help='Stop background scheduling daemon')
     dm_sub.add_parser('restart', help='Restart background scheduling daemon')
+    dm_sub.add_parser('drain', help='Stop new agent dispatch after the current batch; persists until resume')
+    dm_sub.add_parser('resume', help='Resume agent dispatch at the next scan')
     dm_sub.add_parser('status', help='Show daemon status')
 
     # web
@@ -107,7 +109,17 @@ def _handle_daemon(args: argparse.Namespace) -> int:
         res = start_daemon_background(cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get('started') else 1
-    if act == 'status':
+    if act in ('drain', 'resume'):
+        marker = cfg.effective_drain_path()
+        if act == 'drain':
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                marker.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+        else:
+            marker.unlink(missing_ok=True)
+    if act in ('status', 'drain', 'resume'):
         print(json.dumps(daemon_status(cfg), ensure_ascii=False, indent=2))
         return 0
     return 1

@@ -123,6 +123,8 @@ class AncorDaemon:
         self._scan_lock = threading.Lock()
         self.state_path = self.config.store_path.parent / (self.config.store_path.name + '.daemon.json')
         self.startup = True
+        self._drain_stamp: int | None = None
+        self._active_controls: list[str] = []
         self.last_scan_at: float | None = None
         self.last_reconcile: dict | None = None
         self.last_watch: dict | None = None
@@ -676,6 +678,8 @@ class AncorDaemon:
         events = await asyncio.to_thread(self.store.pending_events)
         launched: list[int] = []
         for event in events:
+            if self.config.drain_stamp() is not None:
+                break
             if event['kind'] != 'delivery.submitted':
                 continue
             eid = event['id']
@@ -728,6 +732,8 @@ class AncorDaemon:
             'store_path': str(self.config.store_path),
             'config_path': str(self.config.config_path) if self.config.config_path else None,
             'last_scan_at': self.last_scan_at,
+            'drain_stamp': self._drain_stamp,
+            'active_controls': self._active_controls,
             'last_config_error': self.last_config_error,
             'active_goal_tasks': sorted(self.runner.tasks.keys()),
             'request_transitions': self.last_transitions,
@@ -745,8 +751,13 @@ class AncorDaemon:
     async def run_once(self) -> None:
         await asyncio.to_thread(self.reload_config_if_changed)
         await asyncio.to_thread(self.scan)
+        if self.config.drain_stamp() is not None:
+            self.runner.reap_completed()
+            return
         await self.runner.dispatch_ready()
         await self.dispatch_judges()
+        if self.config.drain_stamp() is not None:
+            return
         await self.coordinator.tick()
 
     async def run_forever(self) -> None:
@@ -804,7 +815,11 @@ class AncorDaemon:
                         delivery_task = _start_notifiers_task()
                         notifier_signature = tuple(self.config.notifiers)
                     await asyncio.to_thread(self.scan)
-                    await self.runner.dispatch_ready()
+                    self._drain_stamp = self.config.drain_stamp()
+                    if self._drain_stamp is None:
+                        await self.runner.dispatch_ready()
+                    else:
+                        self.runner.reap_completed()
                 except sqlite3.OperationalError as exc:
                     if not is_lock_contention(exc):
                         raise
@@ -826,8 +841,11 @@ class AncorDaemon:
                         except Exception:
                             log.exception('ANCOR daemon %s task failed', name)
                         task = None
-                    if task is None:
+                    if task is None and self._drain_stamp is None:
                         control_tasks[name] = asyncio.create_task(op(), name=f'ancor:{name}')
+                self._active_controls = [key for key, task in control_tasks.items() if not task.done()]
+                if self._drain_stamp is not None:
+                    await asyncio.to_thread(self._write_status)
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=self.config.poll_interval)
                 except asyncio.TimeoutError:
@@ -885,8 +903,13 @@ def daemon_status(config: AncorConfig) -> dict:
             health = 'unknown'
     else:
         health = 'stale' if age > threshold else 'healthy'
+    stamp = config.drain_stamp()
     return {
         **state,
+        'drain_requested': stamp is not None,
+        'agents_drained': (stamp is not None and state.get('drain_stamp') == stamp
+                           and health == 'healthy' and not state.get('active_controls')
+                           and not state.get('active_goal_tasks')),
         'running': running, 'health': health, 'scan_age_seconds': age,
         'stale_after_seconds': threshold, 'supervisor_pid': guard,
         'pid': pid if running else None,

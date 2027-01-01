@@ -630,7 +630,7 @@ class GoalRunner:
                     except Exception:
                         pass
 
-    async def dispatch_ready(self) -> list[str]:
+    def reap_completed(self) -> None:
         # Keep ownership until the completed task has been inspected. A second
         # scan can occur before a newly created task has persisted its PID.
         for gid, task in list(self.tasks.items()):
@@ -638,6 +638,9 @@ class GoalRunner:
                 del self.tasks[gid]
                 if not task.cancelled() and task.exception() is not None:
                     log.error('ANCOR Goal %s failed: %s', gid, task.exception())
+
+    async def dispatch_ready(self) -> list[str]:
+        self.reap_completed()
         ready = await asyncio.to_thread(self.goal_store.goals_needing_wake)
         launched = []
         for goal in ready:
