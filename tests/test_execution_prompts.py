@@ -42,6 +42,26 @@ def test_unknown_execution_role_is_rejected():
         load_execution_prompt('../goal')
 
 
+def test_root_funds_research_without_requiring_routine_approval():
+    root = load_execution_prompt('root')
+    assert 'opportunity cost' in root
+    assert 'without asking again' in root and 'ancor_question_create' in root
+    assert 'least disruption' not in root and 'prefer unblocking and resuming' not in root
+
+
+def test_goal_reconsiders_low_ceiling_work_and_escalates_resource_gaps():
+    goal = load_execution_prompt('goal')
+    assert 'value of information' in goal and 'diminishing returns' in goal
+    assert 'resource gap' in goal and 'negative result' in goal
+
+
+def test_judge_distinguishes_stagnation_from_useful_risk():
+    patrol, final = load_execution_prompt('judge').split('FINAL:')
+    assert 'low ceiling' in patrol and 'stay quiet' in patrol
+    assert 'negative result' in final and 'required positive outcome' in final
+    assert 'risk-based spot checks' in final
+
+
 def test_goal_prompt_rejects_proxy_completion():
     prompt = load_execution_prompt('goal')
     assert 'Before choosing an approach and before reporting completion' in prompt
@@ -85,4 +105,6 @@ def test_goal_prompt_and_soul_encode_scaffolding_goodput_and_handoff_subtraction
     )
     assert 'predecessor scaffolding' in launch_prompt
     assert 'obsolete premises' in launch_prompt
-    assert 'simplify or refactor directly' in launch_prompt
+    assert 'advances the current objective' in launch_prompt
+    assert 'new evidence or changed conditions' in launch_prompt
+    assert 'only when it still serves end-to-end throughput' not in launch_prompt

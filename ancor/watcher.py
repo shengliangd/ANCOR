@@ -287,10 +287,11 @@ def build_goal_prompt(
 
     handoff_guidance = (
         'If handoff or checklist is present (especially after a session rotation or relay), verify workspace state '
-        'and current authoritative requirements (ancor_request_read) against handoff first, and do NOT repeat listed dead_ends; '
-        'continue from next_step only when it still serves end-to-end throughput under the current generation — '
-        'if predecessor scaffolding (locks, gates, thresholds) or next_step bottlenecks throughput or rests on obsolete premises, '
-        'simplify or refactor directly rather than patching or following it mechanically. '
+        'and current authoritative requirements (ancor_request_read) against handoff first. '
+        'Revisit listed dead_ends only if new evidence or changed conditions invalidate the reason they failed. '
+        'Continue from next_step only if it advances the current objective. If predecessor scaffolding '
+        '(locks, gates, thresholds) or the plan rests on obsolete premises, revise the approach within scope '
+        'rather than following it mechanically. '
         'Use ancor_goal_handoff(handoff=..., checklist=..., usage=...) to cleanly rotate into a fresh session when context grows '
         'or between phases; you may also pass handoff/checklist/usage to ancor_goal_wait. '
     )
